@@ -1047,6 +1047,10 @@ half an hour and was cancelled. Three separate faults, and one wrong belief that
    trips and O(n²) change detection, even with the order fixed.
 4. **Every placement refused for its missing tree went through bisection** (ADR-0081): a failed statement, then savepoints until each
    refused row stood alone - a few round trips per row. A missing parent is now refused for the whole set in one statement per key.
+5. **1.5.23, found on the tablet itself:** the app was installed over the old one in the middle of a push. `ResequencePendingAsync`
+   skipped the rows of the batch in flight - all 1,243 trees - so only the placements moved and the crawl started again; and once
+   those rows did move, the emptied batch was forgotten with "nothing to send", ending the run's push. Both fixed. Lesson: a repair
+   must be tested against the state a device is really in when it is upgraded - mid-push - not only a quiet queue.
 
 The wrong belief: "the server processes the upload one row at a time". It does not - staging is COPY, authorisation, conflicts and
 the post-write check are set-based statements over the whole push (ADR-0017), and the cost of a push is per PUSH. Two things made

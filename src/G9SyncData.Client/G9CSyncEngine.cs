@@ -416,7 +416,7 @@ public sealed partial class G9CSyncEngine : IAsyncDisposable
     /// <summary>
     ///     Puts these pending rows at the end of the upload queue in exactly this order (1.5.22, ADR-0080): a parent next to the row that
     ///     puts it in scope (a tree next to its placement), so one batch carries both. Nothing else about the rows changes; clean rows,
-    ///     unknown keys and rows of the batch in flight are skipped. Returns how many moved.
+    ///     unknown keys are skipped; rows of the batch in flight move too (1.5.23). Returns how many moved.
     /// </summary>
     public async Task<int> ResequencePendingAsync(IReadOnlyList<(string LocalTable, string Key)> rows, CancellationToken cancellationToken = default)
     {

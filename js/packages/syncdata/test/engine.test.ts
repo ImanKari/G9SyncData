@@ -285,6 +285,20 @@ describe('G9SyncEngine push rounds (1.5.22, the .NET twin PushAllAsync)', () => 
     expect(await engine.getRejections()).toEqual([]);
   });
 
+  it('rows moved past an in-flight batch go up in the same run: the emptied batch is forgotten and the next one built (1.5.23)', async () => {
+    const { engine, transport, exec } = await setup();
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n1}', 'first')`);
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n2}', 'second')`);
+    // A batch left in flight up to n1 (the app was stopped mid-push), then both rows moved behind it.
+    await exec(`INSERT INTO g9_meta (key, value) VALUES ('inflight_batch_id', '7'), ('inflight_max_seq', (SELECT CAST(local_seq AS TEXT) FROM g9_rows WHERE pk = '${n1}'))`);
+    expect(await engine.resequencePending([{ localTable: 'Note', key: n2 }, { localTable: 'Note', key: n1 }])).toBe(2);
+    transport.pushScript = async () => answer({ accepted: [{ tableId: 1, keys: [n2, n1], versions: [1, 2], deleted: [false, false] }] });
+    const result = await engine.run().completion;
+    expect(transport.calls.filter((c) => c === 'push')).toHaveLength(1);
+    expect(result.accepted).toBe(2);
+    expect((await engine.getPendingSummary()).totalRows).toBe(0);
+  });
+
   it('a curable refusal of the last batch alone is not sent again: nothing came after it that could cure it', async () => {
     const { engine, transport, exec } = await setup();
     await exec(`INSERT INTO Note (Id, Text) VALUES ('${n1}', 'outside')`);

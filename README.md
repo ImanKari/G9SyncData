@@ -23,6 +23,14 @@ the .NET client byte for byte.
 > across `Client`/`Server`/`Protocol`, so a client from one version against a server from another is exactly the
 > mismatch the version pins.
 
+## What's new in 1.5.23
+
+- **`ResequencePendingAsync` moves the rows of a batch in flight too.** 1.5.22 skipped them, so a device upgraded in the middle of
+  a push kept those rows in front and crawled on. A moved row leaves that batch's retry; if the server had applied it, the
+  resend is a no-op (an identical row, ADR-0077).
+- **An emptied in-flight batch is followed by the next batch in the same run**: the store forgot it and returned "nothing to
+  send", so the rows waited for the next run. Both clients.
+
 ## What's new in 1.5.22
 
 - **Parents and the rows that put them in scope land together, even when a batch boundary parts them** (ADR-0080). A push is a

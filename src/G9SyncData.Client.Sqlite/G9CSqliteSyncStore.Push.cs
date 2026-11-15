@@ -16,6 +16,16 @@ public sealed partial class G9CSqliteSyncStore
 {
     public async Task<G9CPushBatch?> BuildPushBatchAsync(IReadOnlyList<G9DtNegotiatedTable> tables, int maxRows, long maxBytes, CancellationToken cancellationToken)
     {
+        // A forgotten in-flight batch is followed by the next one at once (1.5.23): the second call has no in-flight bound.
+        var batch = await BuildPushBatchOnceAsync(tables, maxRows, maxBytes, cancellationToken).ConfigureAwait(false);
+        return ReferenceEquals(batch, ForgotInflight) ? await BuildPushBatchOnceAsync(tables, maxRows, maxBytes, cancellationToken).ConfigureAwait(false) : batch;
+    }
+
+    /// <summary>Returned by <see cref="BuildPushBatchOnceAsync" /> when it forgot an emptied in-flight batch: build again.</summary>
+    private static readonly G9CPushBatch ForgotInflight = new() { BatchId = 0, MaxSequence = 0, Frames = [], Tables = [], RowCount = 0 };
+
+    private async Task<G9CPushBatch?> BuildPushBatchOnceAsync(IReadOnlyList<G9DtNegotiatedTable> tables, int maxRows, long maxBytes, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(tables);
         EnsureInitialized();
 
@@ -65,9 +75,12 @@ public sealed partial class G9CSqliteSyncStore
             {
                 if (inflightBatch is not null)
                 {
-                    // Everything the in-flight batch carried has been resolved another way; forget it.
+                    // Everything the in-flight batch carried has been resolved another way (or moved past its bound by
+                    // ResequencePendingAsync); forget it - and build the NEXT batch at once (1.5.23). Returning null here ended the push
+                    // of the run with rows still pending: they waited for the next run.
                     Exec(connection, transaction, "DELETE FROM g9_meta WHERE key IN ('inflight_batch_id', 'inflight_max_seq')");
                     transaction.Commit();
+                    return ForgotInflight;
                 }
 
                 return null;

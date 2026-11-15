@@ -1957,7 +1957,11 @@ Refused again, they stay parked. Refusals of the last batch alone are not sent a
 - it is parked afterwards and no later run sends it. A store without the new method returns 0 and behaves as before. The TypeScript
 twin does the same (`_pushRound`, optional `retryRejectedRows`). Applications should still write a parent next to the rows its scope
 depends on: the second round is a safety net, not the plan. `ResequencePendingAsync` (both clients) re-orders a queue an older
-application wrote parents-first, in one transaction.
+application wrote parents-first, in one transaction. ⛔ It moves the rows of a batch IN FLIGHT too (1.5.23): 1.5.22 skipped them,
+and a tablet upgraded mid-push kept every parent of that batch in front (LES-0093). A moved row leaves the batch's retry - the
+retry is the prefix up to its sequence bound - and if the server had applied the batch, its replay acknowledges the row by key and
+the resend is a no-op (ADR-0077). A batch emptied this way is forgotten and the NEXT batch is built in the same call: until 1.5.23
+the store returned "nothing to send" and the run's push ended with rows pending.
 
 ## ADR-0081 — A missing parent is refused for the whole set before the write, not found by bisection
 

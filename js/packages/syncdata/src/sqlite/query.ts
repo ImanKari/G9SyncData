@@ -446,7 +446,7 @@ export async function retryRejected(store: StoreInternals, localTable: string | 
 
 /**
  * `ResequencePendingAsync` (1.5.22, ADR-0080): gives these PENDING rows new local sequences in exactly this order, after every row
- * queued so far. Clean rows, unknown keys and rows of the batch in flight are skipped; returns how many moved.
+ * queued so far - rows of the batch in flight included (1.5.23). Clean rows and unknown keys are skipped; returns how many moved.
  */
 export async function resequencePending(store: StoreInternals, rows: readonly { localTable: string; key: string }[]): Promise<number> {
   store.ensureInitialized();
@@ -458,14 +458,13 @@ export async function resequencePending(store: StoreInternals, rows: readonly { 
   return store.writeLock.run(() =>
     store.writer().transaction('immediate', async () => {
       const connection = store.writer();
-      const inflightValue = await connection.scalar("SELECT value FROM g9_meta WHERE key = 'inflight_max_seq'");
-      const inflight = inflightValue === null || inflightValue === undefined ? null : Number(inflightValue);
+      // Rows of the batch in flight move too (1.5.23, the .NET twin): a moved row leaves that batch's retry; an applied batch's
+      // replay acknowledges it by key and its resend is a no-op (ADR-0077).
       const first = asNumber(await connection.scalar('SELECT seq FROM g9_clock WHERE id = 1'));
-      const sql = 'UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0' + (inflight === null ? '' : ' AND local_seq > $imax');
+      const sql = 'UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0';
       let moved = 0;
       for (const row of resolved) {
         const params: { [name: string]: G9SqlValue } = { $s: first + moved + 1, $t: row.tid, $pk: row.key };
-        if (inflight !== null) params.$imax = inflight;
         if ((await connection.exec(sql, params)) > 0) moved++;
       }
       if (moved > 0) await connection.exec('UPDATE g9_clock SET seq = seq + $n WHERE id = 1', { $n: moved });

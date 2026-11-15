@@ -529,15 +529,15 @@ public sealed partial class G9CSqliteSyncStore
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = connection.BeginTransaction(deferred: false);
-            // A row of the batch in flight keeps its sequence: the retry of that batch is a prefix up to it (BuildPushBatchAsync).
-            var inflight = Meta(connection, transaction, "inflight_max_seq");
+            // ⛔ Rows of the batch in flight move too (1.5.23). The retry of that batch is the prefix up to its sequence bound, so a
+            // moved row simply leaves it: if the server had applied the batch, the replayed answer acknowledges the row by key and its
+            // later resend is a no-op (an identical row, ADR-0077); if it had not (the usual case - a push rolled back), nothing is
+            // lost. 1.5.22 skipped them: a tablet upgraded in the middle of a push kept its trees in front and crawled on.
             var first = Convert.ToInt64(Scalar(connection, transaction, "SELECT seq FROM g9_clock WHERE id = 1"), CultureInfo.InvariantCulture);
-            using var command = Command(connection, transaction,
-                "UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0" + (inflight is null ? string.Empty : " AND local_seq > $imax"));
+            using var command = Command(connection, transaction, "UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0");
             command.Parameters.Add("$s", SqliteType.Integer);
             command.Parameters.Add("$t", SqliteType.Integer);
             command.Parameters.Add("$pk", SqliteType.Text);
-            if (inflight is not null) command.Parameters.AddWithValue("$imax", long.Parse(inflight, CultureInfo.InvariantCulture));
             var moved = 0;
             foreach (var (tid, key) in resolved)
             {

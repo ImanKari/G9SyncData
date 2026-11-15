@@ -186,7 +186,10 @@ row-metadata statement per table are cached in the `ApplyContext`; the dirty-row
 - Local mask bits (model column order) are remapped to the negotiated column order; read-only and computed columns are
   never uploaded.
 - The first build of a batch stores `inflight_batch_id` / `inflight_max_seq`; rebuilding before the acknowledgement reuses
-  the id and the sequence bound, so a retry is recognised server-side.
+  the id and the sequence bound, so a retry is recognised server-side. When nothing is left under the bound (resolved, or
+  moved past it by `ResequencePendingAsync`), the batch is forgotten and the next one is built in the same call (1.5.23).
+- `ResequencePendingAsync((localTable, key)[])` (1.5.22, ADR-0080): new `local_seq` values for these pending rows in exactly
+  this order, after everything queued, in one transaction - rows of the batch in flight included since 1.5.23.
 - The acknowledgement clears `dirty` only for rows with `local_seq <= MaxSequence`; a row edited meanwhile stays dirty.
   Rejections set `rejected = 1` (until the row is edited again, `RetryRejectedAsync` or `RevertRejectedAsync`). Canonical rows from
   the server are applied. A rejection-cap result (ADR-0078) goes through the same method: it names refusals only, so they are

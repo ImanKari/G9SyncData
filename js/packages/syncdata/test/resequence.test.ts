@@ -68,7 +68,7 @@ describe('resequencePending (ResequencePendingAsync twin)', () => {
     expect((await all('SELECT Text FROM Note WHERE Id = ?1', [N(2)]))[0]![0]).toBe('p2');
   });
 
-  it('skips clean rows, unknown keys and the rows of the batch in flight', async () => {
+  it('moves the rows of the batch in flight too (1.5.23), and skips clean rows and unknown keys', async () => {
     const { store, run, all } = await open();
     await run("INSERT INTO Note (Id, Text) VALUES (?1, 'in flight')", [N(1)]);
     await run("INSERT INTO Note (Id, Text) VALUES (?1, 'pending')", [N(2)]);
@@ -83,7 +83,9 @@ describe('resequencePending (ResequencePendingAsync twin)', () => {
       { localTable: 'Note', key: N(3) },
       { localTable: 'Note', key: N(9) },
     ]);
-    expect(moved).toBe(1);
-    expect((await all('SELECT local_seq FROM g9_rows WHERE pk = ?1', [N(1)]))[0]![0]).toBe(inflight);
+    // A tablet upgraded in the middle of a push: 1.5.22 left the in-flight rows in front and the queue crawled on.
+    expect(moved).toBe(2);
+    expect((await all('SELECT pk FROM g9_rows WHERE dirty <> 0 ORDER BY local_seq', []))).toEqual([[N(2)], [N(1)]]);
+    expect((await all('SELECT local_seq FROM g9_rows WHERE pk = ?1', [N(1)]))[0]![0]).toBeGreaterThan(inflight);
   });
 });

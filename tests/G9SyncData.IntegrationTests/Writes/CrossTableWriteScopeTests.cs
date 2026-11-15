@@ -223,6 +223,41 @@ public sealed class CrossTableWriteScopeTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
+    public async Task A_queue_resequenced_while_a_push_is_in_flight_lands_against_a_server_that_does_not_name_its_refusals()
+    {
+        // The Galaxy Tab A9 upgrade (2026-11-15): the old app was in the middle of a push when 1.5.22 was installed. The repair skipped
+        // every row of the batch in flight - all the parents - so they stayed in front, alone, and an older server's rejection cap
+        // made the device halve again. Since 1.5.23 the in-flight rows move too: the very first batch carries pairs.
+        await using var harness = await CreateHarnessAsync(o => o.MaxRejectionsPerPush = 2);
+        await using var client = await harness.CreateClientAsync(o => { o.PushBatchRows = 8; o.MaxRetries = 0; });
+        await client.Engine.SubscribeAsync("owned");
+        await client.SyncOkAsync();
+        client.InMemory.PushResultFilter = r => r.Error is { Code: G9SyncErrorCodes.RejectTooMany } ? new() { BatchId = r.BatchId, Error = r.Error } : r;
+
+        var sites = Enumerable.Range(0, 6).Select(_ => Guid.NewGuid()).ToArray();
+        var pots = sites.Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var site in sites) await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'New', 1)", Key(site));
+        for (var i = 0; i < sites.Length; i++)
+        {
+            await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)", Key(pots[i]), Key(sites[i]), $"OWN-{i}");
+        }
+
+        // A push that never reached the server: the batch stays in flight (inflight_batch_id / inflight_max_seq).
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.Push, times: 10);
+        Assert.NotEqual(G9ESyncOutcome.Succeeded, (await client.SyncAsync()).Outcome);
+        client.InMemory.Faults.Clear();
+        Assert.NotNull(await client.ScalarAsync("SELECT value FROM g9_meta WHERE key = 'inflight_max_seq'"));
+
+        var order = sites.Zip(pots).SelectMany(p => new[] { ("Site", Key(p.First)), ("Pot", Key(p.Second)) }).ToList();
+        Assert.Equal(12, await client.Engine.ResequencePendingAsync(order));
+
+        var result = await client.SyncOkAsync();
+        Assert.Equal(0, result.Rejected);
+        Assert.Empty(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(6L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = ANY($1)""", pots));
+    }
+
+    [PostgresFact]
     public async Task A_parent_that_no_later_row_can_bring_into_scope_stays_parked_after_its_one_more_push()
     {
         // The second push is once per run and only for refusals a later row may cure: a row truly outside is refused again, parked,

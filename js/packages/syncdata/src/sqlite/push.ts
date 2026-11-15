@@ -34,8 +34,26 @@ interface PushSection {
 
 const ROW_OVERHEAD = 48;
 
-/** `BuildPushBatchAsync`: the next batch of pending changes, oldest first, within the row and byte budgets. */
+/** Returned by `buildPushBatchOnce` when it forgot an emptied in-flight batch: build again (1.5.23, the .NET twin). */
+const FORGOT_INFLIGHT = Symbol('forgot-inflight');
+
+/**
+ * `BuildPushBatchAsync`: the next batch of pending changes, oldest first, within the row and byte budgets. A forgotten in-flight
+ * batch (everything it carried was resolved or moved past its bound by `resequencePending`) is followed by the next one at once.
+ */
 export async function buildPushBatch(store: StoreInternals, tables: readonly G9DtNegotiatedTable[], maxRows: number, maxBytes: number): Promise<G9PushBatch | null> {
+  const batch = await buildPushBatchOnce(store, tables, maxRows, maxBytes);
+  if (batch !== FORGOT_INFLIGHT) return batch;
+  const next = await buildPushBatchOnce(store, tables, maxRows, maxBytes);
+  return next === FORGOT_INFLIGHT ? null : next;
+}
+
+async function buildPushBatchOnce(
+  store: StoreInternals,
+  tables: readonly G9DtNegotiatedTable[],
+  maxRows: number,
+  maxBytes: number,
+): Promise<G9PushBatch | null | typeof FORGOT_INFLIGHT> {
   store.ensureInitialized();
   const uploadable = new Map<number, { table: LocalTable; negotiated: G9DtNegotiatedTable; columns: PushColumn[] }>();
   for (const negotiated of tables) {
@@ -86,8 +104,10 @@ export async function buildPushBatch(store: StoreInternals, tables: readonly G9D
 
       if (rows.length === 0 && commands.length === 0) {
         if (inflightBatch !== null) {
-          // Everything the in-flight batch carried has been resolved another way; forget it.
+          // Everything the in-flight batch carried has been resolved another way (or moved past its bound); forget it, and
+          // build the next batch at once (1.5.23) - returning null ended the run's push with rows still pending.
           await connection.exec("DELETE FROM g9_meta WHERE key IN ('inflight_batch_id', 'inflight_max_seq')");
+          return FORGOT_INFLIGHT;
         }
         return null;
       }

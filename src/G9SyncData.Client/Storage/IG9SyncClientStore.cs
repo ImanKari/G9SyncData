@@ -231,8 +231,9 @@ public interface IG9SyncClientStore : IAsyncDisposable
     /// <summary>
     ///     Gives these PENDING rows new local sequences in exactly the order given, after every row queued so far (1.5.22, ADR-0080): an
     ///     application that queued parents and the rows that put them in scope far apart puts each pair side by side, so one batch carries
-    ///     both. Values, masks, rejections and record times are untouched; a clean row, an unknown key and a row of the batch in flight are
-    ///     skipped. Returns how many moved. A store without it returns 0.
+    ///     both. Values, masks, rejections and record times are untouched; a clean row and an unknown key are
+    ///     skipped; a row of the batch in flight moves too (1.5.23: it leaves that batch's retry, and if the server had applied the
+    ///     batch its resend is a no-op, ADR-0077). Returns how many moved. A store without it returns 0.
     /// </summary>
     Task<int> ResequencePendingAsync(IReadOnlyList<(string LocalTable, string Key)> rows, CancellationToken cancellationToken) => Task.FromResult(0);
 
