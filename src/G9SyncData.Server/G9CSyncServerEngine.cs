@@ -522,7 +522,9 @@ public sealed partial class G9CSyncServerEngine
         // request the server might refuse, with nothing limiting how many did it at once.
         if (request.ClientId == Guid.Empty) throw new G9CSyncException(G9SyncErrorCodes.InvalidParameters, "A push requires a client id.");
         var auth = await _authProvider.ResolveAsync(caller, cancellationToken).ConfigureAwait(false);
+        var authMs = stopwatch.ElapsedMilliseconds;
         using var slot = await AdmitAsync(_pushSlots, "push", cancellationToken).ConfigureAwait(false);
+        var slotMs = stopwatch.ElapsedMilliseconds - authMs;
 
         var frames = new List<byte[]>();
         long bytes = 0;
@@ -537,6 +539,8 @@ public sealed partial class G9CSyncServerEngine
 
             frames.Add(frame);
         }
+
+        var receiveMs = stopwatch.ElapsedMilliseconds - authMs - slotMs;
 
         var subscriptions = new List<G9CResolvedSubscription>();
         foreach (var reference in request.Subscriptions)
@@ -560,6 +564,7 @@ public sealed partial class G9CSyncServerEngine
             CommandHandlers = services.GetServices<IG9CommandHandler>().ToArray()
         };
 
+        var applyStarted = stopwatch.ElapsedMilliseconds;
         var result = await _store.ApplyPushAsync(new G9CStorePushRequest
         {
             ClientId = request.ClientId,
@@ -579,6 +584,7 @@ public sealed partial class G9CSyncServerEngine
             MaxDecodedPushBytes = _options.MaxDecodedPushBytes,
             FrameVersion = G9SyncProtocol.NegotiateFrameVersion(request.FrameVersion)
         }, cancellationToken).ConfigureAwait(false);
+        var applyMs = stopwatch.ElapsedMilliseconds - applyStarted;
 
         if (!result.AlreadyApplied && result.Error is null && pipeline.PostCommitHandlers.Count > 0)
         {
@@ -593,8 +599,10 @@ public sealed partial class G9CSyncServerEngine
 
         var accepted = result.Accepted.Sum(a => a.Keys.Count);
         RecordPush(result, accepted, stopwatch.Elapsed.TotalMilliseconds, activity);
-        LogPushed(_logger, request.ClientId, request.BatchId, accepted, result.Rejections.Count,
-            result.Conflicts.Count, result.AlreadyApplied, stopwatch.ElapsedMilliseconds);
+        var elapsedMs = stopwatch.ElapsedMilliseconds;
+        LogPushed(_logger, request.ClientId, request.BatchId, bytes, accepted, result.Rejections.Count,
+            result.Conflicts.Count, result.AlreadyApplied, result.Error?.Code ?? "none", elapsedMs, authMs, slotMs, receiveMs, applyMs,
+            elapsedMs - applyStarted - applyMs);
         return result;
     }
 
@@ -1266,8 +1274,15 @@ public sealed partial class G9CSyncServerEngine
     [LoggerMessage(EventId = 21002, Level = LogLevel.Debug, Message = "Pull planned for client {ClientId}: {Parts} parts, {Rows} rows, {Skipped} skipped subscriptions")]
     private static partial void LogPlanned(ILogger logger, Guid clientId, int parts, long rows, int skipped);
 
-    [LoggerMessage(EventId = 21003, Level = LogLevel.Information, Message = "Push from client {ClientId} batch {BatchId}: {Accepted} accepted, {Rejected} rejected, {Conflicts} conflicts, already applied {AlreadyApplied}, {ElapsedMs} ms")]
-    private static partial void LogPushed(ILogger logger, Guid clientId, long batchId, int accepted, int rejected, int conflicts, bool alreadyApplied, long elapsedMs);
+    /// <summary>
+    ///     One line per push with WHERE its time went (1.5.22): a push costs the same whether it carries 59 rows or 954 when the time is
+    ///     fixed overhead, and only the split tells authorisation, waiting for a push slot, receiving, applying and the post-commit
+    ///     handlers apart.
+    /// </summary>
+    [LoggerMessage(EventId = 21003, Level = LogLevel.Information,
+        Message = "Push from client {ClientId} batch {BatchId}: {Bytes} bytes, {Accepted} accepted, {Rejected} rejected, {Conflicts} conflicts, already applied {AlreadyApplied}, error {Error}, {ElapsedMs} ms (auth {AuthMs}, slot {SlotMs}, receive {ReceiveMs}, apply {ApplyMs}, after commit {PostCommitMs})")]
+    private static partial void LogPushed(ILogger logger, Guid clientId, long batchId, long bytes, int accepted, int rejected, int conflicts, bool alreadyApplied,
+        string error, long elapsedMs, long authMs, long slotMs, long receiveMs, long applyMs, long postCommitMs);
 
     [LoggerMessage(EventId = 21004, Level = LogLevel.Information, Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets")]
     private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets);

@@ -444,6 +444,60 @@ export async function retryRejected(store: StoreInternals, localTable: string | 
   );
 }
 
+/**
+ * `ResequencePendingAsync` (1.5.22, ADR-0080): gives these PENDING rows new local sequences in exactly this order, after every row
+ * queued so far. Clean rows, unknown keys and rows of the batch in flight are skipped; returns how many moved.
+ */
+export async function resequencePending(store: StoreInternals, rows: readonly { localTable: string; key: string }[]): Promise<number> {
+  store.ensureInitialized();
+  if (rows.length === 0) return 0;
+  const resolved = rows.map((r) => {
+    const table = getLocal(store, r.localTable);
+    return { tid: table.tid, key: G9SyncKey.tryNormalize(table.model.keyType, r.key) ?? r.key };
+  });
+  return store.writeLock.run(() =>
+    store.writer().transaction('immediate', async () => {
+      const connection = store.writer();
+      const inflightValue = await connection.scalar("SELECT value FROM g9_meta WHERE key = 'inflight_max_seq'");
+      const inflight = inflightValue === null || inflightValue === undefined ? null : Number(inflightValue);
+      const first = asNumber(await connection.scalar('SELECT seq FROM g9_clock WHERE id = 1'));
+      const sql = 'UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0' + (inflight === null ? '' : ' AND local_seq > $imax');
+      let moved = 0;
+      for (const row of resolved) {
+        const params: { [name: string]: G9SqlValue } = { $s: first + moved + 1, $t: row.tid, $pk: row.key };
+        if (inflight !== null) params.$imax = inflight;
+        if ((await connection.exec(sql, params)) > 0) moved++;
+      }
+      if (moved > 0) await connection.exec('UPDATE g9_clock SET seq = seq + $n WHERE id = 1', { $n: moved });
+      return moved;
+    }),
+  );
+}
+
+/**
+ * `RetryRejectedRowsAsync` (1.5.22, ADR-0080): clears the rejection of exactly these rows - named by SERVER table id and key, as a
+ * push result names them - so the same run pushes them once more. Rows no longer rejected are skipped.
+ */
+export async function retryRejectedRows(store: StoreInternals, rows: readonly { tableId: number; key: string }[]): Promise<number> {
+  store.ensureInitialized();
+  if (rows.length === 0) return 0;
+  return store.writeLock.run(() =>
+    store.writer().transaction('immediate', async () => {
+      const connection = store.writer();
+      let count = 0;
+      for (const row of rows) {
+        const table = store.byServerId.get(row.tableId);
+        if (!table) continue;
+        const params = { $t: table.tid, $pk: row.key };
+        if ((await connection.exec('UPDATE g9_rows SET rejected = 0 WHERE tid = $t AND pk = $pk AND rejected = 1', params)) === 0) continue;
+        await connection.exec('DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk', params);
+        count++;
+      }
+      return count;
+    }),
+  );
+}
+
 export async function markDirty(store: StoreInternals, localTable: string, keys: readonly string[]): Promise<number> {
   store.ensureInitialized();
   const table = getLocal(store, localTable);

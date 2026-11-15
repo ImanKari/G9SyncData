@@ -2,6 +2,7 @@ using G9SyncData.Client.Runs;
 using G9SyncData.IntegrationTests.Infrastructure;
 using G9SyncData.Protocol;
 using G9SyncData.Server.Model;
+using G9SyncData.Testing;
 using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 
 namespace G9SyncData.IntegrationTests.Writes;
@@ -134,7 +135,122 @@ public sealed class CrossTableWriteScopeTests(ITestOutputHelper output)
         Assert.Equal(0L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = $1""", pot));
     }
 
-    private Task<SyncHarness> CreateHarnessAsync() => SyncHarness.CreateAsync(output, model: model =>
+    [PostgresFact]
+    public async Task Parents_queued_before_all_their_children_and_cut_apart_by_the_batch_size_all_land_in_one_run()
+    {
+        // AgriPad's bulk planting (2026-11-15): every new tree was written before every placement, so a batch - a PREFIX of the queue -
+        // carried trees whose placements came in the next one. Alone, such a tree is outside every scope (LEAVES-SCOPE) and its
+        // placement then lacks its parent (23503): both were parked for ever. ADR-0080: refusals a later row may cure go once more.
+        await using var harness = await CreateHarnessAsync();
+        await using var client = await harness.CreateClientAsync(o => o.PushBatchRows = 7);
+        await client.Engine.SubscribeAsync("owned");
+        await client.SyncOkAsync();
+
+        var sites = Enumerable.Range(0, 5).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var site in sites) await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'New', 1)", Key(site));
+        for (var i = 0; i < sites.Length; i++)
+        {
+            await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)", Key(Guid.NewGuid()), Key(sites[i]), $"OWN-{i}");
+        }
+
+        var result = await client.SyncOkAsync();
+        Assert.Empty(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(0, result.Rejected);
+        Assert.Equal(0, (await client.Engine.GetPendingSummaryAsync()).TotalRows);
+        Assert.Equal(5L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Site" WHERE "Id" = ANY($1)""", sites));
+        Assert.Equal(5L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = ANY($1)""", sites));
+    }
+
+    [PostgresFact]
+    public async Task More_parents_alone_than_one_push_may_reject_are_named_parked_at_once_and_land_with_their_children()
+    {
+        // Over the rejection cap the server rolls the push back AND names the refused rows (ADR-0078): the device parks them in one
+        // round trip instead of halving its batch, the rest of the batch goes at once, and the second round lands the parked parents
+        // with their children (ADR-0080). With 12 parents, 12 children and batches of 16 the old halving parked 3 rows per 2 pushes.
+        await using var harness = await CreateHarnessAsync(o => o.MaxRejectionsPerPush = 2);
+        await using var client = await harness.CreateClientAsync(o => o.PushBatchRows = 16);
+        await client.Engine.SubscribeAsync("owned");
+        await client.SyncOkAsync();
+
+        var sites = Enumerable.Range(0, 12).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var site in sites) await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'New', 1)", Key(site));
+        for (var i = 0; i < sites.Length; i++)
+        {
+            await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)", Key(Guid.NewGuid()), Key(sites[i]), $"OWN-{i}");
+        }
+
+        var pushes = client.InMemory.CallCount(G9ETransportOperation.Push);
+        var result = await client.SyncOkAsync();
+        Assert.Empty(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(0, result.Rejected);
+        Assert.Equal(12L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Site" WHERE "Id" = ANY($1)""", sites));
+        Assert.Equal(12L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = ANY($1)""", sites));
+
+        // 16 rows: 4 parents with children land, 8 alone are named (rolled back) → the 8 sent again land; 8 children lack their parent
+        // (named, rolled back, parked); the second round: 8 parents + 8 children in one push. Halving would have needed ~20 pushes.
+        Assert.True(client.InMemory.CallCount(G9ETransportOperation.Push) - pushes <= 6,
+            $"{client.InMemory.CallCount(G9ETransportOperation.Push) - pushes} pushes");
+    }
+
+    [PostgresFact]
+    public async Task Parents_resequenced_next_to_their_children_go_in_the_same_batches_and_need_no_second_round()
+    {
+        // ResequencePendingAsync (1.5.22): what an application does with a queue an older version wrote parents-first - each pair
+        // side by side - so every batch carries a parent with its child, whatever the batch size, against any server version.
+        await using var harness = await CreateHarnessAsync();
+        await using var client = await harness.CreateClientAsync(o => o.PushBatchRows = 2);
+        await client.Engine.SubscribeAsync("owned");
+        await client.SyncOkAsync();
+
+        var sites = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
+        var pots = sites.Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var site in sites) await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'New', 1)", Key(site));
+        for (var i = 0; i < sites.Length; i++)
+        {
+            await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)", Key(pots[i]), Key(sites[i]), $"OWN-{i}");
+        }
+
+        var order = sites.Zip(pots).SelectMany(p => new[] { ("Site", Key(p.First)), ("Pot", Key(p.Second)) }).ToList();
+        order.Add(("Pot", Key(Guid.NewGuid())));   // an unknown key is skipped
+        Assert.Equal(8, await client.Engine.ResequencePendingAsync(order));
+
+        var pushes = client.InMemory.CallCount(G9ETransportOperation.Push);
+        var result = await client.SyncOkAsync();
+        Assert.Equal(0, result.Rejected);
+        Assert.Empty(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(4, client.InMemory.CallCount(G9ETransportOperation.Push) - pushes);   // 8 rows in batches of 2, nothing refused
+        Assert.Equal(4L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = ANY($1)""", pots));
+    }
+
+    [PostgresFact]
+    public async Task A_parent_that_no_later_row_can_bring_into_scope_stays_parked_after_its_one_more_push()
+    {
+        // The second push is once per run and only for refusals a later row may cure: a row truly outside is refused again, parked,
+        // and NOT sent in the next run (it is no longer pending), so a bad row costs one extra push once, never one per run.
+        await using var harness = await CreateHarnessAsync();
+        await using var client = await harness.CreateClientAsync(o => o.PushBatchRows = 2);
+        await client.Engine.SubscribeAsync("owned");
+        await client.SyncOkAsync();
+
+        var outside = Guid.NewGuid();
+        await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'Outside', 1)", Key(outside));
+        var own = Guid.NewGuid();
+        await client.ExecAsync("INSERT INTO Site (Id, Name, IsActive) VALUES ($p0, 'Own', 1)", Key(own));
+        await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, 'OWN-1', 0, 0)", Key(Guid.NewGuid()), Key(own));
+
+        var result = await client.SyncAsync();
+        Assert.Equal(G9ESyncOutcome.CompletedWithRejections, result.Outcome);
+        var refused = Assert.Single(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(Key(outside), refused.Key);
+        Assert.Equal(G9SyncErrorCodes.RejectLeavesScope, refused.Code);
+        Assert.Equal(1L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Site" WHERE "Id" = $1""", own));
+
+        var pushes = client.InMemory.CallCount(G9ETransportOperation.Push);
+        await client.SyncAsync();
+        Assert.Equal(pushes, client.InMemory.CallCount(G9ETransportOperation.Push));
+    }
+
+    private Task<SyncHarness> CreateHarnessAsync(Action<G9SyncData.Server.G9CSyncServerOptions>? configure = null) => SyncHarness.CreateAsync(output, configure, model: model =>
     {
         ConfigureServer(model);
         model.Subscription("owned", s => s

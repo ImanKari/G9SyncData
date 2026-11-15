@@ -23,6 +23,23 @@ the .NET client byte for byte.
 > across `Client`/`Server`/`Protocol`, so a client from one version against a server from another is exactly the
 > mismatch the version pins.
 
+## What's new in 1.5.22
+
+- **Parents and the rows that put them in scope land together, even when a batch boundary parts them** (ADR-0080). A push is a
+  prefix of the queue: a new row whose scope runs through a LATER row (a tree in a farm through its placement) went alone, was
+  refused (leaves scope), and its child then lacked its parent (23503) - both parked for good. Such refusals now get one more push in
+  the same run, all of them in one batch. Both clients.
+- **The rejection cap names the rows it refused** (ADR-0078). The push is still rolled back whole, but the answer carries the
+  refusals; the device parks them and sends the rest at once instead of halving its batch - a full rolled-back push per halving.
+  Older clients see the same error as before.
+- **Ordered tables are written in runs through EF Core** (ADR-0079): rows that claim distinct values of the table's unique indexes
+  go in one `SaveChanges`; a release and its claim keep their order. A bulk insert of 300 rows: one save instead of 300 round trips.
+- **A missing parent is refused for the whole set at once** (ADR-0081): one statement per foreign key before the write, so no
+  statement fails and nothing is bisected row by row.
+- `ResequencePendingAsync` (both clients): put pending rows back in a given order - a parent next to its child - in one transaction.
+- **The server's push log line says where the time went**: authorisation, push slot, receive, apply, after commit.
+- `G9CInMemorySyncTransport.PushResultFilter` answers as an older server would, for tests.
+
 ## What's new in 1.5.21
 
 - **A sync that changes nothing costs almost nothing on the server** (AgriPad TR-0069). A pull plan no longer estimates and reads a

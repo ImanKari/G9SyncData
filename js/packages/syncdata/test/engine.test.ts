@@ -233,6 +233,69 @@ describe('G9SyncEngine (scripted transport)', () => {
   });
 });
 
+describe('G9SyncEngine push rounds (1.5.22, the .NET twin PushAllAsync)', () => {
+  const n1 = '6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a61';
+  const n2 = '6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a62';
+  const answer = (over: Partial<G9DtPushResult>): G9DtPushResult => ({
+    batchId: 1,
+    alreadyApplied: false,
+    accepted: [],
+    rejections: [],
+    conflicts: [],
+    canonicalFrames: [],
+    commandResults: [],
+    error: null,
+    ...over,
+  });
+
+  it('a push rolled back for the rejection cap that NAMES the refused rows parks them and sends the rest at once (ADR-0078)', async () => {
+    const { engine, transport, exec } = await setup();
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n1}', 'bad')`);
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n2}', 'good')`);
+    const script = [
+      answer({ rejections: [{ tableId: 1, key: n1, code: 'G9S-REJ-CONSTRAINT', sqlState: '23505' }], error: { code: G9SyncErrorCodes.RejectTooMany, message: 'too many', retryable: false } }),
+      answer({ accepted: [{ tableId: 1, keys: [n2], versions: [3], deleted: [false] }] }),
+    ];
+    transport.pushScript = async () => script.shift()!;
+    const result = await engine.run().completion;
+    expect(transport.calls.filter((c) => c === 'push')).toHaveLength(2);
+    expect(result.outcome).toBe(G9ESyncOutcome.CompletedWithRejections);
+    expect([result.accepted, result.rejected]).toEqual([1, 1]);
+    expect((await engine.getPendingSummary()).totalRows).toBe(0);
+    expect((await engine.getRejections()).map((r) => r.key)).toEqual([n1]);
+  });
+
+  it('refusals a later batch may cure go round once more, all of them in ONE batch (ADR-0080)', async () => {
+    // A parent refused alone (leaves scope), its child in the next batch refused for the missing parent (23503): with batches of one
+    // row they would part again; the second round sends both together.
+    const { engine, transport, exec } = await setup({ pushBatchRows: 1 });
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n1}', 'parent')`);
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n2}', 'child')`);
+    const script = [
+      answer({ rejections: [{ tableId: 1, key: n1, code: G9SyncErrorCodes.RejectLeavesScope }] }),
+      answer({ rejections: [{ tableId: 1, key: n2, code: 'G9S-REJ-CONSTRAINT', sqlState: '23503' }] }),
+      answer({ accepted: [{ tableId: 1, keys: [n1, n2], versions: [4, 5], deleted: [false, false] }] }),
+    ];
+    transport.pushScript = async () => script.shift()!;
+    const result = await engine.run().completion;
+    expect(transport.calls.filter((c) => c === 'push')).toHaveLength(3);
+    expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect([result.accepted, result.rejected]).toEqual([2, 0]);
+    expect((await engine.getPendingSummary()).totalRows).toBe(0);
+    expect(await engine.getRejections()).toEqual([]);
+  });
+
+  it('a curable refusal of the last batch alone is not sent again: nothing came after it that could cure it', async () => {
+    const { engine, transport, exec } = await setup();
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${n1}', 'outside')`);
+    transport.pushScript = async () => answer({ rejections: [{ tableId: 1, key: n1, code: G9SyncErrorCodes.RejectLeavesScope }] });
+    const result = await engine.run().completion;
+    expect(transport.calls.filter((c) => c === 'push')).toHaveLength(1);
+    expect(result.rejected).toBe(1);
+    expect((await engine.getRejections()).map((r) => r.code)).toEqual([G9SyncErrorCodes.RejectLeavesScope]);
+  });
+});
+
 describe('G9SyncEngine refetchRows / releaseUnclaimedRows (1.5.19)', () => {
   const key = '6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a51';
 

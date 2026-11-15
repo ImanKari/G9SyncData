@@ -79,8 +79,27 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
         var existing = await plan.LoadAsync(db, rows.Where(r => r.Exists || r.Op == G9ERowWriteOp.Delete).Select(r => plan.ConvertKey(r.KeyValue)).ToList(),
             cancellationToken).ConfigureAwait(false);
 
+        // An ordered table is written in device order (G9CRowWriteContext.Ordered): EF sorts one SaveChanges by its own rules, and a
+        // partial unique index (a release by a flag, a claim by an insert) is invisible to them. Until 1.5.22 that meant one
+        // SaveChanges PER ROW - a round trip each, and DetectChanges plus the context's SaveChanges logic over every row tracked so
+        // far, so n rows cost O(n²): 1,243 placements of one bulk planting. Now rows that touch distinct values of the table's unique
+        // indexes are written together (G9COrderedSegments, ADR-0079); a row that may touch a value it does not name is written alone,
+        // in its place. Without index metadata (OrderedApply(true), an expression index) every row is still written alone.
+        // A delete never claims a unique value, but in a call that also upserts it may release one: such a mixed call stays strict.
+        var segments = context.Ordered && context.UniqueIndexes is { } indexes
+                       && !(rows.Any(r => r.Op == G9ERowWriteOp.Delete) && rows.Any(r => r.Op == G9ERowWriteOp.Upsert))
+            ? new G9COrderedSegments(indexes)
+            : null;
+
         foreach (var row in rows)
         {
+            var step = segments?.Add(row);
+            if (step == G9COrderedSegments.Step.NewRun || (step == G9COrderedSegments.Step.Alone && segments!.Pending > 0))
+            {
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                if (step == G9COrderedSegments.Step.Alone) segments!.Written();
+            }
+
             var key = plan.ConvertKey(row.KeyValue);
             existing.TryGetValue(key, out var entity);
             if (row.Op == G9ERowWriteOp.Delete)
@@ -105,9 +124,11 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
                 Apply(plan, db.Entry(entity), row);
             }
 
-            // An ordered table is written row by row in device order: EF sorts one SaveChanges by its own rules, and a
-            // partial unique index (a release by a flag, a claim by an insert) is invisible to them (G9CRowWriteContext.Ordered).
-            if (context.Ordered) await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            // Written alone, in its place: an ordered table without index metadata, or a row that may touch a value it does not name.
+            if (context.Ordered && (segments is null || step == G9COrderedSegments.Step.Alone))
+            {
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);

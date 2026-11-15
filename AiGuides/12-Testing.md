@@ -234,7 +234,19 @@ a leaked slot retains WAL on the machine indefinitely.
 | `A_custom_conflict_resolver_accepts_rejects_or_keeps_the_server_row_per_row` | Custom policy, per-row decisions |
 | `Last_writer_wins_compares_the_device_edit_time_with_the_server_change_time` | LastWriterWins, HLC |
 | `Client_wins_applies_the_device_edit_over_a_newer_server_edit` | ClientWins |
-| `Too_many_rejections_roll_back_the_whole_push` | `MaxRejectionsPerPush` |
+| `Too_many_rejections_roll_back_the_push_and_name_the_refused_rows_so_the_device_parks_them_at_once` | `MaxRejectionsPerPush`, ADR-0078: parked in ≤ 3 pushes |
+| `Too_many_rejections_from_a_server_that_does_not_name_them_are_still_split_until_the_valid_rows_get_through` | ADR-0063 halving against an older server (`PushResultFilter`) |
+| **CrossTableWriteScopeTests** (1.5.22) | |
+| `Parents_queued_before_all_their_children_and_cut_apart_by_the_batch_size_all_land_in_one_run` | ADR-0080 second round, one batch |
+| `More_parents_alone_than_one_push_may_reject_are_named_parked_at_once_and_land_with_their_children` | ADR-0078 + ADR-0080 together, ≤ 6 pushes |
+| `A_parent_that_no_later_row_can_bring_into_scope_stays_parked_after_its_one_more_push` | once per run; the next run sends nothing |
+| **EfCoreRowWriterTests** (1.5.22) | |
+| `Many_new_rows_of_an_ordered_table_are_written_together_not_one_SaveChanges_per_row` | ADR-0079: 300 rows, ≤ 2 saves |
+| `Two_new_rows_claiming_one_value_are_written_apart_so_only_the_second_is_refused` | a second claim starts a new run |
+| `A_release_and_its_claim_inside_a_bulk_upload_still_keep_their_device_order` | an update of an indexed column goes alone |
+| `Rows_whose_parent_is_missing_are_refused_together_before_any_statement_fails` | ADR-0081: 40 orphans, 0 failed statements |
+| `OrderedSegmentsTests` (unit), `UniqueIndexIntrospectionTests` | run rules; predicate columns from `pg_get_expr` |
+| `CrossTableWriteScopeTests.Parents_resequenced_next_to_their_children_*`, `js/…/test/resequence.test.ts` | `ResequencePendingAsync` |
 | `A_connect_gate_refuses_an_outdated_app_with_a_stable_code` | connect gates, `G9S-VER-UPGRADE` |
 | `A_download_only_table_never_captures_or_uploads_device_edits` | `DownloadOnly` |
 | **SubscriptionLifecycleTests** | |

@@ -111,7 +111,9 @@ builder.Services.AddOpenTelemetry()
 ```
 
 Structured logs (`[LoggerMessage]`, event id ranges in [01](01-Project-Rules.md)) and the client's persisted run reports
-(`GetHealthAsync().RecentRuns`, with per-phase milliseconds) complete the picture.
+(`GetHealthAsync().RecentRuns`, with per-phase milliseconds) complete the picture. The server's push line (21003, 1.5.22) splits
+each push's time into authorisation, waiting for a push slot, receiving, applying and the post-commit handlers - a push costs the
+same at 59 rows and at 954 when its time is fixed overhead, and only the split says which.
 
 ## Server-side change feed (ADR-0018, plan D-15)
 

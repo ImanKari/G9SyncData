@@ -714,6 +714,13 @@ export interface G9SyncClientStore {
   getChangeFeedFloor(signal?: AbortSignal): Promise<number>;
   getRejections(signal?: AbortSignal): Promise<G9SyncRejection[]>;
   retryRejected(localTable: string | null, key: string | null, signal?: AbortSignal): Promise<number>;
+  /**
+   * `RetryRejectedRowsAsync` (1.5.22, ADR-0080): clears the rejection of exactly these rows (server table id + key) so the same run
+   * pushes them once more. Optional: a store without it leaves those refusals parked, as before.
+   */
+  retryRejectedRows?(rows: readonly { tableId: number; key: string }[], signal?: AbortSignal): Promise<number>;
+  /** `ResequencePendingAsync` (1.5.22, ADR-0080): new local sequences for these pending rows, in this order. Optional. */
+  resequencePending?(rows: readonly { localTable: string; key: string }[], signal?: AbortSignal): Promise<number>;
   /** Gives up the local change of rejected rows and takes the server's copy (LES-0070); run a forced reconcile after it. */
   revertRejected(localTable: string | null, key: string | null, signal?: AbortSignal): Promise<number>;
   markDirty(localTable: string, keys: readonly string[], signal?: AbortSignal): Promise<number>;

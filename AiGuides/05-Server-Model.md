@@ -30,7 +30,7 @@ model.Table("Operation", "Pot", t => t
     .Computed("CanEdit", G9ESyncColumnType.Boolean, "{row}.\"OwnerId\" = @UserId")   // folded into reconcile hashes
     .Direction(G9ESyncDirection.Bidirectional)                  // DownloadOnly: no client capture at all
     .Conflicts(G9EConflictPolicy.ColumnMerge)
-    .OrderedApply(true)                                         // force device-order row-by-row apply
+    .OrderedApply(true)                                         // force device order, strictly one row after another (no runs, ADR-0079)
     .WriteRule("{row}.\"IsLocked\" = false"));                  // must hold before and after an uploaded change
 ```
 

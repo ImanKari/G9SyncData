@@ -189,7 +189,11 @@ row-metadata statement per table are cached in the `ApplyContext`; the dirty-row
   the id and the sequence bound, so a retry is recognised server-side.
 - The acknowledgement clears `dirty` only for rows with `local_seq <= MaxSequence`; a row edited meanwhile stays dirty.
   Rejections set `rejected = 1` (until the row is edited again, `RetryRejectedAsync` or `RevertRejectedAsync`). Canonical rows from
-  the server are applied.
+  the server are applied. A rejection-cap result (ADR-0078) goes through the same method: it names refusals only, so they are
+  parked and every other row of the batch stays pending for the next batch.
+- `RetryRejectedRowsAsync((tableId, key)[])` (1.5.22, ADR-0080): clears exactly these rejections - by SERVER table id, as a push
+  result names them - in one transaction, keeping each row's `local_seq` (the engine's second push round sends them at the head of
+  the queue). A row no longer rejected is skipped and not counted.
 - `KeepLostConflicts` (1.5.6, LES-0072): a conflict the device LOST is kept, not overwritten. Before the apply the store reads each
   conflicted row as it was sent (`ReadLostConflicts`; a row edited again after the batch is skipped — the apply leaves it alone
   anyway; both sides deleting is not a loss; a column merge whose overlap is empty is not either). After the canonical rows:

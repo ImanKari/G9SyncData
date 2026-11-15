@@ -63,6 +63,126 @@ public sealed class G9CRowWriteContext
     ///     server's error log (AgriPad QA, 2026-10-21).
     /// </summary>
     public bool Ordered { get; init; }
+
+    /// <summary>
+    ///     The unique indexes beyond the key that make the table <see cref="Ordered" />, as the store found them (1.5.22, ADR-0079) - or
+    ///     null when the order was ASKED for (<c>OrderedApply(true)</c>) or an index is on an expression. With them a writer may write
+    ///     consecutive rows TOGETHER as long as no two of them claim or release the same value of one of these indexes
+    ///     (<see cref="G9COrderedSegments" />): device order then cannot matter between them. Null means one row after another.
+    /// </summary>
+    public IReadOnlyList<G9CUniqueIndex>? UniqueIndexes { get; init; }
+}
+
+/// <summary>A unique index beyond the key: the values an ordered write claims (ADR-0079).</summary>
+public sealed class G9CUniqueIndex
+{
+    public required string Name { get; init; }
+
+    /// <summary>The indexed columns, in index order.</summary>
+    public required IReadOnlyList<string> Columns { get; init; }
+
+    /// <summary>Columns its partial predicate reads (<c>WHERE "IsCurrent"</c>): writing one can claim or release a value.</summary>
+    public IReadOnlyList<string> PredicateColumns { get; init; } = [];
+
+    /// <summary>NULLS NOT DISTINCT: a null is a value like any other. Otherwise a row with a null in the index claims nothing.</summary>
+    public bool NullsNotDistinct { get; init; }
+}
+
+/// <summary>
+///     Splits the rows of an ordered table into runs that may be written in one go (ADR-0079). Device order matters only between rows
+///     that claim or release the same value of a unique index: a release by a flag and a claim by an insert, a swap. Every other pair
+///     commutes, so a run of rows that touch distinct values is written as one unit of work - the bulk planting of 1,243 placements is
+///     one SaveChanges instead of 1,243 round trips - and a row that may release a value it does not name (an update that writes an
+///     indexed or predicate column, whose OLD value the writer does not see) is written alone, in its place.
+///     <para>
+///         Conservative by construction: a claim is assumed even when a partial predicate would exclude the row, and text values are
+///         compared case-insensitively. Both can only end a run early, never let two dependent rows share one.
+///     </para>
+/// </summary>
+public sealed class G9COrderedSegments
+{
+    private readonly IReadOnlyList<G9CUniqueIndex> _indexes;
+    private readonly HashSet<string> _claims = new(StringComparer.Ordinal);
+
+    public G9COrderedSegments(IReadOnlyList<G9CUniqueIndex> indexes)
+    {
+        ArgumentNullException.ThrowIfNull(indexes);
+        _indexes = indexes;
+    }
+
+    /// <summary>Rows waiting in the current run.</summary>
+    public int Pending { get; private set; }
+
+    /// <summary>How the next row joins: <see cref="Step.Join" /> the run, <see cref="Step.NewRun" /> after the run is written, or <see cref="Step.Alone" />.</summary>
+    public enum Step : byte
+    {
+        Join,
+        NewRun,
+        Alone
+    }
+
+    /// <summary>Decides for <paramref name="row" /> and records its claims; call <see cref="Written" /> whenever the pending rows were written.</summary>
+    public Step Add(G9CRowWrite row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        var claims = new List<string>();
+        if (row.Op == G9ERowWriteOp.Upsert && !Claims(row, claims))
+        {
+            return Step.Alone;
+        }
+
+        var collides = claims.Any(_claims.Contains);
+        var step = collides && Pending > 0 ? Step.NewRun : Step.Join;
+        if (step == Step.NewRun) Written();
+        foreach (var claim in claims) _claims.Add(claim);
+        Pending++;
+        return step;
+    }
+
+    /// <summary>The pending rows were written: the next run starts empty.</summary>
+    public void Written()
+    {
+        _claims.Clear();
+        Pending = 0;
+    }
+
+    /// <summary>False when the row may touch a value it does not name (it must be written alone).</summary>
+    private bool Claims(G9CRowWrite row, List<string> claims)
+    {
+        foreach (var index in _indexes)
+        {
+            if (row.Exists)
+            {
+                // An update that writes an indexed or predicate column releases its OLD value, which the row does not carry.
+                if (index.Columns.Any(row.Values.ContainsKey) || index.PredicateColumns.Any(row.Values.ContainsKey)) return false;
+                continue;
+            }
+
+            var values = new string[index.Columns.Count];
+            var hasNull = false;
+            for (var i = 0; i < index.Columns.Count; i++)
+            {
+                if (!row.Values.TryGetValue(index.Columns[i], out var value)) return false;   // an insert that does not say what it claims
+                if (value is null) hasNull = true;
+                values[i] = Normalize(value);
+            }
+
+            if (hasNull && !index.NullsNotDistinct) continue;   // NULLS DISTINCT: a null claims nothing
+            claims.Add(index.Name + "\u0001" + string.Join('\u0001', values));
+        }
+
+        return true;
+    }
+
+    private static string Normalize(object? value) => value switch
+    {
+        null => "\u0000",
+        string text => text.ToUpperInvariant(),
+        Guid guid => guid.ToString("D"),
+        IFormattable formattable => formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+        byte[] bytes => Convert.ToHexString(bytes),
+        _ => value.ToString() ?? string.Empty
+    };
 }
 
 /// <summary>

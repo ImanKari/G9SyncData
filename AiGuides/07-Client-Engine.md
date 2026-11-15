@@ -182,8 +182,16 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 - `G9CSyncRunResult.ModelProblems` - the columns the server dropped at hello, logged once per engine (event 20022).
 - `G9CSyncRunResult.Changes.Diagnostics` / `.UnchangedRows` - see [08](08-Client-Sqlite.md).
 - `GetChangeFeedFloorAsync()` - ADR-0059.
-- **Push splitting (ADR-0063).** `G9S-REJ-TOO-MANY` halves the batch and retries, down to one row, and grows back after a success
-  (event 20023). The old behaviour - repeat the identical batch for ever - blocked every later upload.
+- ⛔ **A push is one set-based server transaction; its cost is per PUSH, not per row** (ADR-0017). An upload that is slow is too many
+  round trips (or a fixed overhead per push - read the server's 21003 split), never "the server goes row by row". Every rule below
+  exists to cut the number of pushes.
+- **Rejection cap (ADR-0078, 1.5.22).** A `G9S-REJ-TOO-MANY` RESULT that names its refusals: they are parked
+  (`ApplyPushResultAsync`, event 20031) and the rest of the batch is sent again at once. **Push splitting (ADR-0063)** remains only
+  for a server that names none (a hub error or an empty list): halve the batch, down to one row, grow back after a success (event
+  20023) - the slow path, one full rolled-back push per halving.
+- **Push rounds (ADR-0080, 1.5.22).** `PushAllAsync` = `PushRoundAsync` once, then - when refusals a later row may cure
+  (leaves/outside scope, 23503) were followed by another batch - `RetryRejectedRowsAsync` for all of them and a second round whose
+  batch holds them all (`max(PushBatchRows, re-armed)`, the server's limit wins). Once per run; refused again = parked (event 20032).
 - **Local store failures (ADR-0068)** are normalised from `IG9SyncLocalStoreFailure`: `G9S-LOCAL-CORRUPT` and
   `G9S-LOCAL-DISK-FULL` end the run; `G9S-LOCAL-BUSY` and `G9S-SRV-BUSY` are transient.
 - Event ids: 20019 push failure (was sharing 20013 with transient retry), 20021 stages pruned, 20022 model problems, 20023 push

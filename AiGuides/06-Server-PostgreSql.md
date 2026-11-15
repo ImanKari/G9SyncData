@@ -197,7 +197,19 @@ One `READ COMMITTED` transaction per push:
    attempts, then `G9S-SERVER-ERROR`.
 7. Store `last_push_batch` and the serialised result; commit.
 
-More than `MaxRejectionsPerPush` rejections fail the whole push with `G9S-REJ-TOO-MANY`.
+More than `MaxRejectionsPerPush` rejections roll the whole push back with `G9S-REJ-TOO-MANY`. Since 1.5.22 that is answered as a
+RESULT (ADR-0078): `Error` plus `Rejections` = every refusal found so far, including the rows bisection had isolated
+(`AddIsolatedFailuresAsync`); no accepted rows, no batch id recorded; event 22013. Only the cap (`RejectionCapExceededException`)
+answers this way - a push too large for `MaxPushRows` / the byte limits still throws.
+
+**Missing parents (ADR-0081, 1.5.22)**: before step 4, one `UPDATE` per foreign key (`RejectMissingParentsAsync`, keys read at
+startup by `ReadForeignKeysAsync`) refuses every staged upsert whose parent is absent - 23503 with the constraint's name, event 22014 -
+so the commonest refusal never reaches a failed statement. DEFERRABLE and self-referencing keys are left to the database.
+
+⛔ **Nothing here is per row except bisection**, and bisection runs only when a statement FAILS: staging (COPY), authorisation,
+conflicts, held values, the apply of an unordered table and the post-write check are statements over the whole staged set. A push
+costs about the same at 50 rows and at 1,000; an upload that is slow is too many pushes or a fixed cost per push - read the engine's
+push line (21003: auth, slot, receive, apply, after commit).
 
 **Held values (1.5.14, LES-0086, `DropHeldValuesAsync`).** Between the conflict masks and the conflict policy, every staged upsert that
 is in conflict (an existing row, not deleted on the server) has its changed columns compared with the stored row - `(write
@@ -228,9 +240,13 @@ for its keys, `ApplyColumns` sets `g9_apply_mask = g9_dirty_mask & mask` per dis
 the batch's staged rows (`WriteThroughWriterAsync`: key, op, exists, and only the columns in `coalesce(g9_apply_mask, g9_dirty_mask)`
 for updates). Isolation catches `RowFailure` — a row-level `PostgresException` or `G9CRowRejectedException` anywhere in the exception
 chain — and bisects exactly as for SQL. Written rows are returned as canonical rows.
-⛔ **An ordered table stays ordered through a writer** (`G9CRowWriteContext.Ordered`, LES-0069): the rows arrive in `g9_seq` order and
-the writer must write them one after another — the EF writer calls `SaveChanges` after each row. One `SaveChanges` for the batch let EF
-sort the statements itself (a table's updates by primary key), and a partial unique index is invisible to that sort.
+⛔ **An ordered table stays ordered through a writer** (`G9CRowWriteContext.Ordered`, LES-0069): the rows arrive in `g9_seq` order. One
+`SaveChanges` for the whole batch let EF sort the statements itself (a table's updates by primary key), and a partial unique index is
+invisible to that sort. Since 1.5.22 (ADR-0079) the writer gets the indexes (`UniqueIndexes`: columns, predicate columns, NULLS NOT
+DISTINCT - read at startup by `ReadUniqueIndexesAsync`) and writes RUNS (`G9COrderedSegments`): rows claiming distinct values in one
+`SaveChanges`, a second claim of a value in the next run, an update writing an indexed or predicate column (a release it cannot name)
+alone in its place. `UniqueIndexes` is null - strictly one `SaveChanges` per row, as until 1.5.21 - when `OrderedApply(true)` was set
+explicitly or an index has an expression.
 
 **Commands** (ADR-0025, `G9CPostgresSyncStore.Commands.cs`) run between step 2 and step 3: outcomes already in
 `g9sync.commands (client_id, command_id, …, status, code, message, result, executed_at)` are returned as stored; every other command

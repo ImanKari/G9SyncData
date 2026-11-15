@@ -1497,7 +1497,8 @@ the one unbounded door. Defaults now fit Npgsql's default pool: 48 pulls + 32 pu
 
 ## ADR-0063 — A push that is refused for too many rejections is split, not repeated
 
-**Status:** accepted (2026-09-21).
+**Status:** accepted (2026-09-21); since 1.5.22 the fallback for a server that does not name its refusals - ADR-0078 parks them in
+one round trip.
 
 **Context.** A push with more than `MaxRejectionsPerPush` rejected rows is rolled back whole. The client then retried the identical
 batch, which failed identically, for ever: one bad import and the device never uploaded anything again - including the good rows
@@ -1893,3 +1894,88 @@ applied, never handed to a row writer, in no effect. The comparison runs under a
 no new version and no effect (a state-transition handler does not run twice for the same row). Cost: one join by key over the rows
 already in conflict - nothing for a push without conflicts. Not done: comparing rows that are NOT in conflict (an ordinary update with
 an unchanged value) - those apply as before, which keeps the write path unchanged where nobody was ever misinformed.
+
+## ADR-0078 — A push rolled back for the rejection cap names the rows it refused
+
+**Status:** accepted (2026-11-15, 1.5.22). LES-0093. Amends ADR-0063.
+
+**Context.** Over `MaxRejectionsPerPush` the server rolled the push back and answered with an error alone. The device could only halve its
+batch (ADR-0063) - and every halving is a FULL push the server applies, checks and rolls back. Measured on a tablet: 954 → 477 → 238 →
+119 → 59 → 29 rows, six pushes of the same fixed cost with nothing landing, then an endless 58-rolled-back / 29-refused alternation
+that parked 29 rows per two pushes: 1,243 refused rows took over half an hour, and the progress showed nothing.
+
+**Decision.** The cap stays (a systematic problem must not half-apply), but the store answers it as a RESULT, not a hub error:
+`G9DtPushResult.Error` = `G9S-REJ-TOO-MANY` and `Rejections` = every refusal found before the push was given up - the set-based ones
+(scope, permission, conflicts, validators) and the rows bisection had isolated so far. Nothing was committed: no accepted rows, no
+conflicts, no canonical rows, and the batch id is not recorded. A client from 1.5.22 parks exactly the named rows (they are rejected
+like any refusal) and sends the rest at once under a new batch id (event 20031); with no row named it halves as before. A push too
+LARGE (rows, bytes) is a different `RejectTooMany` (`RejectionCapExceededException` is only the cap) and still throws.
+
+**Consequences.** One round trip per distinct cause instead of a logarithmic series per batch. Old clients see the same error they
+always saw (they throw on `Result.Error`), so the server can be upgraded first. The in-memory transport's `PushResultFilter` answers as
+an older server would (`ServerPipelineTests`).
+
+## ADR-0079 — An ordered table is written in runs, not one row at a time
+
+**Status:** accepted (2026-11-15, 1.5.22). LES-0093.
+
+**Context.** A table with a unique index beyond its key is applied in device order (LES-0069: an ORM sorts one unit of work by its own
+rules, and a release by a flag plus a claim by an insert failed claim-first). The EF Core writer did that with one `SaveChangesAsync`
+PER ROW: a round trip each, and `DetectChanges` plus the application's SaveChanges logic over every row tracked so far - O(n²). A bulk
+planting of 1,243 rows of such a table cost 1,243 round trips.
+
+**Decision.** Device order matters only between rows that claim or release the SAME value of one of those indexes. The store reads the
+indexes once (columns, the columns a partial predicate reads, NULLS NOT DISTINCT; `pg_index` + `pg_get_expr`) and hands them to the
+writer (`G9CRowWriteContext.UniqueIndexes`). `G9COrderedSegments` cuts the rows into runs: an insert claims its index values (a null
+claims nothing unless NULLS NOT DISTINCT; text compared without case); a second claim of a value starts a new run; an update that
+writes an indexed or predicate column (it releases an OLD value the row does not carry) or an insert missing an index column is
+written ALONE, in its place; deletes claim nothing. Each run is one `SaveChangesAsync`. Null metadata - `OrderedApply(true)` asked
+for explicitly, or an index on an expression - keeps the strict row-by-row write.
+
+**Consequences.** A bulk insert of distinct values is one unit of work (`EfCoreRowWriterTests.Many_new_rows_*`: 300 rows, ≤ 2
+saves); a release and its claim keep their order (`A_release_and_its_claim_inside_a_bulk_upload_*`). Conservative by construction:
+assuming a claim a partial predicate would exclude, or folding case, can only end a run early. A row that fails still fails its
+run's SaveChanges and is isolated by bisection as before. The SQL path for ordered tables was already batched (250 statements per
+round trip) and is unchanged.
+
+## ADR-0080 — A refusal a later row may cure gets one more push in the same run
+
+**Status:** accepted (2026-11-15, 1.5.22). LES-0093.
+
+**Context.** A batch is a PREFIX of the queue (ADR-0017). A row whose scope runs through a row of a later table (LES-0062: a new tree is
+in a farm only through its placement) is fine inside one push - post-write authorisation waits for the whole push - but when the batch
+boundary falls between them the parent goes alone (`G9S-REJ-LEAVES-SCOPE`) and the child then lacks its parent (23503). Both were
+parked for good: an application that wrote 1,243 parents before their 1,243 children could never upload them.
+
+**Decision.** In one run the engine keeps the refusals a later row may cure - leaves or outside scope, or SQLSTATE 23503 - and, when
+another batch came AFTER one of them (it may have carried what the refused row lacked), re-arms ALL of them once
+(`IG9SyncClientStore.RetryRejectedRowsAsync`, by server table id and key; event 20032) and pushes them in a second round whose batch
+holds at least as many rows as were re-armed (the server's row limit wins): they are the head of the queue and travel together.
+Refused again, they stay parked. Refusals of the last batch alone are not sent again - nothing after them could change the verdict.
+
+**Consequences.** Parents and children parted by a batch boundary land in the same run. A row truly outside costs ONE extra push once
+- it is parked afterwards and no later run sends it. A store without the new method returns 0 and behaves as before. The TypeScript
+twin does the same (`_pushRound`, optional `retryRejectedRows`). Applications should still write a parent next to the rows its scope
+depends on: the second round is a safety net, not the plan. `ResequencePendingAsync` (both clients) re-orders a queue an older
+application wrote parents-first, in one transaction.
+
+## ADR-0081 — A missing parent is refused for the whole set before the write, not found by bisection
+
+**Status:** accepted (2026-11-15, 1.5.22). LES-0093.
+
+**Context.** A row whose parent does not exist (23503) was found only when its write FAILED: the staged set was then bisected under
+savepoints until each refused row stood alone - a few round trips per refused row, an error line per failed statement, and the most
+common refusal of all (a child whose parent was refused, deleted or never sent). 60 picks of a deleted area meant hundreds of
+statements; a parented bulk planting refused for its parents cost the same.
+
+**Decision.** The store reads each table's foreign keys at startup (`pg_constraint`: columns, referenced table and columns,
+DEFERRABLE; self-references excluded) and, before step 6 of the apply, refuses in ONE `UPDATE` per key every staged upsert that writes
+the whole key (insert, or an update whose apply mask holds it), has no null in it (MATCH SIMPLE) and whose parent is not present -
+code `G9S-REJ-CONSTRAINT`, SQLSTATE 23503 and the constraint's name, as the database would report it (event 22014). Parents in the
+same push are found: their table applied earlier (model order). A DEFERRABLE or self-referencing key, or a key the push does not
+carry whole, is left to the database.
+
+**Consequences.** No statement fails for a missing parent, so no bisection and no error lines (`EfCoreRowWriterTests.Rows_whose_parent_
+is_missing_*`: 40 orphans, 0 failed statements). The refusals count toward the rejection cap and are named in its answer (ADR-0078).
+Bisection remains for the failures only the database can find (unique violations, check constraints, application rejections) - still
+per row, and each one is therefore worth a set-based check of its own when it becomes common.

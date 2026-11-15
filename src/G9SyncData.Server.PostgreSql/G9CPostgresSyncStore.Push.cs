@@ -32,7 +32,15 @@ public sealed partial class G9CPostgresSyncStore
         ArgumentNullException.ThrowIfNull(request);
         EnsureInitialized();
         var result = new G9DtPushResult { BatchId = request.BatchId };
-        var work = PlanPush(request, result);
+        List<PushWork> work;
+        try
+        {
+            work = PlanPush(request, result);
+        }
+        catch (RejectionCapExceededException exception)
+        {
+            return RolledBackForRejections(request.BatchId, result.Rejections, exception);
+        }
 
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
@@ -73,6 +81,24 @@ public sealed partial class G9CPostgresSyncStore
             return replay;
         }
 
+        try
+        {
+            return await ApplyPushBodyAsync(connection, transaction, request, work, result, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RejectionCapExceededException exception)
+        {
+            // The cap is a verdict on the rows, not a failure of the server: roll everything back, as before, and say WHICH rows,
+            // so the device parks them in one round trip instead of halving its batch down to them (ADR-0078).
+            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            LogPushRolledBackForRejections(_logger, request.ClientId, request.BatchId, result.Rejections.Count);
+            return RolledBackForRejections(request.BatchId, result.Rejections, exception);
+        }
+    }
+
+    /// <summary>Steps 2-7 of <see cref="ApplyPushAsync" />: everything after the client row is locked and the batch is known to be new.</summary>
+    private async Task<G9DtPushResult> ApplyPushBodyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request,
+        List<PushWork> work, G9DtPushResult result, CancellationToken cancellationToken)
+    {
         await ExecuteAsync(connection, transaction, "SELECT set_config('g9sync.origin', @g9_origin, true)", cancellationToken,
             P("g9_origin", NpgsqlDbType.Text, request.ClientId.ToString())).ConfigureAwait(false);
 
@@ -392,6 +418,9 @@ public sealed partial class G9CPostgresSyncStore
             }
         }
 
+        // 5b. a missing parent, for the whole set at once (ADR-0081) - not found row by row by bisection after a failed statement
+        if (!staged.Deletes) await RejectMissingParentsAsync(connection, transaction, table, columns, stage, ct).ConfigureAwait(false);
+
         // 6. apply with isolation (post-write authorisation follows once every table is applied)
         var rows = new List<ApplyRow>();
         // A row whose every value the server already holds is accepted without being written (DropHeldValuesAsync, LES-0086).
@@ -413,11 +442,22 @@ public sealed partial class G9CPostgresSyncStore
             state.WriteContext = new G9CRowWriteContext
             {
                 Table = model, ClientId = request.ClientId, BatchId = request.BatchId, Caller = request.Caller, Auth = request.Auth,
-                Connection = connection, Transaction = transaction, Services = request.Services, Ordered = table.Ordered
+                Connection = connection, Transaction = transaction, Services = request.Services, Ordered = table.Ordered,
+                UniqueIndexes = table.Ordered ? table.WriterUniqueIndexes : null
             };
         }
 
-        await ApplyIsolatedAsync(state, rows, ct).ConfigureAwait(false);
+        try
+        {
+            await ApplyIsolatedAsync(state, rows, ct).ConfigureAwait(false);
+        }
+        catch (RejectionCapExceededException)
+        {
+            // The rows bisection isolated so far are refusals too: add them to the answer, so the device parks them with the rest.
+            await AddIsolatedFailuresAsync(state, result, ct).ConfigureAwait(false);
+            throw;
+        }
+
         if (staged.AuthPredicate is not null && !staged.Deletes)
         {
             var check = new WriteCheck(table, stage, staged.AuthPredicate, staged.AuthBindings, null);
@@ -930,6 +970,64 @@ public sealed partial class G9CPostgresSyncStore
         await state.Writer!.WriteAsync(state.WriteContext!, writes, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    ///     Refuses, in ONE statement per foreign key, every staged upsert whose parent row does not exist (ADR-0081): SQLSTATE 23503 with
+    ///     the constraint's name, as the database would. Until 1.5.22 such rows were found only after a statement failed, by bisection
+    ///     under savepoints - a few round trips PER refused row (60 picks of a deleted area: hundreds). Checked: a row that writes every
+    ///     column of the key (an insert, or an update whose apply mask holds them), MATCH SIMPLE (any null = no check), against the state
+    ///     of the push so far - a parent table applies earlier (model order), so a parent in the same push is found. A DEFERRABLE key is
+    ///     left to the database (it may be satisfied later in the transaction), and anything this misses still fails its statement and
+    ///     is isolated by bisection as before.
+    /// </summary>
+    private async Task RejectMissingParentsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table, PgBoundColumn[] columns,
+        string stage, CancellationToken ct)
+    {
+        foreach (var key in table.ForeignKeys)
+        {
+            if (key.Deferrable) continue;
+            var indexes = key.Columns.Select(c => Array.FindIndex(columns, b => b.Db is not null && string.Equals(b.Db.DbName, c, StringComparison.Ordinal))).ToArray();
+            if (indexes.Any(i => i < 0 || i >= 63)) continue;   // the push does not carry the whole key: the database judges it
+
+            var mask = indexes.Aggregate(0L, (m, i) => m | (1L << i));
+            var match = string.Join(" AND ", key.ReferencedColumns.Select((rc, n) => $"p.{PgNames.Quote(rc)} = {ValueExpression(columns[indexes[n]], "s")}"));
+            var notNull = string.Join(" AND ", indexes.Select(i => $"s.{columns[i].Db!.Quoted} IS NOT NULL"));
+            var rejected = await ExecuteCountAsync(connection, transaction, $"""
+                UPDATE {stage} AS s
+                   SET g9_action = 0, g9_code = @g9_code, g9_sqlstate = '23503', g9_constraint = @g9_constraint, g9_column = @g9_column,
+                       g9_message = @g9_message
+                 WHERE s.g9_action = 1 AND s.g9_op = 1 AND (coalesce(s.g9_apply_mask, s.g9_dirty_mask) & {mask}) = {mask} AND {notNull}
+                   AND NOT EXISTS (SELECT 1 FROM {key.ReferencedTable} AS p WHERE {match})
+                """, ct,
+                P("g9_code", NpgsqlDbType.Text, G9SyncErrorCodes.RejectConstraint),
+                P("g9_constraint", NpgsqlDbType.Text, key.Name),
+                P("g9_column", NpgsqlDbType.Text, key.Columns[0]),
+                P("g9_message", NpgsqlDbType.Text,
+                    $"insert or update on table \"{table.Model.Name}\" violates foreign key constraint \"{key.Name}\": the {string.Join(", ", key.Columns)} it names is not present in {key.ReferencedTable}"))
+                .ConfigureAwait(false);
+            if (rejected > 0) LogMissingParentsRejected(_logger, rejected, table.Model.LogicalName, key.Name);
+        }
+    }
+
+    /// <summary>The rows bisection isolated before the rejection cap stopped it, as refusals of the answer (ADR-0078).</summary>
+    private async Task AddIsolatedFailuresAsync(ApplyState state, G9DtPushResult result, CancellationToken ct)
+    {
+        if (state.Failures.Count == 0) return;
+        var table = state.Table;
+        await using var command = Command(state.Connection, state.Transaction,
+            $"SELECT g9_seq, {PgTypes.KeyText(table.Model.KeyType, "g9_key")} FROM {state.Stage} WHERE g9_seq = ANY(@g9_seqs)");
+        command.Parameters.Add(P("g9_seqs", NpgsqlDbType.Array | NpgsqlDbType.Bigint, state.Failures.Keys.ToArray()));
+        await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var failure = state.Failures[reader.GetInt64(0)];
+            result.Rejections.Add(new G9DtRowRejection
+            {
+                TableId = table.TableId, Key = reader.GetString(1), Code = failure.Code, Message = failure.Message, SqlState = failure.SqlState,
+                Constraint = failure.Constraint, Column = failure.Column, Details = failure.Details
+            });
+        }
+    }
+
     private async Task MarkFailureAsync(ApplyState state, long seq, RowFailure failure, CancellationToken ct)
     {
         await ExecuteAsync(state.Connection, state.Transaction,
@@ -1161,7 +1259,34 @@ public sealed partial class G9CPostgresSyncStore
     }
 
     private static G9CSyncException TooManyRejections(int max) =>
-        new(G9SyncErrorCodes.RejectTooMany, $"More than {max} rows of this push were rejected; the whole push was rolled back (this signals a systematic problem, not bad rows).");
+        new RejectionCapExceededException($"More than {max} rows of this push were rejected; the whole push was rolled back (this signals a systematic problem, not bad rows).");
+
+    /// <summary>
+    ///     The rejection cap (<see cref="G9SyncErrorCodes.RejectTooMany" />) as opposed to a push too LARGE (rows, bytes): only this one
+    ///     answers with the refusals it found (ADR-0078), because only for it are they the reason the push was rolled back.
+    /// </summary>
+    private sealed class RejectionCapExceededException(string message) : G9CSyncException(G9SyncErrorCodes.RejectTooMany, message);
+
+    /// <summary>
+    ///     A push rolled back for the rejection cap, answered as a RESULT: <see cref="G9DtPushResult.Error" /> carries the code, and
+    ///     <see cref="G9DtPushResult.Rejections" /> the refusals found before the push was given up (ADR-0078). Nothing was written, so
+    ///     the result has no accepted rows, conflicts or canonical rows, and the batch id is not recorded: a client that parks the
+    ///     refused rows sends the rest under a new id. A client before 1.5.22 throws on the error exactly as it did on the hub error.
+    /// </summary>
+    private static G9DtPushResult RolledBackForRejections(long batchId, IEnumerable<G9DtRowRejection> rejections, G9CSyncException exception) => new()
+    {
+        BatchId = batchId,
+        Rejections = rejections.ToList(),
+        Error = G9DtSyncError.From(exception)
+    };
+
+    [LoggerMessage(EventId = 22014, Level = LogLevel.Warning,
+        Message = "Refused {Count} uploaded row(s) of {Table} at once: their parent is missing ({Constraint}, 23503)")]
+    private static partial void LogMissingParentsRejected(ILogger logger, int count, string table, string constraint);
+
+    [LoggerMessage(EventId = 22013, Level = LogLevel.Warning,
+        Message = "Push from client {ClientId} batch {BatchId} rolled back: more rows were rejected than one push may reject; {Count} refusal(s) returned so the device parks them at once")]
+    private static partial void LogPushRolledBackForRejections(ILogger logger, Guid clientId, long batchId, int count);
 
     [LoggerMessage(EventId = 22010, Level = LogLevel.Warning, Message = "Rejected upload row {Seq} of {Table}: {SqlState} {Constraint}")]
     private static partial void LogRowRejected(ILogger logger, string table, long seq, string sqlState, string? constraint);

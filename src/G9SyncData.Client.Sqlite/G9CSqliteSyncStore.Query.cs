@@ -513,6 +513,88 @@ public sealed partial class G9CSqliteSyncStore
         return rejections;
     }
 
+    public async Task<int> ResequencePendingAsync(IReadOnlyList<(string LocalTable, string Key)> rows, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        EnsureInitialized();
+        if (rows.Count == 0) return 0;
+        var resolved = rows.Select(r =>
+        {
+            var table = GetLocal(r.LocalTable);
+            return (table.Tid, Key: G9CSyncKey.TryNormalize(table.Model.KeyType, r.Key, out var canonical) ? canonical : r.Key);
+        }).ToList();
+
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            using var transaction = connection.BeginTransaction(deferred: false);
+            // A row of the batch in flight keeps its sequence: the retry of that batch is a prefix up to it (BuildPushBatchAsync).
+            var inflight = Meta(connection, transaction, "inflight_max_seq");
+            var first = Convert.ToInt64(Scalar(connection, transaction, "SELECT seq FROM g9_clock WHERE id = 1"), CultureInfo.InvariantCulture);
+            using var command = Command(connection, transaction,
+                "UPDATE g9_rows SET local_seq = $s WHERE tid = $t AND pk = $pk AND dirty <> 0" + (inflight is null ? string.Empty : " AND local_seq > $imax"));
+            command.Parameters.Add("$s", SqliteType.Integer);
+            command.Parameters.Add("$t", SqliteType.Integer);
+            command.Parameters.Add("$pk", SqliteType.Text);
+            if (inflight is not null) command.Parameters.AddWithValue("$imax", long.Parse(inflight, CultureInfo.InvariantCulture));
+            var moved = 0;
+            foreach (var (tid, key) in resolved)
+            {
+                command.Parameters["$s"].Value = first + moved + 1;
+                command.Parameters["$t"].Value = tid;
+                command.Parameters["$pk"].Value = key;
+                if (command.ExecuteNonQuery() > 0) moved++;
+            }
+
+            if (moved > 0) Exec(connection, transaction, "UPDATE g9_clock SET seq = seq + $n WHERE id = 1", ("$n", moved));
+            transaction.Commit();
+            return moved;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<int> RetryRejectedRowsAsync(IReadOnlyCollection<(int TableId, string Key)> rows, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        EnsureInitialized();
+        if (rows.Count == 0) return 0;
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            using var transaction = connection.BeginTransaction(deferred: false);
+            using var command = Command(connection, transaction, "UPDATE g9_rows SET rejected = 0 WHERE tid = $t AND pk = $pk AND rejected = 1");
+            command.Parameters.Add("$t", SqliteType.Integer);
+            command.Parameters.Add("$pk", SqliteType.Text);
+            using var forget = Command(connection, transaction, "DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk");
+            forget.Parameters.Add("$t", SqliteType.Integer);
+            forget.Parameters.Add("$pk", SqliteType.Text);
+            var count = 0;
+            foreach (var (tableId, key) in rows)
+            {
+                if (!_byServerId.TryGetValue(tableId, out var table)) continue;
+                command.Parameters["$t"].Value = table.Tid;
+                command.Parameters["$pk"].Value = key;
+                if (command.ExecuteNonQuery() == 0) continue;
+                forget.Parameters["$t"].Value = table.Tid;
+                forget.Parameters["$pk"].Value = key;
+                forget.ExecuteNonQuery();
+                count++;
+            }
+
+            transaction.Commit();
+            return count;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task<int> RetryRejectedAsync(string? localTable, string? key, CancellationToken cancellationToken)
     {
         EnsureInitialized();

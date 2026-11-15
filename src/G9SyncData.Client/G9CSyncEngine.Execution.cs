@@ -542,16 +542,57 @@ public sealed partial class G9CSyncEngine
         return ordered;
     }
 
+    /// <summary>
+    ///     Pushes every pending row. A push is ONE set-based transaction on the server, whatever its size (ADR-0017): its cost is per
+    ///     push, not per row, so the number of round trips is what decides how long an upload takes.
+    ///     <para>
+    ///         ⛔ <b>A row's scope can depend on a row that travels LATER (ADR-0080).</b> A batch is a prefix of the queue, so a new tree
+    ///         can go in one push and the placement that puts it in a farm in the next: alone, the tree is outside every scope
+    ///         (<c>G9S-REJ-LEAVES-SCOPE</c>) and its placement then lacks its parent (23503). Such refusals - leaves/outside scope and
+    ///         a missing parent - from a batch that a later, ACCEPTED batch followed get ONE more push in this run, now with the rows
+    ///         they depended on already on the server. Refused again, they stay parked. Rows parked in an earlier run are not touched.
+    ///     </para>
+    /// </summary>
     private async Task<(int Pushed, int Accepted, int Rejected, int Conflicts)> PushAllAsync(IReadOnlyList<G9DtNegotiatedTable> negotiated,
         IReadOnlyList<G9CSyncSubscriptionRecord> subscriptions, int serverMaxRows, long serverMaxBytes, G9CSyncProgressTracker tracker, G9CApplyReport changes,
         CancellationToken ct)
     {
+        var deferred = new List<(int TableId, string Key)>();
+        var first = await PushRoundAsync(negotiated, subscriptions, serverMaxRows, serverMaxBytes, tracker, changes, deferred, 0, 0, ct).ConfigureAwait(false);
+        if (deferred.Count == 0 || ct.IsCancellationRequested) return first;
+
+        var rearmed = await _store.RetryRejectedRowsAsync(deferred, ct).ConfigureAwait(false);
+        if (rearmed == 0) return first;
+        LogPushDeferredResent(_logger, rearmed);
+        // The re-armed rows are exactly the ones that need each other: they travel in ONE push when the server allows that many rows
+        // (they are the oldest pending rows, so they are the head of the queue), or a batch boundary could part them again.
+        var second = await PushRoundAsync(negotiated, subscriptions, serverMaxRows, serverMaxBytes, tracker, changes, null, first.Pushed, rearmed, ct)
+            .ConfigureAwait(false);
+        return (first.Pushed + second.Pushed, first.Accepted + second.Accepted, first.Rejected - rearmed + second.Rejected, first.Conflicts + second.Conflicts);
+    }
+
+    /// <summary>A refusal that a row pushed LATER may cure (ADR-0080): the row ends outside every scope, or its parent was missing.</summary>
+    internal static bool MayBeCuredByLaterRows(G9DtRowRejection rejection) =>
+        rejection.Code is G9SyncErrorCodes.RejectLeavesScope or G9SyncErrorCodes.RejectOutsideScope
+        || string.Equals(rejection.SqlState, "23503", StringComparison.Ordinal);
+
+    private async Task<(int Pushed, int Accepted, int Rejected, int Conflicts)> PushRoundAsync(IReadOnlyList<G9DtNegotiatedTable> negotiated,
+        IReadOnlyList<G9CSyncSubscriptionRecord> subscriptions, int serverMaxRows, long serverMaxBytes, G9CSyncProgressTracker tracker, G9CApplyReport changes,
+        List<(int TableId, string Key)>? deferred, int pushedBefore, int minBatchRows, CancellationToken ct)
+    {
         int pushed = 0, accepted = 0, rejected = 0, conflicts = 0;
+        // Every refusal of this round a later row may cure, and whether another batch came after one of them (it may have carried
+        // what the refused row lacked). When one did, ALL of them go round once more - not only those before it: a placement refused
+        // for its missing tree in the LAST batch is cured by the very tree the second round sends with it. Refusals of the last batch
+        // alone are not: nothing was sent after them that could have changed the verdict.
+        var waiting = new List<(int TableId, string Key)>();
+        var cureSeen = false;
         var references = subscriptions.Select(s => s.ToReference()).ToList();
 
         // The server's limits win over the device's preference: a batch the server refuses would be refused on every retry. Bytes keep a
         // margin for the frame header and compression variance (the budget is estimated from values before encoding).
-        var targetRows = Math.Max(1, serverMaxRows > 0 ? Math.Min(_options.PushBatchRows, serverMaxRows) : _options.PushBatchRows);
+        var wantedRows = Math.Max(_options.PushBatchRows, minBatchRows);
+        var targetRows = Math.Max(1, serverMaxRows > 0 ? Math.Min(wantedRows, serverMaxRows) : wantedRows);
         var batchRows = targetRows;
         var batchBytes = serverMaxBytes > 0 ? (long)(serverMaxBytes * 0.9) : long.MaxValue;
         while (true)
@@ -577,15 +618,35 @@ public sealed partial class G9CSyncEngine
             try
             {
                 result = await WithRetryAsync(token => _transport.PushAsync(request, ToChunks(batch), token), ct).ConfigureAwait(false);
+                if (result.Error is { Code: G9SyncErrorCodes.RejectTooMany } && result.Rejections.Count > 0)
+                {
+                    // The server rolled the push back for the rejection cap AND said which rows it refused (ADR-0078, 1.5.22): park
+                    // exactly those and send the rest again at once. Nothing of the push was committed - the rows not named stay
+                    // pending. Halving down to the bad rows cost one full push per halving and parked 29 rows per two pushes.
+                    var parked = await _store.ApplyPushResultAsync(batch, result, ct).ConfigureAwait(false);
+                    if (parked.Rejected > 0)
+                    {
+                        rejected += (int)parked.Rejected;
+                        LogPushRefusalsParked(_logger, batch.BatchId, batch.RowCount, (int)parked.Rejected);
+                        if (deferred is not null)
+                        {
+                            if (waiting.Count > 0) cureSeen = true;
+                            waiting.AddRange(result.Rejections.Where(MayBeCuredByLaterRows).Select(r => (r.TableId, r.Key)));
+                        }
+
+                        continue;
+                    }
+                }
+
                 if (result.Error is not null) throw result.Error.ToException();
             }
             catch (G9CSyncException exception) when (exception.Code == G9SyncErrorCodes.RejectTooMany && batchRows > 1 && batch.RowCount > 1)
             {
-                // The server rolled the WHOLE push back: more rows were rejected than it accepts in one push. Sent again unchanged it
-                // fails the same way on every run, forever - one bad import and the device never uploads anything again (ADR-0063).
-                // Halve and send the smaller prefix under the same batch id (nothing of it was committed, so the server has not seen
-                // it). Below the server's rejection limit a push cannot hit that limit at all: the bad rows are then rejected one by
-                // one and parked, and everything else finally goes up.
+                // The server rolled the WHOLE push back: more rows were rejected than it accepts in one push, and (a server before
+                // 1.5.22) did not say which. Sent again unchanged it fails the same way on every run, forever - one bad import and the
+                // device never uploads anything again (ADR-0063). Halve and send the smaller prefix under the same batch id (nothing of
+                // it was committed). ⛔ This is the SLOW path: every halving is a full push the server applies and rolls back, and a
+                // prefix under the limit parks at most 50 rows per push - a server from 1.5.22 names the refused rows instead (above).
                 batchRows = Math.Max(1, Math.Min(batchRows, batch.RowCount) / 2);
                 LogPushSplit(_logger, batch.BatchId, batch.RowCount, batchRows);
                 continue;
@@ -602,8 +663,14 @@ public sealed partial class G9CSyncEngine
             // A conflict the device lost is kept on it as a rejection (LES-0072): refused work the operator must decide on.
             rejected += result.Rejections.Count + (int)report.ConflictsKept;
             conflicts += result.Conflicts.Count;
-            tracker.Report(pushed);
+            tracker.Report(pushedBefore + pushed);
             LogPushed(_logger, batch.BatchId, batch.RowCount, result.Rejections.Count, result.Conflicts.Count, result.AlreadyApplied);
+            if (deferred is not null)
+            {
+                // A batch after curable refusals may have carried what they lacked (ADR-0080): one more push is worth it.
+                if (waiting.Count > 0) cureSeen = true;
+                waiting.AddRange(result.Rejections.Where(MayBeCuredByLaterRows).Select(r => (r.TableId, r.Key)));
+            }
 
             if (report.Accepted + report.Rejected + report.Conflicts + report.CommandsCompleted == 0 && !result.AlreadyApplied)
             {
@@ -618,6 +685,7 @@ public sealed partial class G9CSyncEngine
             if (batchRows < targetRows) batchRows = Math.Min(targetRows, batchRows * 2);
         }
 
+        if (deferred is not null && cureSeen) deferred.AddRange(waiting.Distinct());
         return (pushed, accepted, rejected, conflicts);
     }
 
@@ -795,6 +863,14 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20023, Level = LogLevel.Warning,
         Message = "Push batch {BatchId} of {Rows} rows was rolled back for too many rejections; sending it again as {SmallerRows} rows so the valid rows get through")]
     private static partial void LogPushSplit(ILogger logger, long batchId, int rows, int smallerRows);
+
+    [LoggerMessage(EventId = 20031, Level = LogLevel.Warning,
+        Message = "Push batch {BatchId} of {Rows} rows was rolled back for too many rejections; parked the {Parked} refused row(s) the server named and sending the rest again")]
+    private static partial void LogPushRefusalsParked(ILogger logger, long batchId, int rows, int parked);
+
+    [LoggerMessage(EventId = 20032, Level = LogLevel.Information,
+        Message = "{Count} row(s) refused for a scope or a missing parent that later rows of this run may provide are pushed once more")]
+    private static partial void LogPushDeferredResent(ILogger logger, int count);
 
     [LoggerMessage(EventId = 20015, Level = LogLevel.Warning, Message = "Push batch {BatchId} changed no row state; stopping the push loop for this run")]
     private static partial void LogPushStalled(ILogger logger, long batchId);

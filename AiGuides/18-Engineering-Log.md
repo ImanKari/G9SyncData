@@ -1033,3 +1033,27 @@ moved nothing): the plan estimated and the pull read every delta part, a scoped 
 Lesson: measure a no-change run with many subscriptions before calling the engine cheap — a cost per held subscription hides in a
 test that holds three.
 
+## LES-0093 — 2026-11-15 · 2,520 queued rows that could never upload, a progress bar at 2 %, and "the push goes one by one"
+
+A tablet's application planted 1,243 trees at once and wrote every tree before every placement. Each sync stalled in the push for
+half an hour and was cancelled. Three separate faults, and one wrong belief that delayed the diagnosis:
+
+1. **A batch boundary parted parents from the rows that put them in scope** (ADR-0080). A new tree alone is outside every scope
+   (LEAVES-SCOPE); its placement in the next batch then lacks its parent (23503). Every one of them was parked for good.
+2. **The rejection cap made it crawl** (ADR-0078). Over 50 refusals the server rolled the push back without naming them, and the
+   device halved: 954 → 477 → 238 → 119 → 59 → 29 rows, six full pushes with nothing landing, then 58 rolled back / 29 refused
+   for ever after - 29 rows parked per two pushes. Every push took the SAME ~27 s round trip at 954 rows and at 59.
+3. **The EF writer wrote an ordered table one SaveChanges per row** (ADR-0079): the placements alone would have cost 1,243 round
+   trips and O(n²) change detection, even with the order fixed.
+4. **Every placement refused for its missing tree went through bisection** (ADR-0081): a failed statement, then savepoints until each
+   refused row stood alone - a few round trips per row. A missing parent is now refused for the whole set in one statement per key.
+
+The wrong belief: "the server processes the upload one row at a time". It does not - staging is COPY, authorisation, conflicts and
+the post-write check are set-based statements over the whole push (ADR-0017), and the cost of a push is per PUSH. Two things made
+the belief look true: the old comment "the bad rows are then rejected one by one and parked" (it meant: one per push at the bottom of
+the halving), and the per-row bisection, which runs only when a statement FAILS. Lesson: before calling sync slow per row, compare
+the time of a big and a small push; a constant time is round trips and fixed overhead, and the fix is fewer pushes. A path that
+really does work per row (bisection over many failures, a strict ordered write) is a defect to remove, not a property of the design.
+The server's push log line (21003) now splits the time - authorisation, push slot, receive, apply, after commit - so the next
+fixed cost is visible without guessing.
+

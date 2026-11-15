@@ -47,7 +47,7 @@ classify failures by code, never by message (plan P-19).
 | `G9S-CMD-UNKNOWN` | no server handler for the command's name and version | ship the handler before the app version that records the command |
 | `G9S-CMD-REJECTED` | a command handler refused without an application code | show the command's message |
 | `G9S-REJ-TOO-LARGE` | one row is larger than the server's announced `MaxPushBytes`; rejected on the device, every other row uploads | shrink the row (attachments belong in files) |
-| `G9S-REJ-TOO-MANY` | more rejections than `MaxRejectionsPerPush`: whole push failed | systematic bug; investigate |
+| `G9S-REJ-TOO-MANY` | more rejections than `MaxRejectionsPerPush`: whole push rolled back; since 1.5.22 answered as a push RESULT carrying the refusals (ADR-0078) - the client parks them and sends the rest. Also a push too large (rows, bytes): a hub error, the client halves | systematic bug; investigate |
 | `G9S-REJ-MALFORMED` | frame could not be decoded (server); since 1.5.15 also a row the DEVICE refused because a stored value cannot be encoded as its column type - `column_name` names it (LES-0088) | library bug (server); app data defect (device): fix the value, then send again |
 | `G9S-CON-SERVER-WINS` | client change dropped by ServerWins | canonical row applied |
 | `G9S-CON-COLUMNS` | ColumnMerge kept some server columns | canonical row applied |

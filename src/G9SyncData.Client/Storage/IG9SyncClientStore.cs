@@ -222,6 +222,21 @@ public interface IG9SyncClientStore : IAsyncDisposable
     Task<int> RetryRejectedAsync(string? localTable, string? key, CancellationToken cancellationToken);
 
     /// <summary>
+    ///     Clears the rejection of exactly these rows - named by SERVER table id and key, as a push result names them - so the same run
+    ///     pushes them once more (ADR-0080: a refusal a later row of the run may have cured). Rows no longer rejected are skipped.
+    ///     A store without it returns 0, and those refusals simply stay parked as before.
+    /// </summary>
+    Task<int> RetryRejectedRowsAsync(IReadOnlyCollection<(int TableId, string Key)> rows, CancellationToken cancellationToken) => Task.FromResult(0);
+
+    /// <summary>
+    ///     Gives these PENDING rows new local sequences in exactly the order given, after every row queued so far (1.5.22, ADR-0080): an
+    ///     application that queued parents and the rows that put them in scope far apart puts each pair side by side, so one batch carries
+    ///     both. Values, masks, rejections and record times are untouched; a clean row, an unknown key and a row of the batch in flight are
+    ///     skipped. Returns how many moved. A store without it returns 0.
+    /// </summary>
+    Task<int> ResequencePendingAsync(IReadOnlyList<(string LocalTable, string Key)> rows, CancellationToken cancellationToken) => Task.FromResult(0);
+
+    /// <summary>
     ///     Gives up the local change of rejected rows and takes the server's copy instead (LES-0070). A row the server never had
     ///     (<c>server_ver = 0</c> and held by no subscription) is removed locally; any other drops its pending change and gets
     ///     <c>server_ver = -1</c>, a version no server issues, and the subscriptions holding it become

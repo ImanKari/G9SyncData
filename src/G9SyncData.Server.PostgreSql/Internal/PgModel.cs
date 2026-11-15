@@ -55,11 +55,53 @@ internal sealed class PgTable
     public IReadOnlyList<string> RequiredUnwritableColumns { get; init; } = [];
 
     public required int ExtraUniqueIndexes { get; init; }
+
+    /// <summary>The unique indexes beyond the key (ADR-0079); <see cref="ExtraUniqueIndexes" /> is their count.</summary>
+    public IReadOnlyList<PgUniqueIndex> UniqueIndexes { get; init; } = [];
+
+    /// <summary>The table's foreign keys (ADR-0081): checked for the whole staged set before the apply.</summary>
+    public IReadOnlyList<PgForeignKey> ForeignKeys { get; init; } = [];
+
     public required double AverageRowBytes { get; init; }
 
     public bool Ordered => Model.OrderedApply ?? ExtraUniqueIndexes > 0;
 
+    /// <summary>
+    ///     What an ordered row writer may group by (<see cref="G9SyncData.Server.Pipeline.G9CRowWriteContext.UniqueIndexes" />): the
+    ///     indexes when the order is AUTOMATIC and every one is on plain columns, else null (strictly one row after another).
+    /// </summary>
+    public IReadOnlyList<G9SyncData.Server.Pipeline.G9CUniqueIndex>? WriterUniqueIndexes =>
+        Model.OrderedApply is null && UniqueIndexes.Count > 0 && UniqueIndexes.All(i => !i.HasExpression && i.Columns.Count > 0)
+            ? UniqueIndexes.Select(i => new G9SyncData.Server.Pipeline.G9CUniqueIndex
+            {
+                Name = i.Name, Columns = i.Columns, PredicateColumns = i.PredicateColumns, NullsNotDistinct = i.NullsNotDistinct
+            }).ToArray()
+            : null;
+
     public PgBoundColumn Bound(G9CSyncServerColumn column) => Columns[column.Name];
+}
+
+/// <summary>A foreign key of a table, as introspected (ADR-0081): what a staged upsert's parent must satisfy.</summary>
+internal sealed class PgForeignKey
+{
+    public required string Name { get; init; }
+    public required IReadOnlyList<string> Columns { get; init; }
+
+    /// <summary>The referenced table as <c>regclass::text</c>: quoted and qualified as the server prints it.</summary>
+    public required string ReferencedTable { get; init; }
+
+    public required IReadOnlyList<string> ReferencedColumns { get; init; }
+    public required bool Deferrable { get; init; }
+}
+
+/// <summary>A unique index beyond a table's key, as introspected (ADR-0079).</summary>
+internal sealed class PgUniqueIndex
+{
+    public required string Name { get; init; }
+    public required IReadOnlyList<string> Columns { get; init; }
+    public required IReadOnlyList<string> PredicateColumns { get; init; }
+    public required bool HasExpression { get; init; }
+    public required bool NullsNotDistinct { get; init; }
 }
 
 internal static class PgTypes

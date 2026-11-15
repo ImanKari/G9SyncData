@@ -20,6 +20,7 @@ import {
   type G9DtPushResult,
   type G9DtReconcileRequest,
   type G9DtReconcileSummary,
+  type G9DtRowRejection,
   type G9DtSubscriptionDefinition,
   type G9DtSubscriptionState,
   type G9DtSyncChunk,
@@ -392,6 +393,15 @@ export class G9SyncEngine {
   async markDirty(localTable: string, keys: readonly string[], signal?: AbortSignal): Promise<number> {
     await this.initialize(signal);
     return this._store.markDirty(localTable, keys, signal);
+  }
+
+  /**
+   * `ResequencePendingAsync` (1.5.22, ADR-0080): puts these pending rows at the end of the upload queue in exactly this order - a
+   * parent next to the row that puts it in scope - so one batch carries both. Returns how many moved (0 for a store without it).
+   */
+  async resequencePending(rows: readonly { localTable: string; key: string }[], signal?: AbortSignal): Promise<number> {
+    await this.initialize(signal);
+    return this._store.resequencePending ? this._store.resequencePending(rows, signal) : 0;
   }
 
   /**
@@ -1036,6 +1046,11 @@ export class G9SyncEngine {
     return ordered;
   }
 
+  /**
+   * Pushes every pending row (the .NET twin, PushAllAsync). A push is ONE set-based transaction on the server whatever its size
+   * (ADR-0017): its cost is per push, not per row. A row's scope can depend on a row that travels LATER (ADR-0080): refusals for
+   * a scope or a missing parent, when another batch came after them, get ONE more push in this run - all of them in one batch.
+   */
   private async _pushAll(
     negotiated: G9DtNegotiatedTable[],
     subscriptions: G9SyncSubscriptionRecord[],
@@ -1045,13 +1060,45 @@ export class G9SyncEngine {
     changes: G9ApplyReport,
     ct: AbortSignal,
   ): Promise<{ pushed: number; accepted: number; rejected: number; conflicts: number }> {
+    const deferred: { tableId: number; key: string }[] = [];
+    const first = await this._pushRound(negotiated, subscriptions, serverMaxRows, serverMaxBytes, tracker, changes, deferred, 0, 0, ct);
+    if (deferred.length === 0 || ct.aborted || !this._store.retryRejectedRows) return first;
+    const rearmed = await this._store.retryRejectedRows(deferred, ct);
+    if (rearmed === 0) return first;
+    this._log('information', 20032, `${rearmed} row(s) refused for a scope or a missing parent that later rows of this run may provide are pushed once more`);
+    // The re-armed rows need each other: one push when the server allows that many rows, or a batch boundary could part them again.
+    const second = await this._pushRound(negotiated, subscriptions, serverMaxRows, serverMaxBytes, tracker, changes, null, first.pushed, rearmed, ct);
+    return {
+      pushed: first.pushed + second.pushed,
+      accepted: first.accepted + second.accepted,
+      rejected: first.rejected - rearmed + second.rejected,
+      conflicts: first.conflicts + second.conflicts,
+    };
+  }
+
+  private async _pushRound(
+    negotiated: G9DtNegotiatedTable[],
+    subscriptions: G9SyncSubscriptionRecord[],
+    serverMaxRows: number,
+    serverMaxBytes: number,
+    tracker: G9SyncProgressTracker,
+    changes: G9ApplyReport,
+    deferred: { tableId: number; key: string }[] | null,
+    pushedBefore: number,
+    minBatchRows: number,
+    ct: AbortSignal,
+  ): Promise<{ pushed: number; accepted: number; rejected: number; conflicts: number }> {
     let pushed = 0;
     let accepted = 0;
     let rejected = 0;
     let conflicts = 0;
+    // Refusals a later row may cure, and whether another batch came after one of them (ADR-0080).
+    const waiting: { tableId: number; key: string }[] = [];
+    let cureSeen = false;
     const references = subscriptions.map(toSubscriptionRef);
     // The server's limits win over the device's preference; bytes keep a margin for the header and compression variance.
-    const targetRows = Math.max(1, serverMaxRows > 0 ? Math.min(this._options.pushBatchRows, serverMaxRows) : this._options.pushBatchRows);
+    const wantedRows = Math.max(this._options.pushBatchRows, minBatchRows);
+    const targetRows = Math.max(1, serverMaxRows > 0 ? Math.min(wantedRows, serverMaxRows) : wantedRows);
     let batchRows = targetRows;
     const batchBytes = serverMaxBytes > 0 ? Math.floor(serverMaxBytes * 0.9) : Number.MAX_SAFE_INTEGER;
     for (;;) {
@@ -1075,11 +1122,28 @@ export class G9SyncEngine {
       let result: G9DtPushResult;
       try {
         result = await this._withRetry((token) => this._transport.push(request, toChunks(batch), token), ct);
+        if (result.error && result.error.code === G9SyncErrorCodes.RejectTooMany && result.rejections.length > 0) {
+          // Rolled back for the rejection cap AND the refused rows named (ADR-0078, 1.5.22): park exactly those, send the rest at once.
+          const parked = await this._store.applyPushResult(batch, result, ct);
+          if (parked.rejected > 0) {
+            rejected += parked.rejected;
+            this._log(
+              'warning',
+              20031,
+              `Push batch ${batch.batchId} of ${batch.rowCount} rows was rolled back for too many rejections; parked the ${parked.rejected} refused row(s) the server named and sending the rest again`,
+            );
+            if (deferred) {
+              if (waiting.length > 0) cureSeen = true;
+              for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
+            }
+            continue;
+          }
+        }
         if (result.error) throw syncErrorToException(result.error);
       } catch (exception) {
         if (isSyncException(exception) && exception.code === G9SyncErrorCodes.RejectTooMany && batchRows > 1 && batch.rowCount > 1) {
-          // The server rolled the WHOLE push back for too many rejections (ADR-0063): halve and resend the smaller prefix
-          // under the same batch id, so the valid rows get through and the bad ones are parked one by one.
+          // The server rolled the WHOLE push back for too many rejections and (before 1.5.22) did not say which (ADR-0063): halve
+          // and resend the smaller prefix under the same batch id. The SLOW path: every halving is a full push rolled back.
           batchRows = Math.max(1, Math.floor(Math.min(batchRows, batch.rowCount) / 2));
           this._log(
             'warning',
@@ -1101,12 +1165,17 @@ export class G9SyncEngine {
       // A conflict the device lost is kept on it as a rejection (LES-0072): refused work the operator must decide on.
       rejected += result.rejections.length + report.conflictsKept;
       conflicts += result.conflicts.length;
-      tracker.report(pushed);
+      tracker.report(pushedBefore + pushed);
       this._log(
         'debug',
         20014,
         `Pushed batch ${batch.batchId}: ${batch.rowCount} rows, ${result.rejections.length} rejected, ${result.conflicts.length} conflicts, replayed ${result.alreadyApplied}`,
       );
+      if (deferred) {
+        // A batch after curable refusals may have carried what they lacked (ADR-0080).
+        if (waiting.length > 0) cureSeen = true;
+        for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
+      }
 
       if (report.accepted + report.rejected + report.conflicts + report.commandsCompleted === 0 && !result.alreadyApplied) {
         this._log('warning', 20015, `Push batch ${batch.batchId} changed no row state; stopping the push loop for this run`);
@@ -1115,6 +1184,15 @@ export class G9SyncEngine {
       if (batch.rowCount < batchRows && batch.commands.length < batchRows && !batch.truncated && !result.alreadyApplied) break;
       // After a split: grow back towards the normal size.
       if (batchRows < targetRows) batchRows = Math.min(targetRows, batchRows * 2);
+    }
+    if (deferred && cureSeen) {
+      const seen = new Set<string>();
+      for (const w of waiting) {
+        const id = `${w.tableId}\u0001${w.key}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        deferred.push(w);
+      }
     }
     return { pushed, accepted, rejected, conflicts };
   }
@@ -1394,6 +1472,15 @@ export class G9SyncEngine {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/** A refusal that a row pushed LATER may cure (ADR-0080; .NET MayBeCuredByLaterRows): outside every scope, or a missing parent. */
+function mayBeCuredByLaterRows(rejection: G9DtRowRejection): boolean {
+  return (
+    rejection.code === G9SyncErrorCodes.RejectLeavesScope ||
+    rejection.code === G9SyncErrorCodes.RejectOutsideScope ||
+    rejection.sqlState === '23503'
+  );
+}
 
 function remove<T>(list: T[], item: T): void {
   const index = list.indexOf(item);

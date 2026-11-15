@@ -746,6 +746,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     return query.retryRejected(this, localTable, key);
   }
 
+  retryRejectedRows(rows: readonly { tableId: number; key: string }[]): Promise<number> {
+    return query.retryRejectedRows(this, rows);
+  }
+
+  resequencePending(rows: readonly { localTable: string; key: string }[]): Promise<number> {
+    return query.resequencePending(this, rows);
+  }
+
   revertRejected(localTable: string | null, key: string | null): Promise<number> {
     return revocation.revertRejected(this, localTable, key);
   }

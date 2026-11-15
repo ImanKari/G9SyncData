@@ -194,6 +194,127 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
+    public async Task Many_new_rows_of_an_ordered_table_are_written_together_not_one_SaveChanges_per_row()
+    {
+        // Until 1.5.22 an ordered table (a unique index beyond the key) was written with one SaveChanges PER ROW: a round trip each,
+        // and DetectChanges plus the application's SaveChanges logic over every row tracked so far - O(n²). AgriPad's bulk planting
+        // of one block sent 1,243 placements that way. Rows claiming distinct values commute, so they are one unit of work (ADR-0079).
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+
+        const int count = 300;
+        for (var i = 0; i < count; i++)
+        {
+            await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)", Key(Guid.NewGuid()), Key(site), $"BULK-{i:000}");
+        }
+
+        var saves = AuditInterceptor.SavesSeen(harness);
+        await client.SyncOkAsync();
+
+        Assert.Equal((long)count, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = $1""", site));
+        Assert.Equal("audited:BULK-299", await harness.ScalarServerAsync<string>("""SELECT "Note" FROM farm."Pot" WHERE "Code" = 'BULK-299'"""));
+        Assert.True(AuditInterceptor.SavesSeen(harness) - saves <= 2, $"{AuditInterceptor.SavesSeen(harness) - saves} SaveChanges for {count} rows");
+        Assert.Equal(0, FailureCounter.Seen(harness));
+    }
+
+    [PostgresFact]
+    public async Task Two_new_rows_claiming_one_value_are_written_apart_so_only_the_second_is_refused()
+    {
+        // Rows that claim the SAME value of a unique index never share a unit of work: the first is written, the second fails alone.
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        const string insert = "INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)";
+        await client.ExecAsync(insert, Key(Guid.NewGuid()), Key(site), "A-1");
+        await client.ExecAsync(insert, Key(first), Key(site), "SAME");
+        await client.ExecAsync(insert, Key(Guid.NewGuid()), Key(site), "A-2");
+        await client.ExecAsync(insert, Key(second), Key(site), "SAME");
+        await client.ExecAsync(insert, Key(Guid.NewGuid()), Key(site), "A-3");
+
+        var result = await client.SyncAsync();
+        Assert.True(result.Outcome == G9ESyncOutcome.CompletedWithRejections, SyncClient.Describe(result));
+        var rejection = Assert.Single(await client.Engine.GetRejectionsAsync());
+        Assert.Equal(Key(second), rejection.Key);
+        Assert.Equal("23505", rejection.SqlState);
+        Assert.Equal(first, await harness.ScalarServerAsync<Guid>("""SELECT "Id" FROM farm."Pot" WHERE "Code" = 'SAME'"""));
+        Assert.Equal(4L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = $1""", site));
+    }
+
+    [PostgresFact]
+    public async Task A_release_and_its_claim_inside_a_bulk_upload_still_keep_their_device_order()
+    {
+        // The release is an UPDATE of an indexed column - the writer cannot see the value it frees - so it is written alone, in its
+        // place; the bulk around it still goes together.
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 2);
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+        var pots = await harness.PotIdsAsync(site);
+        var claimer = pots.Min();
+        var releaser = pots.Max();
+        var code = await harness.ScalarServerAsync<string>("""SELECT "Code" FROM farm."Pot" WHERE "Id" = $1""", releaser);
+
+        const string insert = "INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)";
+        for (var i = 0; i < 20; i++) await client.ExecAsync(insert, Key(Guid.NewGuid()), Key(site), $"PRE-{i}");
+        await client.ExecAsync("UPDATE Pot SET Code = 'FREED' WHERE Id = $p0", Key(releaser));
+        var newcomer = Guid.NewGuid();
+        await client.ExecAsync(insert, Key(newcomer), Key(site), code);   // claims the freed value as a NEW row
+        for (var i = 0; i < 20; i++) await client.ExecAsync(insert, Key(Guid.NewGuid()), Key(site), $"POST-{i}");
+        await client.ExecAsync("UPDATE Pot SET Code = 'CLAIMER' WHERE Id = $p0", Key(claimer));
+
+        await client.SyncOkAsync();
+        Assert.Equal("FREED", await harness.ScalarServerAsync<string>("""SELECT "Code" FROM farm."Pot" WHERE "Id" = $1""", releaser));
+        Assert.Equal(code, await harness.ScalarServerAsync<string>("""SELECT "Code" FROM farm."Pot" WHERE "Id" = $1""", newcomer));
+        Assert.Equal(43L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = $1""", site));
+        Assert.Equal(0, FailureCounter.Seen(harness));
+    }
+
+    [PostgresFact]
+    public async Task Rows_whose_parent_is_missing_are_refused_together_before_any_statement_fails()
+    {
+        // ADR-0081: a missing parent (23503) used to surface only when the write FAILED, and bisection then isolated the refused rows
+        // under savepoints - a few round trips PER row, and an error in the server log for every failed statement. Now one statement
+        // per foreign key refuses them all before the write; nothing fails, and the good rows land in the same push.
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+
+        var gone = Guid.NewGuid();   // a site the server never had
+        const string insert = "INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)";
+        var orphans = new List<Guid>();
+        for (var i = 0; i < 40; i++)
+        {
+            var pot = Guid.NewGuid();
+            orphans.Add(pot);
+            await client.ExecAsync(insert, Key(pot), Key(gone), $"ORPHAN-{i}");
+        }
+
+        var good = Guid.NewGuid();
+        await client.ExecAsync(insert, Key(good), Key(site), "GOOD-1");
+
+        var result = await client.SyncAsync();
+        Assert.True(result.Outcome == G9ESyncOutcome.CompletedWithRejections, SyncClient.Describe(result));
+        var rejections = await client.Engine.GetRejectionsAsync();
+        Assert.Equal(40, rejections.Count);
+        Assert.All(rejections, r =>
+        {
+            Assert.Equal("23503", r.SqlState);
+            Assert.Equal(G9SyncErrorCodes.RejectConstraint, r.Code);
+            Assert.False(string.IsNullOrEmpty(r.Constraint));
+        });
+        Assert.Equal(1L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = $1""", good));
+        Assert.Equal(0, FailureCounter.Seen(harness));
+    }
+
+    [PostgresFact]
     public async Task Deletes_go_through_the_context()
     {
         await using var harness = await CreateHarnessAsync();
@@ -263,12 +384,21 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     private sealed class AuditInterceptor : SaveChangesInterceptor
     {
         private int _deletes;
+        private int _saves;
 
         public static int DeletesSeen(SyncHarness harness) => harness.Services.GetRequiredService<AuditInterceptor>()._deletes;
+
+        /// <summary>SaveChanges calls that wrote at least one row: a round trip each, plus the application's save logic.</summary>
+        public static int SavesSeen(SyncHarness harness) => harness.Services.GetRequiredService<AuditInterceptor>()._saves;
 
         public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result,
             CancellationToken cancellationToken = default)
         {
+            if (eventData.Context!.ChangeTracker.Entries<FarmPot>().Any(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted))
+            {
+                Interlocked.Increment(ref _saves);
+            }
+
             foreach (var entry in eventData.Context!.ChangeTracker.Entries<FarmPot>())
             {
                 switch (entry.State)

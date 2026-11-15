@@ -339,9 +339,8 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
 
         if (errors.Count > before) return null;
 
-        var uniqueIndexes = await ScalarAsync<int>(connection, null,
-            "SELECT count(*)::int FROM pg_index WHERE indrelid = to_regclass(@g9_name) AND indisunique AND NOT indisprimary",
-            cancellationToken, P("g9_name", NpgsqlDbType.Text, baseName)).ConfigureAwait(false);
+        var uniqueIndexes = await ReadUniqueIndexesAsync(connection, baseName, cancellationToken).ConfigureAwait(false);
+        var foreignKeys = await ReadForeignKeysAsync(connection, baseName, cancellationToken).ConfigureAwait(false);
         var averageRowBytes = await ScalarAsync<double>(connection, null,
             "SELECT coalesce((SELECT CASE WHEN c.reltuples > 0 THEN pg_relation_size(c.oid)::float8 / c.reltuples ELSE 0 END FROM pg_class c WHERE c.oid = to_regclass(@g9_name)), 0)",
             cancellationToken, P("g9_name", NpgsqlDbType.Text, baseName)).ConfigureAwait(false);
@@ -361,9 +360,101 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
             KeyStagingDbType = keyStaging.DbType,
             Columns = bound,
             RequiredUnwritableColumns = requiredUnwritable,
-            ExtraUniqueIndexes = uniqueIndexes,
+            ExtraUniqueIndexes = uniqueIndexes.Count,
+            UniqueIndexes = uniqueIndexes,
+            ForeignKeys = foreignKeys,
             AverageRowBytes = averageRowBytes
         };
+    }
+
+    /// <summary>
+    ///     The table's unique indexes beyond its key (ADR-0079): their columns, the columns their partial predicate reads and NULLS NOT
+    ///     DISTINCT (PostgreSQL 15+; read through <c>to_jsonb</c> so older servers answer false). An index on an expression has no
+    ///     plain column list - <see cref="PgUniqueIndex.HasExpression" /> - and keeps the table's ordered writes strictly row by row.
+    /// </summary>
+    private async Task<IReadOnlyList<PgUniqueIndex>> ReadUniqueIndexesAsync(NpgsqlConnection connection, string baseName, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT c.relname,
+                   coalesce((SELECT array_agg(a.attname::text ORDER BY k.n)
+                               FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n)
+                               JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum), '{}'::text[]),
+                   i.indexprs IS NOT NULL OR 0 = ANY (i.indkey::int2[]),
+                   coalesce(pg_get_expr(i.indpred, i.indrelid), ''),
+                   coalesce((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false),
+                   coalesce((SELECT array_agg(a.attname::text) FROM pg_attribute a WHERE a.attrelid = i.indrelid AND a.attnum > 0 AND NOT a.attisdropped), '{}'::text[])
+              FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE i.indrelid = to_regclass(@g9_name) AND i.indisunique AND NOT i.indisprimary
+             ORDER BY c.relname
+            """;
+        var indexes = new List<PgUniqueIndex>();
+        await using var command = Command(connection, null, sql);
+        command.Parameters.Add(P("g9_name", NpgsqlDbType.Text, baseName));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var predicate = reader.GetString(3);
+            var tableColumns = reader.GetFieldValue<string[]>(5);
+            indexes.Add(new PgUniqueIndex
+            {
+                Name = reader.GetString(0),
+                Columns = reader.GetFieldValue<string[]>(1),
+                HasExpression = reader.GetBoolean(2),
+                NullsNotDistinct = reader.GetBoolean(4),
+                PredicateColumns = PredicateColumns(predicate, tableColumns)
+            });
+        }
+
+        return indexes;
+    }
+
+    /// <summary>
+    ///     The table's columns a partial-index predicate mentions, read from <c>pg_get_expr</c>'s text: a column that needs quoting
+    ///     appears as <c>"Name"</c>, any other as a bare word. A superset is harmless (it only ends an ordered run early).
+    /// </summary>
+    internal static IReadOnlyList<string> PredicateColumns(string predicate, IEnumerable<string> tableColumns)
+    {
+        if (string.IsNullOrWhiteSpace(predicate)) return [];
+        return tableColumns.Where(column =>
+                predicate.Contains(PgNames.Quote(column), StringComparison.Ordinal) ||
+                System.Text.RegularExpressions.Regex.IsMatch(predicate, "(?<![\\w\"])" + System.Text.RegularExpressions.Regex.Escape(column) + "(?![\\w\"])",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            .ToArray();
+    }
+
+    /// <summary>The table's foreign keys with their columns in key order, the referenced table and columns, and DEFERRABLE (ADR-0081).</summary>
+    private async Task<IReadOnlyList<PgForeignKey>> ReadForeignKeysAsync(NpgsqlConnection connection, string baseName, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT c.conname,
+                   (SELECT array_agg(a.attname::text ORDER BY k.n) FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, n)
+                      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum),
+                   c.confrelid::regclass::text,
+                   (SELECT array_agg(a.attname::text ORDER BY k.n) FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, n)
+                      JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum),
+                   c.condeferrable
+              FROM pg_constraint c
+             WHERE c.conrelid = to_regclass(@g9_name) AND c.contype = 'f' AND c.confrelid <> c.conrelid
+             ORDER BY c.conname
+            """;
+        var keys = new List<PgForeignKey>();
+        await using var command = Command(connection, null, sql);
+        command.Parameters.Add(P("g9_name", NpgsqlDbType.Text, baseName));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(1) || reader.IsDBNull(3)) continue;
+            keys.Add(new PgForeignKey
+            {
+                Name = reader.GetString(0),
+                Columns = reader.GetFieldValue<string[]>(1),
+                ReferencedTable = reader.GetString(2),
+                ReferencedColumns = reader.GetFieldValue<string[]>(3),
+                Deferrable = reader.GetBoolean(4)
+            });
+        }
+
+        return keys;
     }
 
     /// <summary>The columns a When filter reads from its own row (<c>{row}."Column"</c>) that the table does not track.</summary>
@@ -811,6 +902,14 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         await using var command = Command(connection, transaction, sql);
         command.Parameters.AddRange(parameters);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<int> ExecuteCountAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, string sql, CancellationToken cancellationToken,
+        params NpgsqlParameter[] parameters)
+    {
+        await using var command = Command(connection, transaction, sql);
+        command.Parameters.AddRange(parameters);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<T> ScalarAsync<T>(NpgsqlConnection connection, NpgsqlTransaction? transaction, string sql, CancellationToken cancellationToken,

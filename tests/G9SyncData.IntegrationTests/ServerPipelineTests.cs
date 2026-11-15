@@ -200,17 +200,48 @@ public sealed class ServerPipelineTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
-    public async Task Too_many_rejections_roll_back_the_push_and_the_device_splits_it_until_the_valid_rows_get_through()
+    public async Task Too_many_rejections_roll_back_the_push_and_name_the_refused_rows_so_the_device_parks_them_at_once()
     {
         // The server still rolls a push back whole when more rows are rejected than it accepts (a systematic problem should not half
-        // apply). What changed is the device (ADR-0063): it used to send the same batch again on every run and fail the same way for
-        // ever, so ONE bad import meant that device never uploaded anything again. It now halves the batch until the push is below the
-        // limit, where the bad rows are rejected one by one and parked.
+        // apply). Since 1.5.22 it also NAMES the rows it refused (ADR-0078): the device parks them and sends the rest at once,
+        // instead of halving the batch - one full push per halving - until the bad rows fit under the limit.
         await using var harness = await SyncHarness.CreateAsync(output, configure: o => o.MaxRejectionsPerPush = 1);
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
         await harness.InsertPotsAsync(site, 1);
         await using var client = await harness.CreateSubscribedClientAsync(site);
+
+        var valid = Guid.NewGuid();
+        await client.ExecAsync(InsertPot, Key(valid), Key(site), "OK-1", 0);
+        for (var i = 0; i < 3; i++) await client.ExecAsync(InsertPot, Key(Guid.NewGuid()), Key(site), "P00001", 0);
+
+        var pushes = client.InMemory.CallCount(G9ETransportOperation.Push);
+        var result = await client.SyncAsync();
+
+        Assert.Equal(G9ESyncOutcome.CompletedWithRejections, result.Outcome);
+        Assert.Equal(3, result.Rejected);
+        Assert.Equal(1L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = $1""", valid));
+        var pending = await client.Engine.GetPendingSummaryAsync();
+        Assert.Equal(0, pending.TotalRows);
+        Assert.Equal(3, pending.RejectedRows);
+        Assert.All(await client.Engine.GetRejectionsAsync(), r => Assert.Equal("23505", r.SqlState));
+
+        // 4 rows rolled back with 2 refusals named, then the other 2 (1 refused, under the limit): two pushes, not five.
+        Assert.True(client.InMemory.CallCount(G9ETransportOperation.Push) - pushes <= 3, $"{client.InMemory.CallCount(G9ETransportOperation.Push) - pushes} pushes");
+    }
+
+    [PostgresFact]
+    public async Task Too_many_rejections_from_a_server_that_does_not_name_them_are_still_split_until_the_valid_rows_get_through()
+    {
+        // A server before 1.5.22 answered the rejection cap with an error alone. The device then halves the batch (ADR-0063): it used
+        // to send the same batch again on every run and fail the same way for ever, so ONE bad import meant that device never
+        // uploaded anything again. Slow - every halving is a full push the server rolls back - but it ends.
+        await using var harness = await SyncHarness.CreateAsync(output, configure: o => o.MaxRejectionsPerPush = 1);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 1);
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+        client.InMemory.PushResultFilter = r => r.Error is { Code: G9SyncErrorCodes.RejectTooMany } ? new() { BatchId = r.BatchId, Error = r.Error } : r;
 
         var valid = Guid.NewGuid();
         await client.ExecAsync(InsertPot, Key(valid), Key(site), "OK-1", 0);

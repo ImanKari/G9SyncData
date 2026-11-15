@@ -83,9 +83,18 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
         UnaryAsync(G9ETransportOperation.Hello, request, G9SyncJsonContext.Default.G9DtHelloRequest, G9SyncJsonContext.Default.G9DtHelloResult,
             (r, ct) => _engine.HelloAsync(Caller, r, ct), cancellationToken);
 
-    public Task<G9DtPushResult> PushAsync(G9DtPushRequest request, IAsyncEnumerable<G9DtSyncChunk> chunks, CancellationToken cancellationToken) =>
-        UnaryAsync(G9ETransportOperation.Push, request, G9SyncJsonContext.Default.G9DtPushRequest, G9SyncJsonContext.Default.G9DtPushResult,
-            (r, ct) => _engine.PushAsync(Caller, r, CloneChunks(chunks, ct), ct), cancellationToken);
+    /// <summary>
+    ///     Rewrites every push result before the client sees it - e.g. to answer as an OLDER server would (1.5.22: a server before it
+    ///     threw on the rejection cap instead of naming the refused rows). Null leaves results as the engine produced them.
+    /// </summary>
+    public Func<G9DtPushResult, G9DtPushResult>? PushResultFilter { get; set; }
+
+    public async Task<G9DtPushResult> PushAsync(G9DtPushRequest request, IAsyncEnumerable<G9DtSyncChunk> chunks, CancellationToken cancellationToken)
+    {
+        var result = await UnaryAsync(G9ETransportOperation.Push, request, G9SyncJsonContext.Default.G9DtPushRequest, G9SyncJsonContext.Default.G9DtPushResult,
+            (r, ct) => _engine.PushAsync(Caller, r, CloneChunks(chunks, ct), ct), cancellationToken).ConfigureAwait(false);
+        return PushResultFilter is { } filter ? filter(result) : result;
+    }
 
     public Task<G9DtPullPlan> PlanPullAsync(G9DtPullRequest request, CancellationToken cancellationToken) =>
         UnaryAsync(G9ETransportOperation.PlanPull, request, G9SyncJsonContext.Default.G9DtPullRequest, G9SyncJsonContext.Default.G9DtPullPlan,
