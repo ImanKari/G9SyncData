@@ -43,7 +43,7 @@ dotnet build G9SyncData.slnx -nologo -clp:NoSummary 2>&1 | Select-String "error|
 
 ## Versioning and packing
 
-- One version for the family: **`<G9SyncDataVersion>` in `Directory.Build.props`** (currently `1.5.21`). `<Version>` only
+- One version for the family: **`<G9SyncDataVersion>` in `Directory.Build.props`** (currently `1.5.22`). `<Version>` only
   consumes it. The indirection exists so a consuming repository can pin the family from one property — in an
   application project `$(Version)` means "the app's version", not "the version of the packages it references".
 - ⛔ **The family releases TOGETHER and must never be mixed.** The protocol frame layout is negotiated across
@@ -116,7 +116,7 @@ public.
 
 ### Releasing by hand (when the pipeline cannot run)
 
-Used for 1.5.2 – 1.5.12 (2026-10-22 – 2026-10-26) and again from 1.5.16 (1.5.20 on 2026-11-10: build 725 failed the same way; 1.5.19 on 2026-11-09: builds 711–720 all failed on
+Used for 1.5.2 – 1.5.12 (2026-10-22 – 2026-10-26) and again from 1.5.16 (1.5.22 on 2026-11-15: build 742; 1.5.20 on 2026-11-10: build 725 failed the same way; 1.5.19 on 2026-11-09: builds 711–720 all failed on
 the Azure limit — `GET _apis/build/builds` with the Azure PAT shows it at once): the Azure DevOps free minutes were used up. The
 same steps as the pipeline, in its order. ⛔ Before the bump, `git fetch`: a commit that waited locally for a release found
 1.5.17 and 1.5.18 already published from another line of work — rebase and take the next FREE number. The clone folder of an
@@ -137,6 +137,9 @@ earlier release may be protected from deletion; clone into a new short path inst
    empty `credential.helper` so a refusal fails at once; prove the header with `git ls-remote github` first.
 5. `dotnet nuget push <each .nupkg> --source https://api.nuget.org/v3/index.json --skip-duplicate` (symbols go with it).
 6. `npm run pack:all` in `js/`, then `npm publish artifacts/npm/<tgz> --access public` with a temporary `--userconfig`.
+   ⛔ `npm ci` in a fresh clone can fail on a dependency the registry withdrew (1.5.22: `url-parse-1.5.11.tgz` 404): pack in
+   the working copy where `npm run verify` just passed, with `git status` clean at the release commit - the tarballs hold
+   the built `dist/` only, so they are the same bytes. Fix the lockfile in the next change.
 7. Push the signed copies nuget.org serves to the company Nexus with the agriculture repository's
    `Agriculture.AgriPad/Tools/Publish-NuGetToNexus.ps1` (hosted repository `nuget-hosted`, a member of `nuget-group`), then
    pin. The group lists a hosted package at once; through the nuget.org proxy it took hours (its version list is cached), and
