@@ -114,6 +114,9 @@ public sealed partial class G9CPostgresSyncStore
         // new one; either alone must not refuse it, and the rows that moved are checked themselves. A row outside at both points
         // is rejected by applying the tables again with it excluded, so its dependants fail as usual.
         var forced = new Dictionary<int, HashSet<long>>();
+        // The row-level failures each attempt isolated, by table and seq: a later attempt that finds such a row's parent gone (the
+        // parent was forced out BECAUSE this row failed) reports the row's own failure, not the consequence (ADR-0081).
+        var isolated = new Dictionary<int, Dictionary<long, RowFailure>>();
         var baseline = (result.Accepted.Count, result.Rejections.Count, result.Conflicts.Count, result.CanonicalFrames.Count);
         for (var attempt = 0; ; attempt++)
         {
@@ -146,7 +149,7 @@ public sealed partial class G9CPostgresSyncStore
             var checks = new List<WriteCheck>();
             foreach (var table in staged.Where(t => t.Deletes).Reverse().Concat(staged.Where(t => !t.Deletes)))
             {
-                await ApplyStagedAsync(connection, transaction, request, table, result, checks, cancellationToken).ConfigureAwait(false);
+                await ApplyStagedAsync(connection, transaction, request, table, result, checks, isolated, cancellationToken).ConfigureAwait(false);
             }
 
             var violated = false;
@@ -344,7 +347,7 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>Steps 3-7 for one staged set, in its turn.</summary>
     private async Task ApplyStagedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request, StagedTable staged,
-        G9DtPushResult result, List<WriteCheck> checks, CancellationToken ct)
+        G9DtPushResult result, List<WriteCheck> checks, Dictionary<int, Dictionary<long, RowFailure>> isolated, CancellationToken ct)
     {
         var work = staged.Work;
         var table = work.Table;
@@ -419,7 +422,7 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         // 5b. a missing parent, for the whole set at once (ADR-0081) - not found row by row by bisection after a failed statement
-        if (!staged.Deletes) await RejectMissingParentsAsync(connection, transaction, table, columns, stage, ct).ConfigureAwait(false);
+        if (!staged.Deletes) await RejectMissingParentsAsync(connection, transaction, table, columns, stage, isolated.GetValueOrDefault(table.TableId), ct).ConfigureAwait(false);
 
         // 6. apply with isolation (post-write authorisation follows once every table is applied)
         var rows = new List<ApplyRow>();
@@ -450,6 +453,11 @@ public sealed partial class G9CPostgresSyncStore
         try
         {
             await ApplyIsolatedAsync(state, rows, ct).ConfigureAwait(false);
+            if (state.Failures.Count > 0)
+            {
+                if (!isolated.TryGetValue(table.TableId, out var seen)) isolated[table.TableId] = seen = [];
+                foreach (var (seq, failure) in state.Failures) seen[seq] = failure;
+            }
         }
         catch (RejectionCapExceededException)
         {
@@ -980,7 +988,7 @@ public sealed partial class G9CPostgresSyncStore
     ///     is isolated by bisection as before.
     /// </summary>
     private async Task RejectMissingParentsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table, PgBoundColumn[] columns,
-        string stage, CancellationToken ct)
+        string stage, Dictionary<long, RowFailure>? isolatedBefore, CancellationToken ct)
     {
         foreach (var key in table.ForeignKeys)
         {
@@ -991,23 +999,38 @@ public sealed partial class G9CPostgresSyncStore
             var mask = indexes.Aggregate(0L, (m, i) => m | (1L << i));
             var match = string.Join(" AND ", key.ReferencedColumns.Select((rc, n) => $"p.{PgNames.Quote(rc)} = {ValueExpression(columns[indexes[n]], "s")}"));
             var notNull = string.Join(" AND ", indexes.Select(i => $"s.{columns[i].Db!.Quoted} IS NOT NULL"));
-            var rejected = await ExecuteCountAsync(connection, transaction, $"""
+            var refused = new List<long>();
+            await using (var command = Command(connection, transaction, $"""
                 UPDATE {stage} AS s
                    SET g9_action = 0, g9_code = @g9_code, g9_sqlstate = '23503', g9_constraint = @g9_constraint, g9_column = @g9_column,
                        g9_message = @g9_message
                  WHERE s.g9_action = 1 AND s.g9_op = 1 AND (coalesce(s.g9_apply_mask, s.g9_dirty_mask) & {mask}) = {mask} AND {notNull}
                    AND NOT EXISTS (SELECT 1 FROM {key.ReferencedTable} AS p WHERE {match})
-                """, ct,
-                P("g9_code", NpgsqlDbType.Text, G9SyncErrorCodes.RejectConstraint),
-                P("g9_constraint", NpgsqlDbType.Text, key.Name),
-                P("g9_column", NpgsqlDbType.Text, key.Columns[0]),
-                P("g9_message", NpgsqlDbType.Text,
-                    $"insert or update on table \"{table.Model.Name}\" violates foreign key constraint \"{key.Name}\": the {string.Join(", ", key.Columns)} it names is not present in {key.ReferencedTable}"))
-                .ConfigureAwait(false);
-            if (rejected > 0) LogMissingParentsRejected(_logger, rejected, table.Model.LogicalName, key.Name);
+                RETURNING s.g9_seq
+                """))
+            {
+                command.Parameters.Add(P("g9_code", NpgsqlDbType.Text, G9SyncErrorCodes.RejectConstraint));
+                command.Parameters.Add(P("g9_constraint", NpgsqlDbType.Text, key.Name));
+                command.Parameters.Add(P("g9_column", NpgsqlDbType.Text, key.Columns[0]));
+                command.Parameters.Add(P("g9_message", NpgsqlDbType.Text,
+                    $"insert or update on table \"{table.Model.Name}\" violates foreign key constraint \"{key.Name}\": the {string.Join(", ", key.Columns)} it names is not present in {key.ReferencedTable}"));
+                await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false)) refused.Add(reader.GetInt64(0));
+            }
+
+            if (refused.Count == 0) continue;
+            LogMissingParentsRejected(_logger, refused.Count, table.Model.LogicalName, key.Name);
+
+            // A row an EARLIER attempt of this push isolated (a unique violation, say) whose parent is gone now only because that very
+            // failure forced the parent out (a tree left without its placement): it is reported with what really happened to it - «the
+            // pot is taken» - not with the consequence, «its tree is missing».
+            if (isolatedBefore is not { Count: > 0 }) continue;
+            foreach (var seq in refused)
+            {
+                if (isolatedBefore.TryGetValue(seq, out var failure)) await MarkFailureAsync(connection, transaction, stage, seq, failure, ct).ConfigureAwait(false);
+            }
         }
     }
-
     /// <summary>The rows bisection isolated before the rejection cap stopped it, as refusals of the answer (ADR-0078).</summary>
     private async Task AddIsolatedFailuresAsync(ApplyState state, G9DtPushResult result, CancellationToken ct)
     {
@@ -1028,10 +1051,13 @@ public sealed partial class G9CPostgresSyncStore
         }
     }
 
-    private async Task MarkFailureAsync(ApplyState state, long seq, RowFailure failure, CancellationToken ct)
+    private Task MarkFailureAsync(ApplyState state, long seq, RowFailure failure, CancellationToken ct) =>
+        MarkFailureAsync(state.Connection, state.Transaction, state.Stage, seq, failure, ct);
+
+    private async Task MarkFailureAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string stage, long seq, RowFailure failure, CancellationToken ct)
     {
-        await ExecuteAsync(state.Connection, state.Transaction,
-            $"UPDATE {state.Stage} SET g9_action = 0, g9_code = @g9_code, g9_message = @g9_message, g9_sqlstate = @g9_state, " +
+        await ExecuteAsync(connection, transaction,
+            $"UPDATE {stage} SET g9_action = 0, g9_code = @g9_code, g9_message = @g9_message, g9_sqlstate = @g9_state, " +
             "g9_constraint = @g9_constraint, g9_column = @g9_column, g9_details = @g9_details WHERE g9_seq = @g9_seq", ct,
             P("g9_code", NpgsqlDbType.Text, failure.Code), P("g9_message", NpgsqlDbType.Text, failure.Message),
             P("g9_state", NpgsqlDbType.Text, failure.SqlState), P("g9_constraint", NpgsqlDbType.Text, failure.Constraint),

@@ -1973,7 +1973,10 @@ DEFERRABLE; self-references excluded) and, before step 6 of the apply, refuses i
 the whole key (insert, or an update whose apply mask holds it), has no null in it (MATCH SIMPLE) and whose parent is not present -
 code `G9S-REJ-CONSTRAINT`, SQLSTATE 23503 and the constraint's name, as the database would report it (event 22014). Parents in the
 same push are found: their table applied earlier (model order). A DEFERRABLE or self-referencing key, or a key the push does not
-carry whole, is left to the database.
+carry whole, is left to the database. ⛔ A row whose parent is missing only because an EARLIER attempt of the same push isolated a
+failure of this very row - a placement refused 23505 (pot taken) left its new tree outside every scope, so the next attempt forced
+the tree out - is reported with that earlier failure, not with 23503: the operator must read «the pot is taken», not «the tree is
+missing» (AgriPad's two-tablets scenario caught exactly that).
 
 **Consequences.** No statement fails for a missing parent, so no bisection and no error lines (`EfCoreRowWriterTests.Rows_whose_parent_
 is_missing_*`: 40 orphans, 0 failed statements). The refusals count toward the rejection cap and are named in its answer (ADR-0078).
