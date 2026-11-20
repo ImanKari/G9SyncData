@@ -3,8 +3,8 @@ using G9SyncData.Client.Model;
 namespace G9SyncData.DeviceTests.Shared;
 
 /// <summary>
-///     A real farm's first download, replayed: AgriPad's <c>farm-site</c> tables (Ridge, Pot, Placement, Tree, Graft) with exactly the
-///     columns and storage types of the app's mirror entities (Agriculture.AgriPad.App/Common/Entities: GUID text keys and references,
+///     A real farm's first download, replayed: the reference app's <c>farm-site</c> tables (Ridge, Pot, Placement, Tree, Graft) with exactly the
+///     columns and storage types of the app's mirror entities (the app's mirror entities: GUID text keys and references,
 ///     geometry as hex EWKB text, enums as integers, booleans, DateTime text, the AuditedEntity columns). The rows come from a device
 ///     database of the farm (the host test loads them into the server, <c>FarmReplaySchema.Server.cs</c>); nothing of the farm's data is in
 ///     this repository. One subscription carries every table, as <c>farm-site</c> does for one FarmId.
@@ -13,7 +13,7 @@ public static partial class FarmReplaySchema
 {
     public const string Subscription = "farm-replay";
 
-    /// <summary>The replayed tables, parents first (the order AgriPad's farm-site subscription declares them).</summary>
+    /// <summary>The replayed tables, parents first (the order the reference app's farm-site subscription declares them).</summary>
     public static readonly string[] Tables = ["Ridge", "Pot", "Placement", "Tree", "Graft"];
 
     public static G9CSyncClientModel Client { get; } = new G9CSyncClientModelBuilder()
@@ -61,7 +61,7 @@ public static partial class FarmReplaySchema
             .Column("Description", G9ESyncColumnType.String)))
         .Build();
 
-    /// <summary>AgriPad's AuditedEntity columns, after each table's own.</summary>
+    /// <summary>the reference app's AuditedEntity columns, after each table's own.</summary>
     private static G9CSyncClientTableBuilder Audited(G9CSyncClientTableBuilder t) => t
         .Column("CreatedTime", G9ESyncColumnType.DateTime, nullable: false)
         .Column("UpdatedTime", G9ESyncColumnType.DateTime, nullable: false)

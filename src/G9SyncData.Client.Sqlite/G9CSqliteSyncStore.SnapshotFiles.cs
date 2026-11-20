@@ -386,7 +386,7 @@ public sealed partial class G9CSqliteSyncStore
                 // A table that holds OTHER rows - the first load of a second site into tables the first one filled. Every row of the
                 // file is new, so the merge's whole apparatus (a version table by key, a per-row diff against the stored row, an
                 // upsert, a second pass over g9_rows for the unchanged ones) proves nothing it does not already know: 232,005 rows
-                // took 12.4 s as a merge on an emulator where the same shape copies 449,856 rows in 1 s (AgriPad, 2026-10-16).
+                // took 12.4 s as a merge on an emulator where the same shape copies 449,856 rows in 1 s (the reference app, 2026-10-16).
                 mode = G9CApplyDiagnostics.FileModeAppend;
                 var list = string.Join(", ", shared.Select(SqliteSql.Quote));
                 rows = Exec(context.Connection, context.Transaction,

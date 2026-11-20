@@ -1,8 +1,8 @@
-# Snapshot file bytes and copy cost — 200,000 AgriPad-shaped pots
+# Snapshot file bytes and copy cost — 200,000 field-app-shaped pots
 
 2026-10-12 · 13th Gen Intel(R) Core(TM) i7-13700K · .NET 10 Release · `dotnet run -c Release -- --snapshot-file-codec --rows 200000` (benchmarks/G9SyncData.Benchmarks/SnapshotFileCodecBenchmark.cs)
 
-The same rows as frames (what the row path streams) and as the snapshot file the server's real writer builds (ADR-0072), in several layouts and codecs. Segments are compressed independently, in parallel on the server; the device decompresses one at a time. The pots are the compression benchmark's synthetic AgriPad shape (GUID text keys and references, a WKT point, two timestamps), so ratios matter more than absolutes.
+The same rows as frames (what the row path streams) and as the snapshot file the server's real writer builds (ADR-0072), in several layouts and codecs. Segments are compressed independently, in parallel on the server; the device decompresses one at a time. The pots are the compression benchmark's synthetic the reference app shape (GUID text keys and references, a WKT point, two timestamps), so ratios matter more than absolutes.
 Rows on the wire (G9RowBatch layout 2, Brotli q4, 2,000 rows per frame): 6.18 MB
 File built by the real writer in 1,043 ms
 

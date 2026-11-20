@@ -5,7 +5,7 @@ using G9SyncData.Server.Model;
 namespace G9SyncData.Server.PostgreSql.Internal;
 
 /// <summary>
-///     Generates the capture DDL. Proven by the design spike (AiGuides/06-Server-PostgreSql.md):
+///     Generates the capture DDL. Proven by the design spike (.agents/skills/g9-syncdata/references/server-postgresql.md):
 ///     statement-level triggers with transition tables stamp <c>pg_current_xact_id()</c> and a per-row monotonic version,
 ///     record which captured columns changed, skip no-op updates, and notify at commit.
 /// </summary>

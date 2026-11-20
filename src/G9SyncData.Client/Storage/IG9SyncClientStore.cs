@@ -446,7 +446,7 @@ public sealed class G9CApplyReport
 
     /// <summary>
     ///     Conflicts the device lost on paper only: the server already held the device's own values for every column it lost, so nothing was
-    ///     lost and nothing is kept as a rejection — the row is simply in sync (AgriPad, 2026-10-28).
+    ///     lost and nothing is kept as a rejection — the row is simply in sync (the reference app, 2026-10-28).
     /// </summary>
     public long ConflictsSameValue { get; set; }
 
@@ -530,7 +530,7 @@ public sealed record G9CChangeFeedEntry(long Sequence, string Key, bool Deleted,
 ///     <para>
 ///         <b>Why it exists.</b> The feed is one clock over every table and every subscription, so a projection of ONE site reads
 ///         the whole feed since its watermark: an app that kept a map of one farm walked 460,000 entries of another farm, in passes
-///         of 100,000 a table, to learn that its own farm had not changed (AgriPad, 2026-10-16: ~5 s of CPU and a GC every 50 ms
+///         of 100,000 a table, to learn that its own farm had not changed (the reference app, 2026-10-16: ~5 s of CPU and a GC every 50 ms
 ///         on an emulator, several times that on a phone).
 ///     </para>
 ///     <para>

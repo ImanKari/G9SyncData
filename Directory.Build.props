@@ -3,10 +3,10 @@
   <!--
     The root of this tree's property chain, and a SEAM that must stay a seam.
 
-    MSBuild stops walking upward at the first Directory.Build.props it finds. This tree currently lives
-    inside the agriculture repository (Agriculture.AgriPad/tmp/G9SyncData), whose root props inject
-    Agriculture-specific global usings and a host coding standard. A redistributable library must not
-    inherit either, so nothing here imports a parent file. See AiGuides/10-Decisions.md ADR-0002.
+    MSBuild stops walking upward at the first Directory.Build.props it finds. A checkout of this tree may sit
+    inside a host application's repository whose root props inject the host's global usings and coding standard.
+    A redistributable library must not inherit either, so nothing here imports a parent file. See
+    .agents/skills/g9-syncdata/references/decisions.md ADR-0002.
   -->
 
   <!-- ############### Compiler + analysis, shared by every project ############### -->

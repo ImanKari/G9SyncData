@@ -1,9 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    The Android device test app (AiGuides/12-Testing.md → "Android"). It is driven from the host by
+    The Android device test app (.agents/skills/g9-syncdata/references/testing-android.md). It is driven from the host by
     tests/G9SyncData.IntegrationTests/Android (opt-in: G9SYNC_ANDROID=auto|<serial>), never launched by hand, and it is
-    its OWN package - a device running AgriPad keeps its app, data and session untouched.
+    its OWN package - a device running the reference app keeps its app, data and session untouched.
 
     What runs on the device:
       unit        the client library's unit tests (SQLite native layer, store, bulk apply, revocation) through a small
@@ -12,7 +12,7 @@
       sync        a real client engine over SignalR to a harness server on the host (adb reverse), large-site workload
                   (tests/Shared/DeviceSchema.*), with timings, CPU, allocations, memory, file sizes and UI-thread lag.
 
-    Release mirrors AgriPad's Android Release (profiled AOT, partial trimming) so its numbers are production numbers.
+    Release mirrors the reference app's Android Release (profiled AOT, partial trimming) so its numbers are production numbers.
   -->
   <PropertyGroup>
     <TargetFramework>net10.0-android</TargetFramework>
@@ -38,7 +38,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- AgriPad's Android SQLite stack is the 3.x generation (SQLitePCLRaw.core 3.0.x, e_sqlite3 3.53.x). -->
+    <!-- the reference app's Android SQLite stack is the 3.x generation (SQLitePCLRaw.core 3.0.x, e_sqlite3 3.53.x). -->
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" VersionOverride="3.0.5" />
     <PackageReference Include="Microsoft.Data.Sqlite.Core" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />

@@ -70,7 +70,7 @@ public static class G9CEfCoreCommandContextExtensions
     /// <summary>
     ///     The application's DbContext joined to the push transaction, for a command handler (ADR-0025):
     ///     <code>
-    ///     await using var bound = await context.OpenDbContextAsync&lt;AgricultureDbContext&gt;(ct);
+    ///     await using var bound = await context.OpenDbContextAsync&lt;AppDbContext&gt;(ct);
     ///     await placements.ReplantAsync(bound.Db, cmd.PotId, cmd.TreeId, ct);   // your existing service and rules
     ///     await bound.Db.SaveChangesAsync(ct);
     ///     </code>

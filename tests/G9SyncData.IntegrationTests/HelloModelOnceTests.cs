@@ -11,8 +11,8 @@ using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 namespace G9SyncData.IntegrationTests;
 
 /// <summary>
-///     Hello sends the client model once per connection and answers "unchanged" for what the client holds (1.5.21, AgriPad TR-0069): a
-///     device used to send its whole model (~30 KB for AgriPad) with every Hello, get every negotiated table and definition back and save
+///     Hello sends the client model once per connection and answers "unchanged" for what the client holds (1.5.21, a field report): a
+///     device used to send its whole model (~30 KB for the reference app) with every Hello, get every negotiated table and definition back and save
 ///     them again - on every sync. What must not change: the negotiation, the pokes (the hub joins the groups from the negotiated tables,
 ///     also when the answer leaves them out), a reconnect (a new connection starts with the full model) and a server that lost the model.
 /// </summary>

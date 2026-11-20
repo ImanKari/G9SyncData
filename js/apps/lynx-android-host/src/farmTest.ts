@@ -11,7 +11,7 @@ import { createLynxSyncTransport, lynxSnapshotFileSink, useLynxBrotli } from '@g
 
 export const FARM_TABLES = ['Ridge', 'Pot', 'Placement', 'Tree', 'Graft'];
 
-/** FarmReplaySchema.Client, column for column (AgriPad's mirror entities of the farm-site tables). */
+/** FarmReplaySchema.Client, column for column (the reference app's mirror entities of the farm-site tables). */
 export function farmModel(): G9SyncClientModel {
   const T = G9ESyncColumnType;
   const audited = (t: G9SyncClientTableBuilder): G9SyncClientTableBuilder =>

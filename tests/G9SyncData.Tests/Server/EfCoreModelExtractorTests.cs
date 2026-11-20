@@ -125,7 +125,7 @@ public sealed class EfCoreModelExtractorTests
 
     /// <summary>
     ///     An allow-list syncs the key and the listed members only: a scalar, an owned JSON document - and nothing else, so a column
-    ///     the entity gains later stays on the server (AgriPad, 2026-11-09: every Person column was servable, national id and IBAN
+    ///     the entity gains later stays on the server (the reference app, 2026-11-09: every Person column was servable, national id and IBAN
     ///     included, to any client that declared it).
     /// </summary>
     [Fact]
@@ -266,7 +266,7 @@ public sealed class EfCoreModelExtractorTests
         var model = BuildModel();
         var pot = model.Tables.Single(t => t.LogicalName == "Operation.Pot");
 
-        // AgriPad's pilot found AttachmentCount (OwnsOne(...).ToJson(), jsonb NOT NULL) missing from the model (LES-0034).
+        // The reference app\'s pilot found AttachmentCount (OwnsOne(...).ToJson(), jsonb NOT NULL) missing from the model (LES-0034).
         var counts = pot.FindColumn("Counts");
         Assert.NotNull(counts);
         Assert.Equal(G9ESyncColumnType.String, counts!.Type);

@@ -34,6 +34,9 @@ check('packages/lynx/ios/src/G9SyncDataLynxModule.m version', /G9SyncDataLynxVer
 check('packages/lynx/ios/g9tm-syncdata-lynx.podspec version', /s\.version\s*=\s*'([^']+)'/.exec(read('packages/lynx/ios/g9tm-syncdata-lynx.podspec'))?.[1]);
 check('packages/lynx/src/lynxtron/index.ts VERSION', /const VERSION = '([^']+)'/.exec(read('packages/lynx/src/lynxtron/index.ts'))?.[1]);
 
+// The newest CHANGELOG entry names the version being released (a release without its notes fails here).
+check('CHANGELOG.md newest entry', /^## (\S+)/m.exec(readFileSync(join(repo, 'CHANGELOG.md'), 'utf8'))?.[1]);
+
 if (problems.length > 0) {
   console.error(`Version drift (Directory.Build.props says ${expected}):\n  ${problems.join('\n  ')}`);
   process.exit(1);

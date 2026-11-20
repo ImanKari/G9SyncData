@@ -20,7 +20,7 @@ namespace G9SyncData.Protocol.RowBatch;
 ///     <para>
 ///         Only the order of the bytes changes, so the conversion is exact both ways. It pays off under compression: similar values
 ///         (GUID references, timestamps, varint versions) stand next to each other instead of being interleaved with every other column,
-///         and Brotli finds far more of them in its window (17% fewer bytes on AgriPad pots; 19-Performance).
+///         and Brotli finds far more of them in its window (17% fewer bytes on field-app pots; performance-device.md).
 ///     </para>
 /// </remarks>
 internal static class G9RowBatchColumnLayout
@@ -253,7 +253,7 @@ internal static class G9RowBatchColumnLayout
         written += length;
     }
 
-    // ---------------------------------------------------------------- field lengths (encodings of 04-Protocol)
+    // ---------------------------------------------------------------- field lengths (encodings of protocol-frames.md)
 
     private static int KeyLength(ReadOnlySpan<byte> body, int position, G9ESyncColumnType keyType) => keyType switch
     {

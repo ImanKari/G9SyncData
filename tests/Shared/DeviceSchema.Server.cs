@@ -27,7 +27,7 @@ public static partial class DeviceSchema
 
     /// <summary>
     ///     Two statements, each with <c>$1</c> site and <c>$2</c> pot count. Ridges first, then pots filling them a thousand at a time, with random GUID keys (as
-    ///     AgriPad's are) so neither side can profit from insertion order.
+    ///     The reference app\'s are) so neither side can profit from insertion order.
     /// </summary>
     public static readonly string[] SeedSql =
     [

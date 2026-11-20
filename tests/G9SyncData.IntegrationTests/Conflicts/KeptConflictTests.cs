@@ -144,7 +144,7 @@ public sealed class KeptConflictTests(ITestOutputHelper output)
     [PostgresFact]
     public async Task A_conflict_on_values_the_server_already_holds_is_not_kept()
     {
-        // Two devices of one user saved the same value in the same second (AgriPad night 2026-10-27): the second one lost nothing.
+        // Two devices of one user saved the same value in the same second (the reference app's night lab 2026-10-27): the second one lost nothing.
         await using var harness = await SyncHarness.CreateAsync(output, model: m => ConfigureServer(m, new ServerModelOptions(G9EConflictPolicy.ServerWins)));
         var (client, pot) = await OnePotAsync(harness);
         await using var _ = client;

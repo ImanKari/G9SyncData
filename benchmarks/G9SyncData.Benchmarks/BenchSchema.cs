@@ -3,7 +3,7 @@ using G9SyncData.Server.Model;
 
 namespace G9SyncData.Benchmarks;
 
-/// <summary>A pot table shaped like AgriPad's (12 columns, GUID key, one site holding every row), plus an uncaptured twin.</summary>
+/// <summary>A pot table shaped like the reference app's (12 columns, GUID key, one site holding every row), plus an uncaptured twin.</summary>
 internal static class BenchSchema
 {
     public const string Sql = """

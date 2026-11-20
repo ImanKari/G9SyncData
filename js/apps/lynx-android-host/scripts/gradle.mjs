@@ -2,7 +2,7 @@
 // Finds Gradle (PATH, GRADLE_HOME, or the wrapper cache ~/.gradle/wrapper/dists/gradle-8.*), a JDK (JAVA_HOME, else
 // Android Studio's jbr) and the Android SDK (ANDROID_HOME, else the default Windows location). Google Maven is blocked
 // from some networks (dl.google.com answers 404): G9_GRADLE_INIT_SCRIPT names a mirror init script, passed as
-// `--init-script`; without it, the AgriPadMapBench mirror script is used when it exists next to this repository.
+// `--init-script` (a script that points google() at a reachable mirror).
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -50,12 +50,7 @@ const java = firstExisting(process.env.JAVA_HOME, 'C:\\Program Files\\Android\\A
 if (java) env.JAVA_HOME = java;
 const sdk = firstExisting(process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT, 'C:\\Program Files (x86)\\Android\\android-sdk');
 if (sdk) env.ANDROID_HOME = sdk;
-const init = firstExisting(
-  process.env.G9_GRADLE_INIT_SCRIPT,
-  // AgriPadMapBench lives in G9Libraries since 2026-10-10; its old place under G9BrowserAgent stays as a fallback.
-  resolve(here, '..', '..', '..', '..', '..', 'AgriPadMapBench', 'tools', 'google-maven-mirror.gradle'),
-  resolve(here, '..', '..', '..', '..', '..', 'G9BrowserAgent', 'AgriPadMapBench', 'tools', 'google-maven-mirror.gradle'),
-);
+const init = firstExisting(process.env.G9_GRADLE_INIT_SCRIPT);
 
 const args = ['-p', project, '--console=plain', ...(init ? ['--init-script', init] : []), ...process.argv.slice(2)];
 console.log(`> ${gradle} ${args.join(' ')}\n  JAVA_HOME=${env.JAVA_HOME ?? '(unset)'} ANDROID_HOME=${env.ANDROID_HOME ?? '(unset)'}`);

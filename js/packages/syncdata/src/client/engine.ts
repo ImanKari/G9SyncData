@@ -614,7 +614,7 @@ export class G9SyncEngine {
 
         // ---------------------------------------------------------------- 1. connect + hello
         tracker.enter(G9ESyncPhase.Connecting);
-        // Where the Connecting phase goes (AgriPad TR-0069, 2026-11-13: «Connecting takes long»): each step is timed and the
+        // Where the Connecting phase goes (a field report, 2026-11-13: «Connecting takes long»): each step is timed and the
         // split logged once per run (event 20030) — the transport, the ephemeral sweep, reading the subscriptions, the
         // Hello round trip and the save of its answer are separate costs with separate cures.
         const connectT0 = Date.now();

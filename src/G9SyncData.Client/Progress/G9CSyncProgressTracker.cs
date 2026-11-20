@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace G9SyncData.Client.Progress;
 
 /// <summary>
-///     Turns phase transitions and row/byte counts into monotonic progress (AiGuides/09-Progress-Model.md).
+///     Turns phase transitions and row/byte counts into monotonic progress (.agents/skills/g9-syncdata/references/progress.md).
 /// </summary>
 /// <remarks>
 ///     <para>

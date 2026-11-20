@@ -1,0 +1,41 @@
+{
+  "skills": [
+    "g9-syncdata",
+    "g9-syncdata-host"
+  ],
+  "bases": [
+    "src/",
+    "src/G9SyncData.Client/",
+    "src/G9SyncData.Client.Sqlite/",
+    "src/G9SyncData.Server/",
+    "src/G9SyncData.Server.PostgreSql/",
+    "src/G9SyncData.Protocol/",
+    "tests/",
+    "tests/G9SyncData.IntegrationTests/",
+    "tests/G9SyncData.Tests/",
+    "js/",
+    "js/packages/syncdata/",
+    "js/packages/lynx/",
+    "benchmarks/",
+    "benchmarks/results/",
+    "js/apps/lynx-android-host/",
+    "js/apps/lynx-ios-host/",
+    "js/packages/lynx/src/"
+  ],
+  "outside": "^(Common/|Views/|Platforms/|App/|Migrations/|Ops/)",
+  "mdNames": [
+    "README.md",
+    "PARITY.md",
+    "latest.md"
+  ],
+  "retired": [
+    "AiGuides"
+  ],
+  "oldPointers": "(^|[^/A-Za-z])AiGuides/",
+  "oldPointersAllowed": [
+    "CHANGELOG.md"
+  ],
+  "boundaryExempt": [
+    "**/package-lock.json"
+  ]
+}

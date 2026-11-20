@@ -285,7 +285,7 @@ describe('snapshot files on the device', () => {
     const orphan = join(files, '0123456789abcdef0123456789ABCDEF-53c01b6fc8a629f20732c103c23758d0.sqlite');
     const companion = orphan + '-journal';
     // What a host may keep in the same directory - its own database included - is never the sweep's to delete.
-    const foreign = ['old-run-f9.sqlite', 'agripad.sqlite', 'agripad.sqlite-wal', 'notes.txt', '0123456789abcdef0123456789abcdef-x.sqlite.bak'].map((n) => join(files, n));
+    const foreign = ['old-run-f9.sqlite', 'app.sqlite', 'app.sqlite-wal', 'notes.txt', '0123456789abcdef0123456789abcdef-x.sqlite.bak'].map((n) => join(files, n));
     for (const path of [orphan, companion, ...foreign]) writeFileSync(path, 'x');
     const again = new G9SqliteSyncStore({ driver: nodeSqliteDriver(), databasePath: join(files, '..', 'device.db'), snapshotFiles: nodeSnapshotFileSink(files) });
     await again.initialize(model);

@@ -125,7 +125,7 @@ public static class G9CEfCoreModelExtractor
         }
 
         // Owned types and complex properties keep columns in this row too (LES-0034): a JSON document column, or the columns of a
-        // type split into this table. Reading only scalar properties dropped them silently - AgriPad's pilot found AttachmentCount,
+        // type split into this table. Reading only scalar properties dropped them silently - the reference app's pilot found AttachmentCount,
         // a NOT NULL jsonb column, missing from the sync model of every attachable entity.
         AddStructuralColumns(table, entityType, string.Empty, clrName, tableName, entityType.GetSchema() ?? model.GetDefaultSchema());
 
@@ -289,7 +289,7 @@ public static class G9CEfCoreModelExtractor
     /// <summary>
     ///     The indexes EF declares for the given entity types, so the device can create the same ones.
     ///     <para>
-    ///         This exists because the engine being replaced created none: AgriPad had to add eighteen foreign-key
+    ///         This exists because the engine being replaced created none: the reference app had to add eighteen foreign-key
     ///         indexes by hand in client migrations 1.0.0.14 and 1.0.0.15 after measuring a 49.8 ms query that an
     ///         index took to 6.7 ms. Reading them off the model means a new index ships with the schema.
     ///     </para>

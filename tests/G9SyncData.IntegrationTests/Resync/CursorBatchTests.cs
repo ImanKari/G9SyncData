@@ -7,7 +7,7 @@ namespace G9SyncData.IntegrationTests.Resync;
 
 /// <summary>
 ///     A Hello and a pull plan check every cursor the device holds in ONE store call (<see cref="IG9SyncServerStore.CheckCursorsAsync" />,
-///     AgriPad TR-0069, 2026-11-13): two round trips per subscription made a no-change sync of a device holding 63 subscriptions take
+///     a field report, 2026-11-13): two round trips per subscription made a no-change sync of a device holding 63 subscriptions take
 ///     1.4 s. The batch must answer exactly what the two single checks answer, cursor by cursor - the end-to-end tests of a cursor ahead
 ///     of the database and of one beyond the tombstone horizon run through it too.
 /// </summary>

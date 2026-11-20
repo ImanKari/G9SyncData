@@ -8,7 +8,7 @@ using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 namespace G9SyncData.IntegrationTests.Migration;
 
 /// <summary>
-///     A device moving from Dotmim to G9SyncData (ADR-0038, AiGuides/16 step 4), end to end: the device database is what Dotmim left - its
+///     A device moving from Dotmim to G9SyncData (ADR-0038, .agents/skills/g9-syncdata-host/references/migrate-from-dotmim.md, step 4), end to end: the device database is what Dotmim left - its
 ///     tables, capture and scope tables, plus work the user did offline after the last Dotmim sync. After the cut-over that work reaches the
 ///     server exactly once, the device adopts its rows instead of downloading them, and ordinary sync carries on.
 /// </summary>
@@ -112,7 +112,7 @@ public sealed class DotmimCutoverTests(ITestOutputHelper output)
     ///     An offline edit from the Dotmim era meets an office edit of ANOTHER column of the same row (LES-0080). Dotmim tracked rows,
     ///     not columns, so the import sends every column: the server applies the device's edit and keeps the office's column, and
     ///     the column the office changed comes back to the device as a kept conflict — the device cannot tell its stale value from a
-    ///     real edit, so the operator decides (AgriPad's sheet asks before «send again» would overwrite the office's value).
+    ///     real edit, so the operator decides (the reference app's sheet asks before «send again» would overwrite the office's value).
     /// </summary>
     [PostgresFact]
     public async Task A_Dotmim_era_edit_merges_with_an_office_edit_and_the_office_column_is_kept_as_a_conflict()

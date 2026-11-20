@@ -5,7 +5,7 @@
     Directory.Packages.props (ADR-0002).
 
     Adding a package is a decision with weight: every reference of a src/ project becomes a dependency of
-    a published package and lands in every consuming app. Record the reason in AiGuides/10-Decisions.md.
+    a published package and lands in every consuming app. Record the reason in .agents/skills/g9-syncdata/references/decisions.md.
 
     Versions are minimums. Transitive pinning stays OFF because, for a library, it promotes transitive
     packages into direct dependencies of the published .nuspec.
@@ -14,7 +14,7 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
     <!-- The native SQLite stack TESTS and SAMPLES run on. The store itself always compiles against SQLitePCLRaw.core 2.1.13
-         (its published minimum); `-p:G9SqliteBundleVersion=3.0.5` runs the same store binary on the 3.x stack AgriPad
+         (its published minimum); `-p:G9SqliteBundleVersion=3.0.5` runs the same store binary on the 3.x stack the reference app
          resolves (ADR-0032). -->
     <G9SqliteBundleVersion Condition="'$(G9SqliteBundleVersion)' == ''">2.1.13</G9SqliteBundleVersion>
   </PropertyGroup>
@@ -28,7 +28,7 @@
 
     <!-- Providers -->
     <PackageVersion Include="Npgsql" Version="10.0.2" />
-    <!-- Server-side EF Core model extraction (v2). Matches the version Agriculture.Infrastructure.Persistence
+    <!-- Server-side EF Core model extraction (v2). Matches the version the reference server's persistence project
          uses (10.0.5), so the same IModel can be read without a second EF Core on the host. -->
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.5" />
     <!-- The library takes .Core only: the app owns the native SQLite choice (ADR-0009). -->
@@ -65,16 +65,16 @@
          (table names, store types, indexes) without ever opening a connection. -->
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.1" />
     <PackageVersion Include="xunit" Version="2.9.3" />
-    <!-- Code coverage for both test projects (12-Testing.md, "Coverage"). -->
+    <!-- Code coverage for both test projects (.agents/skills/g9-syncdata/references/testing.md, "Coverage"). -->
     <PackageVersion Include="coverlet.collector" Version="10.0.1" />
-    <!-- Benchmarks and device tests only: the Zstandard side of the frame-compression comparison (AiGuides/19). -->
+    <!-- Benchmarks and device tests only: the Zstandard side of the frame-compression comparison (.agents/skills/g9-syncdata/references/performance-device.md). -->
     <PackageVersion Include="ZstdSharp.Port" Version="0.8.8" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="10.0.13" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.13" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.13" />
     <!-- Native SQLite for tests/samples. 2.1.13: past CVE-2025-6965 (<= 2.1.11) and on the same 2.x managed layer
-         Microsoft.Data.Sqlite.Core 10.0.x is built against; 3.x moves SQLitePCLRaw.core (AgriPad's iOS trap). -->
+         Microsoft.Data.Sqlite.Core 10.0.x is built against; 3.x moves SQLitePCLRaw.core (the reference app's iOS trap). -->
     <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="$(G9SqliteBundleVersion)" />
     <!-- The client store's only SQLite dependency (A-11, ADR-0032): the managed raw API, identical in 2.1.13 and 3.x. -->
     <PackageVersion Include="SQLitePCLRaw.core" Version="2.1.13" />

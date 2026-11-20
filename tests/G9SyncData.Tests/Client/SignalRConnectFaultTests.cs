@@ -6,7 +6,7 @@ namespace G9SyncData.Tests.Client;
 
 /// <summary>
 ///     The shared connect of <see cref="G9CSignalRSyncTransport" /> never leaves an unobserved fault behind (1.5.10). Reported from
-///     AgriPad on 2026-10-25: a site switch canceled the sync that was connecting, the connect then failed with nobody waiting, and the
+///     The reference app on 2026-10-25: a site switch canceled the sync that was connecting, the connect then failed with nobody waiting, and the
 ///     fault surfaced as <c>TaskScheduler.UnobservedTaskException</c> — which the app treats as a crash.
 /// </summary>
 public sealed class SignalRConnectFaultTests

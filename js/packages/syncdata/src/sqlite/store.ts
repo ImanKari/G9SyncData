@@ -1,5 +1,5 @@
 // Twin of G9SyncData.Client.Sqlite/G9CSqliteSyncStore.cs (+ .Incarnation.cs, .Recovery.cs): the SQLite implementation of
-// the client store. Every object it creates is the one the .NET store creates (AiGuides/08-Client-Sqlite.md), so the same
+// the client store. Every object it creates is the one the .NET store creates (.agents/skills/g9-syncdata/references/client-sqlite.md), so the same
 // database file serves the MAUI app and the Lynx app.
 import { G9EMoveOutPolicy, G9ESyncDirection } from '../abstractions/enums.js';
 import { G9SyncErrorCodes, G9SyncException } from '../abstractions/errors.js';
@@ -340,7 +340,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
   /**
    * Records a Hello (`SaveHello`): epoch, clock offset, definitions, every negotiated table and the capture each needs.
-   * The .NET store writes table by table; through a bridged driver that was ~90 calls on EVERY run for AgriPad's 47
+   * The .NET store writes table by table; through a bridged driver that was ~90 calls on EVERY run for the reference app's 47
    * tables (LES-0055), so the writes go in ONE batch, in the same order, after one read for the only per-table
    * question (does a table with newly negotiated columns hold rows?). Same database.
    */
@@ -356,7 +356,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         batch.add(metaUpsert, { $k: 'epoch', $v: hello.epoch });
         batch.add(metaUpsert, { $k: 'last_hello_utc', $v: String(nowMs()) });
         batch.add(metaUpsert, { $k: 'server_offset_ms', $v: String(Math.trunc(hello.serverTimeUtcMs - midpoint)) });
-        // An "unchanged" answer (1.5.21, TR-0069) carries what this store already holds: the engine put it back, nothing to write.
+        // An "unchanged" answer (1.5.21) carries what this store already holds: the engine put it back, nothing to write.
         if (!hello.definitionsUnchanged) batch.add(metaUpsert, { $k: 'definitions_json', $v: persistedJson(hello.definitions) });
         if (!hello.tablesUnchanged) batch.add(metaUpsert, { $k: 'tables_json', $v: persistedJson(hello.tables) });
         // Kept per subscription: a caller who loses access stops being told the definition (ADR-0048).

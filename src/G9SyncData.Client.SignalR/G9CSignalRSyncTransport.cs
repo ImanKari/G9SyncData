@@ -27,7 +27,7 @@ public sealed partial class G9CSignalRSyncTransport
     private Task? _connecting;
     private G9DtHelloRequest? _lastHello;
 
-    /// <summary>The model this connection already sent in full, and the server's id for it (1.5.21, TR-0069).</summary>
+    /// <summary>The model this connection already sent in full, and the server's id for it (1.5.21).</summary>
     private ModelOnConnection? _modelOnConnection;
 
     private sealed record ModelOnConnection(string? ConnectionId, List<G9DtClientTableModel> Tables, string ModelHash);
@@ -72,9 +72,9 @@ public sealed partial class G9CSignalRSyncTransport
     ///     it runs, and each caller only WAITS for it under its own token (<c>WaitAsync</c>). When every waiter has been canceled
     ///     — a site switch cancels the sync that was connecting — nobody is left to observe the shared task, and if the connect
     ///     then fails its exception reaches <c>TaskScheduler.UnobservedTaskException</c> at the next finalizer pass. An app that
-    ///     treats that event as a crash (AgriPad does, and its "only a cancellation" filter does not see through the
+    ///     treats that event as a crash (the reference app does, and its "only a cancellation" filter does not see through the
     ///     <see cref="G9CSyncException" /> wrapper) showed its critical-error page for a sync nobody was waiting for any more
-    ///     (AgriPad TR, 2026-10-25). The failure is still logged (<c>ConnectCoreAsync</c>) and still reaches every caller that
+    ///     (a field report, 2026-10-25). The failure is still logged (<c>ConnectCoreAsync</c>) and still reaches every caller that
     ///     is waiting; it just can never be orphaned.
     /// </remarks>
     Task IG9SyncTransport.ConnectAsync(CancellationToken cancellationToken)
@@ -100,7 +100,7 @@ public sealed partial class G9CSignalRSyncTransport
     }
 
     /// <remarks>
-    ///     <b>The model once per connection (1.5.21, TR-0069).</b> A device sent its whole model - every table and column, ~30 KB for AgriPad -
+    ///     <b>The model once per connection (1.5.21).</b> A device sent its whole model - every table and column, ~30 KB for the reference app -
     ///     with EVERY Hello, and the server negotiated it again each time. The first Hello of a connection still sends it; a later one on
     ///     the same connection, with the same tables (the engine keeps one list), sends only the id the server gave for it. A server that
     ///     lost it (restart) answers <see cref="G9DtHelloResult.ModelRequired" /> and the full Hello goes at once, inside this call. A new
@@ -163,7 +163,7 @@ public sealed partial class G9CSignalRSyncTransport
     ///     <para>
     ///         The server adds a connection to its tables' groups in Hello and nowhere else, and a reconnected connection is a NEW
     ///         connection id. Until 1.5.14 nothing sent Hello on it until the next run, so every poke in between - an office edit the map
-    ///         should show within seconds - went to a group the device was no longer in (AgriPad QA, 2026-10-28: 55 s without a hint
+    ///         should show within seconds - went to a group the device was no longer in (the reference app's QA, 2026-10-28: 55 s without a hint
     ///         after an hourly token-expiry reconnect). The answer is not used: the engine's own Hello at the start of the next run is
     ///         still the one that negotiates. Fire and forget, bounded by the call timeout, and a failure is only logged - a missed
     ///         rejoin delays a hint; it never fails a sync.

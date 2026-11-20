@@ -17,11 +17,11 @@ namespace G9SyncData.Benchmarks;
 
 /// <summary>
 ///     v2 scope benchmark (ADR-0029/0030): a farm-scoped pot subscription expressed as a SQL template and as an EF Core query,
-///     measured at the store on a COPY of real Agriwise data (Field -> Block -> Ridge -> Pot).
+///     measured at the store on a COPY of real production data (Field -> Block -> Ridge -> Pot).
 ///     <para>
 ///         Run: <c>dotnet run -c Release --project benchmarks/G9SyncData.Benchmarks -- --scopes</c> with
 ///         <c>G9SYNC_BENCH_SCOPES_PG</c> pointing at a PREPARED copy database whose name starts with <c>g9bench</c> (the engine
-///         installs capture triggers; the guard refuses anything else). How to prepare the copy is in AiGuides/12-Testing.md.
+///         installs capture triggers; the guard refuses anything else). How to prepare the copy is in .agents/skills/g9-syncdata/references/performance.md.
 ///     </para>
 ///     <para>
 ///         What to look for: part time must grow with the farm's rows, not with rows x pages. The per-page columns make a
@@ -43,7 +43,7 @@ internal static class ScopeBenchmark
         var connectionString = Environment.GetEnvironmentVariable("G9SYNC_BENCH_SCOPES_PG");
         if (string.IsNullOrWhiteSpace(connectionString))
         {
-            Console.Error.WriteLine("Set G9SYNC_BENCH_SCOPES_PG to the prepared copy database (see AiGuides/12-Testing.md).");
+            Console.Error.WriteLine("Set G9SYNC_BENCH_SCOPES_PG to the prepared copy database (see .agents/skills/g9-syncdata/references/performance.md).");
             return;
         }
 
@@ -88,7 +88,7 @@ internal static class ScopeBenchmark
 
         var totalPots = await ScalarAsync<long>(dataSource, """SELECT count(*) FROM farm."Pot" """);
         var report = new BenchReport((int)Math.Min(int.MaxValue, totalPots));
-        report.Environment("Data", $"copy of Agriwise Field/Block/Ridge/Pot ({totalPots:N0} pots), database {database}");
+        report.Environment("Data", $"copy of a production Field/Block/Ridge/Pot ({totalPots:N0} pots), database {database}");
         report.Environment("PostgreSQL", await ScalarAsync<string>(dataSource, "SHOW server_version") + " (loopback, same machine)");
         report.Environment("Page size", PageRows.ToString("N0", CultureInfo.InvariantCulture) + " rows");
 

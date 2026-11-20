@@ -173,7 +173,7 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
         // farm."Pot" has a partial unique index beyond its key, so it is applied in device order (OrderedApply). Through EF the
         // batch used to be ONE SaveChanges, and EF orders a table's updates by PRIMARY KEY, not by the order they were made: a
         // claim whose key sorts first ran before the release it depended on - 23505, rescued only by bisection, and an error in
-        // the server log every time (AgriPad Placement, 2026-10-21). Here the claim's key is the lower one on purpose.
+        // the server log every time (the reference app Placement, 2026-10-21). Here the claim's key is the lower one on purpose.
         await using var harness = await CreateHarnessAsync();
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
@@ -197,7 +197,7 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     public async Task Many_new_rows_of_an_ordered_table_are_written_together_not_one_SaveChanges_per_row()
     {
         // Until 1.5.22 an ordered table (a unique index beyond the key) was written with one SaveChanges PER ROW: a round trip each,
-        // and DetectChanges plus the application's SaveChanges logic over every row tracked so far - O(n²). AgriPad's bulk planting
+        // and DetectChanges plus the application's SaveChanges logic over every row tracked so far - O(n²). The reference app's bulk planting
         // of one block sent 1,243 placements that way. Rows claiming distinct values commute, so they are one unit of work (ADR-0079).
         await using var harness = await CreateHarnessAsync();
         var site = Guid.NewGuid();

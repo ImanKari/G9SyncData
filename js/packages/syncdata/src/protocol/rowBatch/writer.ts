@@ -1,5 +1,5 @@
 // Twin of G9SyncData.Protocol/RowBatch/G9CRowBatchWriter.cs. Same bytes for the same rows: the frame header, the
-// section layout and every value encoding are specified in AiGuides/04-Protocol.md.
+// section layout and every value encoding are specified in .agents/skills/g9-syncdata/references/protocol-frames.md.
 import { G9ESyncColumnType, isColumnType } from '../../abstractions/enums.js';
 import { writeGuidBytes } from '../../abstractions/guid.js';
 import { G9SyncKey } from '../../abstractions/key.js';

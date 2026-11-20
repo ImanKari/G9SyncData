@@ -8,7 +8,7 @@ using SQLitePCL;
 namespace G9SyncData.Benchmarks;
 
 /// <summary>
-///     What a snapshot file (ADR-0072) puts on the wire against the rows it replaces: the same AgriPad-shaped pots as frames (layout 2,
+///     What a snapshot file (ADR-0072) puts on the wire against the rows it replaces: the same field-app-shaped pots as frames (layout 2,
 ///     Brotli q4 - what the server streams) and as the file the server builds with the real <see cref="G9CSnapshotFileWriter" />, in two
 ///     version-table layouts (keyed by the row's key text, keyed by the data table's rowid) and through several segment codecs. A file
 ///     is built once and served to every device of its scope, so the server can afford a slower, smaller codec than a frame streamed
@@ -24,7 +24,7 @@ internal static class SnapshotFileCodecBenchmark
         var pots = CompressionBenchmark.Generate(rows);
         var frames = CompressionBenchmark.Frames(pots, version: 2, quality: 4);
         var frameBytes = frames.Sum(f => (long)f.Length);
-        log($"Snapshot file codecs: {rows:N0} AgriPad-shaped pots");
+        log($"Snapshot file codecs: {rows:N0} field-app-shaped pots");
         log($"Rows on the wire (G9RowBatch layout 2, Brotli q4, 2,000 rows per frame): {frameBytes / 1048576d:N2} MB");
 
         var directory = Path.Combine(Path.GetTempPath(), "g9sync-file-codec-" + Guid.NewGuid().ToString("N"));

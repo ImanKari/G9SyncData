@@ -57,7 +57,7 @@ if (!result.isSuccess) console.error(result.error?.code, result.error?.message);
 
 Local edits are ordinary SQL on the app's own connection: the store's triggers capture them and the next run pushes
 them. Commands (`engine.executeCommand`), the change feed (`readChangeFeed`), rejections, quarantine and the run reports
-work as on .NET ([07-Client-Engine](../../../AiGuides/07-Client-Engine.md), [08-Client-Sqlite](../../../AiGuides/08-Client-Sqlite.md)).
+work as on .NET (`.agents/skills/g9-syncdata/references/client-engine.md` and `client-apply.md` in the repository).
 
 ## Lynx
 

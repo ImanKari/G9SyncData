@@ -2,7 +2,7 @@
 
 Rows: 1,277,728 · run 2026-09-16 13:18 UTC
 
-- **Data:** copy of Agriwise Field/Block/Ridge/Pot (1,277,728 pots), database g9bench_scope
+- **Data:** copy of a production Field/Block/Ridge/Pot (1,277,728 pots), database g9bench_scope
 - **PostgreSQL:** 18.6 (Debian 18.6-1.pgdg13+2) (loopback, same machine)
 - **Page size:** 2,000 rows
 

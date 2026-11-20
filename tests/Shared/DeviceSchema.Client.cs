@@ -3,7 +3,7 @@ using G9SyncData.Client.Model;
 namespace G9SyncData.DeviceTests.Shared;
 
 /// <summary>
-///     The large-site workload the Android tests sync: AgriPad's real <c>Pot</c> shape (GUID text keys, four GUID reference columns,
+///     The large-site workload the Android tests sync: the reference app's real <c>Pot</c> shape (GUID text keys, four GUID reference columns,
 ///     audit timestamps, an integer index, a WKT location) under ridges of one site, a thousand pots per ridge. The device half is
 ///     compiled into the Android test app; the server half (<c>DeviceSchema.Server.cs</c>) only into the host tests.
 /// </summary>

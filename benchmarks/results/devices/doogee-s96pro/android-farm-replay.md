@@ -2,7 +2,7 @@
 
 2026-10-12 07:26 UTC · DOOGEE S96Pro (S96PRO0000000057098) · Android 10 (API 29) · arm64-v8a · 8 cores · 7,700 MB RAM · .NET 10.0.12 · SQLite 3.53.4 · Release
 
-AgriPad's farm-site tables of one farm, the rows of a real device database of that farm (not in the repository), with the app's mirror-entity columns: Ridge 4,465, Pot 142,214, Placement 141,626, Tree 141,626, Graft 19,827. One server (MessagePack, frame layout 2, snapshot files on); every run a cold app start into a new database whose every table equals the server. CPU = the app process's CPU time for the run. Battery = °C before → after the run.
+The reference app\'s farm-site tables of one farm, the rows of a real device database of that farm (not in the repository), with the app's mirror-entity columns: Ridge 4,465, Pot 142,214, Placement 141,626, Tree 141,626, Graft 19,827. One server (MessagePack, frame layout 2, snapshot files on); every run a cold app start into a new database whose every table equals the server. CPU = the app process's CPU time for the run. Battery = °C before → after the run.
 
 | Run | Sync | Wire down | CPU (device) | Allocated | Peak RSS | UI max gap · >100 ms | Battery | Applying: copy · rest of tx · after | Database | Phases |
 |---|---|---|---|---|---|---|---|---|---|---|

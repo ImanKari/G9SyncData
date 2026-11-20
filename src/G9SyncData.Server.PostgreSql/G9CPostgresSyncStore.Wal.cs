@@ -48,7 +48,7 @@ public sealed partial class G9CPostgresSyncStore
         {
             throw new G9CSyncException(G9SyncErrorCodes.ModelInvalid,
                 $"CaptureMode is WriteAheadLog but the server runs wal_level={walLevel}. Set wal_level=logical (a restart is " +
-                "required) or use CaptureMode.Triggers. See AiGuides/20-Infrastructure-PostgreSQL.md.");
+                "required) or use CaptureMode.Triggers. See .agents/skills/g9-syncdata-host/references/postgresql-setup.md.");
         }
 
         await EnsurePublicationAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -102,7 +102,7 @@ public sealed partial class G9CPostgresSyncStore
             return;
         }
 
-        // Explicit table list, never FOR ALL TABLES (AiGuides/20 section 3). SET TABLE keeps it in step with the model.
+        // Explicit table list, never FOR ALL TABLES (.agents/skills/g9-syncdata-host/references/postgresql-setup.md "Settings reference"). SET TABLE keeps it in step with the model.
         var ddl = exists
             ? $"ALTER PUBLICATION {PgNames.Quote(publication)} SET TABLE {tableList}"
             : $"CREATE PUBLICATION {PgNames.Quote(publication)} FOR TABLE {tableList}";

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { G9DtHelloRequest } from '../src/protocol/dtos.js';
 import { G9ESyncHubProtocol, G9SignalRSyncTransport } from '../src/signalr/transport.js';
 
-// Twin of .NET HelloModelOnceTests (1.5.21, AgriPad TR-0069): the transport sends the client model on a connection's first Hello and only
+// Twin of .NET HelloModelOnceTests (1.5.21, a field report): the transport sends the client model on a connection's first Hello and only
 // the server's id for it after that; a server that lost it gets it again at once; a new connection (a reconnect) starts with the full model.
 
 interface Sent {

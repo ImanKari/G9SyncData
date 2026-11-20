@@ -446,7 +446,7 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
       if (context.wantsChangedKey(table.model.localName)) await addChangedKeys(context, table, `SELECT ${sourceKey} FROM ${source} AS s ORDER BY s.rowid`);
     } else if (!isProtected && !(await overlapsStoredRows(context, table, source))) {
       // A table holding only OTHER rows (a second site's first load): every row is new, so the merge's per-row diff proves nothing.
-      // The .NET twin measured 12.4 s as a merge against ~1 s as a plain insert for 232,005 rows (AgriPad, 2026-10-16).
+      // The .NET twin measured 12.4 s as a merge against ~1 s as a plain insert for 232,005 rows (the reference app, 2026-10-16).
       mode = FILE_MODE_APPEND;
       const list = shared.map(quote).join(', ');
       rows = await connection.exec(`INSERT INTO main.${table.quoted} (${list}) SELECT ${list} FROM ${source} AS s ORDER BY s.${quote(table.model.keyColumn)}`);

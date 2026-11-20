@@ -18,7 +18,7 @@ namespace G9SyncData.DeviceTests;
 ///     <c>protocol</c> (Json | MessagePack) picks the hub protocol, <c>frameVersion</c> (1 | 2) the G9RowBatch layout asked for,
 ///     <c>files</c> (on | off, default off) whether the device takes a large first download as a SQLite snapshot file (ADR-0072); the
 ///     report then carries what the file path did (files, rows copied, copy time, mode per table, staged files left behind).
-///     <c>schema</c> = farm replays a real farm instead (<see cref="FarmReplaySchema" />: AgriPad's farm-site tables, one unfiltered
+///     <c>schema</c> = farm replays a real farm instead (<see cref="FarmReplaySchema" />: the reference app's farm-site tables, one unfiltered
 ///     subscription, no <c>site</c>); the report then carries every table's row count.
 /// </summary>
 public static class SyncScenario

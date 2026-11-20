@@ -5,7 +5,7 @@ using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 namespace G9SyncData.IntegrationTests.Writes;
 
 /// <summary>
-///     LES-0088: a value the device stores in a form its column type cannot carry - AgriPad wrote an EMPTY text into a GUID column when
+///     LES-0088: a value the device stores in a form its column type cannot carry - the reference app wrote an EMPTY text into a GUID column when
 ///     no variety was chosen - used to throw while the push frame was written, so every push of the device failed for ever and nothing
 ///     else it recorded ever reached the server. That row alone is refused on the device now (G9S-REJ-MALFORMED, the column named).
 /// </summary>

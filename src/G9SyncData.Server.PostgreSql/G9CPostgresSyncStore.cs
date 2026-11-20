@@ -14,7 +14,7 @@ using NpgsqlTypes;
 namespace G9SyncData.Server.PostgreSql;
 
 /// <summary>
-///     PostgreSQL implementation of <see cref="IG9SyncServerStore" />. See AiGuides/06-Server-PostgreSql.md for every
+///     PostgreSQL implementation of <see cref="IG9SyncServerStore" />. See .agents/skills/g9-syncdata/references/server-postgresql.md for every
 ///     object it installs and every statement it runs.
 /// </summary>
 public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore

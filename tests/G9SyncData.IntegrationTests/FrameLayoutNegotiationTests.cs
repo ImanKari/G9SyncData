@@ -60,7 +60,7 @@ public sealed class FrameLayoutNegotiationTests(ITestOutputHelper output)
         }
 
         // Bytes are reported, not asserted: this table's bytes are mostly random 16-byte keys, which no layout compresses (±2% either
-        // way). On AgriPad-shaped rows layout 2 is ~15% smaller (19-Performance).
+        // way). On field-app-shaped rows layout 2 is ~15% smaller (performance-device.md).
         output.WriteLine($"initial pull of 20,000 pots: layout 1 {pulled[1]:N0} bytes, layout 2 {pulled[2]:N0} bytes");
     }
 

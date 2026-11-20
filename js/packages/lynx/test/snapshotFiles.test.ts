@@ -251,17 +251,17 @@ describe('the Lynx sink', () => {
 
     const native = nativeFromPromiseModule(createG9SyncDataBridge());
     const cache = (await native.capabilities()).cacheDirectory!;
-    const a = (await lynxSnapshotFileSink('/data/users/9f3d/sqlite/agripad.db', { native }))!;
-    const b = (await lynxSnapshotFileSink('/data/users/77aa/sqlite/agripad.db', { native }))!;
-    expect(a.directory.startsWith(cache.replace(/[\\/]+$/, '') + '/g9sync-files/agripad.db-')).toBe(true);
+    const a = (await lynxSnapshotFileSink('/data/users/9f3d/sqlite/app.db', { native }))!;
+    const b = (await lynxSnapshotFileSink('/data/users/77aa/sqlite/app.db', { native }))!;
+    expect(a.directory.startsWith(cache.replace(/[\\/]+$/, '') + '/g9sync-files/app.db-')).toBe(true);
     expect(a.directory).not.toBe(b.directory);
-    expect((await lynxSnapshotFileSink('/data/users/9f3d/sqlite/agripad.db', { native }))!.directory).toBe(a.directory);
+    expect((await lynxSnapshotFileSink('/data/users/9f3d/sqlite/app.db', { native }))!.directory).toBe(a.directory);
     const chosen = freshDirectory();
     expect((await lynxSnapshotFileSink('/x.db', { native, directory: chosen }))!.directory).toBe(chosen);
   });
 
   it('defaultSnapshotFileDirectory: stable, separator-agnostic, a safe folder name', () => {
-    expect(defaultSnapshotFileDirectory('/cache/', '/a/b/agripad.db')).toMatch(/^\/cache\/g9sync-files\/agripad\.db-[0-9a-f]{8}$/);
+    expect(defaultSnapshotFileDirectory('/cache/', '/a/b/app.db')).toMatch(/^\/cache\/g9sync-files\/app\.db-[0-9a-f]{8}$/);
     expect(defaultSnapshotFileDirectory('C:\\Cache', 'C:\\Users\\x\\db one.sqlite')).toMatch(/^C:\\Cache\/g9sync-files\/db_one\.sqlite-[0-9a-f]{8}$/);
     expect(defaultSnapshotFileDirectory('/c', '/a/سهراب.db')).toMatch(/^\/c\/g9sync-files\/_____\.db-[0-9a-f]{8}$/);
     expect(defaultSnapshotFileDirectory('/c', '/a/b.db')).toBe(defaultSnapshotFileDirectory('/c', '/a/b.db'));

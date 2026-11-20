@@ -11,7 +11,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace G9SyncData.IntegrationTests.Android;
 
 /// <summary>
-///     The client library on a real Android runtime (AiGuides/12-Testing.md → "Android"). Opt-in with <c>G9SYNC_ANDROID=auto</c>; each
+///     The client library on a real Android runtime (.agents/skills/g9-syncdata/references/testing-android.md). Opt-in with <c>G9SYNC_ANDROID=auto</c>; each
 ///     test writes its measurements to <c>benchmarks/results/android-*-latest.md</c>, because on a device the numbers are as much the result
 ///     as the assertions.
 /// </summary>
@@ -103,7 +103,7 @@ public sealed class AndroidDeviceTests(ITestOutputHelper output)
             TimeSpan.FromMinutes(30), output);
 
         Assert.Equal("passed", run.Status);
-        var report = Header(device, run, $"Frame compression on the device — {rows:N0} AgriPad-shaped pots, 2,000 per page");
+        var report = Header(device, run, $"Frame compression on the device — {rows:N0} field-app-shaped pots, 2,000 per page");
         report.AppendLine("Compression is measured on the device too, but the server pays it; the device pays decompression.").AppendLine()
             .AppendLine("| Codec | Wire | Ratio | Compress | Decompress | Decompress allocated |").AppendLine("|---|---|---|---|---|---|");
         foreach (var codec in run.Root.GetProperty("codecs").EnumerateArray())

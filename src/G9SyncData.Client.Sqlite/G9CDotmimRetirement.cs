@@ -2,7 +2,7 @@ namespace G9SyncData.Client.Sqlite;
 
 /// <summary>
 ///     What <see cref="G9CSqliteSyncStore.RetireDotmimCaptureAsync" /> retires. The defaults match Dotmim.Sync 1.x's SQLite provider as
-///     AgriPad devices have it: triggers <c>&lt;Table&gt;__insert_trigger</c> / <c>__update_trigger</c> / <c>__delete_trigger</c> (any number of
+///     Devices of the reference app have it: triggers <c>&lt;Table&gt;__insert_trigger</c> / <c>__update_trigger</c> / <c>__delete_trigger</c> (any number of
 ///     underscores is accepted), tracking tables <c>&lt;Table&gt;_tracking</c>, scope tables <c>scope_info</c> and <c>scope_info_client</c>.
 /// </summary>
 public sealed class G9CDotmimRetirementOptions

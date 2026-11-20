@@ -9,7 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace G9SyncData.IntegrationTests.Android;
 
 /// <summary>
-///     A REAL farm's first download on the device (ADR-0072): AgriPad's farm-site tables of one farm, loaded from a device database of
+///     A REAL farm's first download on the device (ADR-0072): the reference app's farm-site tables of one farm, loaded from a device database of
 ///     that farm (<c>G9SYNC_FARM_DB</c>; <c>G9SYNC_FARM_ID</c>, the farm to load) into the server, then downloaded as rows and as a
 ///     snapshot file, alternating (<c>G9SYNC_ANDROID_FILE_REPEATS</c>, default 3). Every table's count on the device must equal the
 ///     server's. The farm's data never enters the repository; the result file holds counts and timings only.
@@ -106,7 +106,7 @@ public sealed class AndroidFarmReplayTests(ITestOutputHelper output)
                     $"{root.GetProperty("abi").GetString()} · {root.GetProperty("cores").GetInt32()} cores · {root.GetProperty("memTotalKb").GetInt64() / 1024:N0} MB RAM · " +
                     $"{root.GetProperty("runtime").GetString()} · SQLite {root.GetProperty("sqlite").GetString()} · {root.GetProperty("configuration").GetString()}")
                 .AppendLine()
-                .AppendLine("AgriPad's farm-site tables of one farm, the rows of a real device database of that farm (not in the repository), with the " +
+                .AppendLine("the reference app's farm-site tables of one farm, the rows of a real device database of that farm (not in the repository), with the " +
                             "app's mirror-entity columns: " + string.Join(", ", loaded.Select(p => $"{p.Key} {p.Value:N0}")) + ". One server (MessagePack, " +
                             "frame layout 2, snapshot files on); every run a cold app start into a new database whose every table equals the server. " +
                             "CPU = the app process's CPU time for the run. Battery = °C before → after the run.").AppendLine()

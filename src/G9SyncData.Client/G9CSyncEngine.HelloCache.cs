@@ -3,7 +3,7 @@ using G9SyncData.Protocol;
 namespace G9SyncData.Client;
 
 /// <summary>
-///     What Hello does not send again (1.5.21, AgriPad TR-0069): the negotiated tables and the definitions the server answered last, kept
+///     What Hello does not send again (1.5.21, a field report): the negotiated tables and the definitions the server answered last, kept
 ///     in memory with the server's ids for them. The next Hello names the ids; a server whose answer is the same says
 ///     <see cref="G9DtHelloResult.TablesUnchanged" /> / <see cref="G9DtHelloResult.DefinitionsUnchanged" /> and leaves them out, and this
 ///     engine puts the kept ones back before anything reads the answer - so the rest of a run sees a complete Hello either way. The first

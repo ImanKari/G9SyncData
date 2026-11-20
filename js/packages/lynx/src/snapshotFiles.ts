@@ -80,7 +80,7 @@ function fnv1a(text: string): string {
 }
 
 /**
- * The default staging directory of a database: one folder per database, so two stores of one app (AgriPad keeps a
+ * The default staging directory of a database: one folder per database, so two stores of one app (the reference app keeps a
  * database per user) never sweep each other's staged files.
  */
 export function defaultSnapshotFileDirectory(cacheDirectory: string, databasePath: string): string {

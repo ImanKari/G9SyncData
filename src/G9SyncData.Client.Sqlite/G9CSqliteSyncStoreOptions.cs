@@ -79,7 +79,7 @@ public sealed class G9CSqliteSyncStoreOptions
     ///     conflict's code, the lost columns (<c>column_name</c>) and the server's values for them (<c>details</c>, JSON). The run counts it
     ///     as rejected. <c>RetryRejectedAsync</c> then sends it on top of the server's version (the device's values win);
     ///     <c>RevertRejectedAsync</c> takes the server's. For an app whose rule is that no field work disappears without the operator
-    ///     deciding (AgriPad).
+    ///     deciding (the reference app).
     /// </summary>
     public bool KeepLostConflicts { get; set; }
 

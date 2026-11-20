@@ -44,7 +44,7 @@ public sealed class G9CPostgresSyncOptions
     ///         <see cref="G9EPostgresCaptureMode.Triggers" /> is the default because it needs nothing from the server.
     ///         <see cref="G9EPostgresCaptureMode.WriteAheadLog" /> is the recommended mode for any database that can run
     ///         <c>wal_level=logical</c>: writers outside G9SyncData pay ~1% instead of ~100%. It has infrastructure
-    ///         prerequisites — read <c>AiGuides/20-Infrastructure-PostgreSQL.md</c> before selecting it.
+    ///         prerequisites — read <c>.agents/skills/g9-syncdata-host/references/postgresql-setup.md</c> before selecting it.
     ///     </para>
     /// </summary>
     public G9EPostgresCaptureMode CaptureMode { get; set; } = G9EPostgresCaptureMode.Triggers;
@@ -87,7 +87,7 @@ public sealed class G9CPostgresKeySetOptions
 {
     /// <summary>
     ///     Which scopes page through key sets. <see cref="G9EKeySetScopes.All" /> (default) also covers SQL template scopes: measured
-    ///     on the Agriwise copy, a farm of 560 pots paged directly scans the table's whole primary key (182 ms per snapshot,
+    ///     on the production copy, a farm of 560 pots paged directly scans the table's whole primary key (182 ms per snapshot,
     ///     1.2 s per reconciliation) against 5 ms and 23 ms through a key set. Scopes that are literally <c>true</c> never use one.
     /// </summary>
     public G9EKeySetScopes Scopes { get; set; } = G9EKeySetScopes.All;

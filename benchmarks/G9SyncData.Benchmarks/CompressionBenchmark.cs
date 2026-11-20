@@ -7,7 +7,7 @@ using ZstdSharp;
 namespace G9SyncData.Benchmarks;
 
 /// <summary>
-///     Frame compression on real sync pages: AgriPad-shaped pots (GUID text keys and references, a WKT point, timestamps, a nullable column),
+///     Frame compression on real sync pages: field-app-shaped pots (GUID text keys and references, a WKT point, timestamps, a nullable column),
 ///     2,000 rows per page like the server sends. For each codec: bytes on the wire, server compression time, client decompression time and
 ///     allocations, and the resulting time to move the pages over a few network speeds. The same rows are also written to a SQLite file and
 ///     compressed whole — what a server-built snapshot download (D-06) would put on the wire. Run with <c>--compression [--rows N]</c>, or on a

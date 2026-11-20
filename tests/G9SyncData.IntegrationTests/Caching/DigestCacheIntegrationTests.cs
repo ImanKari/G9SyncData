@@ -35,7 +35,7 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
         await harness.ExecServerAsync("""UPDATE farm."Pot" SET "SiteId" = $1 WHERE "Id" = $2""", south, pots[2]);   // leaves the scope
         await harness.ExecServerAsync("""UPDATE farm."Pot" SET "IsDeleted" = true WHERE "Id" = $1""", pots[3]);      // fails When
 
-        // The delta cannot see the pot that left the scope (17-Known-Limitations); reconciliation must, through the cache.
+        // The delta cannot see the pot that left the scope (.agents/skills/g9-syncdata/references/limitations.md); reconciliation must, through the cache.
         await client.SyncOkAsync();
         Assert.True(await client.ExistsAsync("Pot", pots[2]));
         var hitsBefore = Statistics(harness).Hits;

@@ -1,0 +1,158 @@
+# Testing
+
+The suites, the database they need, the harness, fault injection, and the rules. Android: `testing-android.md`; what the integration suite proves: `testing-proofs.md`.
+
+## Contents
+- Suites
+- PostgreSQL for integration tests
+- Coverage
+- Load and concurrency (`Load/`)
+- Running the suite in both capture modes
+- Harness (`tests/G9SyncData.IntegrationTests/Infrastructure`)
+- Fault injection (`G9CTransportFaults`)
+- Rules
+
+## Suites
+
+| Project | Needs | Covers |
+|---|---|---|
+| `tests/G9SyncData.Tests` | nothing | G9RowBatch codec round trips; C#↔SQL digest parity (golden values); parameters and subscription keys; JSON contexts; SQLite store capture, push batching, acknowledgement, apply protection; generated model and indexes |
+| `tests/G9SyncData.IntegrationTests` | disposable PostgreSQL 13+ | end-to-end sync between real PostgreSQL and real SQLite, over the in-memory transport and over real SignalR (JSON and MessagePack) |
+| `tests/G9SyncData.DeviceTests.Android` + `IntegrationTests/Android` | an Android device or emulator, opt-in (`G9SYNC_ANDROID`) | the client library and large-site syncs on a real Android runtime, with device measurements (below) |
+| `js/packages/syncdata` (`npm test`, `npm run test:interop`) | nothing; the interop suite needs the disposable PostgreSQL | the TypeScript twin: golden vectors written by `Protocol/JsGoldenVectorsTests.cs`, the engine and store against the real sample server over both hub protocols, the database it writes compared with the .NET client's, and the bulk release path compared with the row-by-row one (`revocation.test.ts`) (`typescript-lynx.md`) |
+| `js/packages/lynx` (`npm test`, `npm run test:lynxsim`, native suites) | the lynxsim suite needs the disposable PostgreSQL | the Lynx package: the Brotli native module's cores, the Android parameter types (`android-bridge-types.mjs`, `LynxBridgeSignatureTest`), and the whole sync in a Lynx-shaped runtime |
+| `js/apps/lynx-ios-host` (`scripts/build-and-run.sh --device <udid> --server <url>` on a Mac) | Xcode 26, a device, a signing team, a server URL the phone reaches | the same scenario in a real iOS Lynx host |
+| `js/apps/lynx-android-host` (`node scripts/device-test.mjs --install --protocol both [--files both] [--serial <physical device>]`) | an Android emulator, the disposable PostgreSQL, the sample server built Debug | the whole sync on a real Lynx runtime (PrimJS) with the real native modules; see its README |
+
+```powershell
+dotnet test tests/G9SyncData.Tests
+dotnet test tests/G9SyncData.IntegrationTests
+```
+## PostgreSQL for integration tests
+
+- Connection: `G9SYNC_TEST_PG` (a superuser-capable connection string to the `postgres` database), default
+  `Host=localhost;Port=15433;Username=postgres;Database=postgres`.
+
+> **Use a server with `wal_level=logical`** (a local container: `.agents/skills/g9-syncdata-host/references/postgresql-environment.md`),
+> or the WAL capture tests skip. Tests create and drop their own `g9t_*` / `g9wal_*` databases and never touch any other
+> database on the server — still, never point them at a server that holds data you care about.
+>
+> **The capture tests skip rather than fail** when the server is not configured for logical replication:
+> `[PostgresLogicalFact]` probes `current_setting('wal_level')` and reports why it skipped. A skipped capture test on
+> CI means the CI database is not set up, not that the feature is broken - see
+> `postgresql-setup.md`.
+>
+> ⛔ **Every capture test must drop its replication slot**, in a `finally`/`DisposeAsync` that runs even when the test
+> fails. A leaked slot silently retains WAL forever - the one test-hygiene failure in this suite that can degrade the
+> whole machine rather than just the next test run. Verify after a run:
+> `select count(*) from pg_replication_slots` must be 0.
+- Each test creates `g9t_<random>` from `template0` and drops it `WITH (FORCE)` — also when the harness fails to start.
+  **Never** point this at a shared server.
+- No server answering → tests are **skipped** (`[PostgresFact]`), not failed.
+- Leaked databases starve the server of connections and make unrelated tests time out (see the log). Check with
+  `SELECT datname FROM pg_database WHERE datname LIKE 'g9t_%'`.
+
+Creating a local disposable server (Windows, PostgreSQL binaries at `D:\Apps\pgsql\bin`):
+
+```powershell
+& D:\Apps\pgsql\bin\initdb.exe -D $env:LOCALAPPDATA\g9sync-pg -U postgres -A trust
+Start-Process D:\Apps\pgsql\bin\pg_ctl.exe -ArgumentList "-D $env:LOCALAPPDATA\g9sync-pg -o `"-p 15433`" -l $env:LOCALAPPDATA\g9sync-pg.log start" -WindowStyle Hidden
+& D:\Apps\pgsql\bin\pg_isready.exe -h localhost -p 15433
+```
+Two traps: Windows reserves port ranges (check `netsh interface ipv4 show excludedportrange protocol=tcp`; 55433 was inside
+one), and `pg_ctl -w start` from a tool that waits for the child's output pipe hangs even though the server started —
+launch it detached with a log file.
+
+## Coverage
+
+Both test projects reference `coverlet.collector`. Measure, then summarise with ReportGenerator (`dotnet tool install -g
+dotnet-reportgenerator-globaltool`):
+
+```powershell
+dotnet test tests/G9SyncData.Tests --collect:"XPlat Code Coverage" --results-directory artifacts/coverage/unit
+dotnet test tests/G9SyncData.IntegrationTests --collect:"XPlat Code Coverage" --results-directory artifacts/coverage/int
+reportgenerator "-reports:artifacts/coverage/**/coverage.cobertura.xml" "-targetdir:artifacts/coverage/report" "-reporttypes:TextSummary;Html"
+```
+Before the 1.5.7 review (2026-10-22): 87.9 % lines, 71 % branches. The gaps it closed: the subscription resolver (36 %), the SignalR
+transport's error paths (client 53.8 %, hub 67.5 %), the change listener's recovery. A covered line is not a proven behaviour: every
+1.5.7 fix was checked by removing it and watching its test fail.
+
+## Load and concurrency (`Load/`)
+
+| Test | Proves |
+|---|---|
+| `FleetLoadTests` (in memory and over real SignalR) | a whole fleet's first syncs, pushes and pulls at once - own edits, inserts, one row everybody edits, an office writer meanwhile - converge exactly: no edit lost, exactly one winner on the shared row, every loser KEPT as a refusal. Size `G9SYNC_LOAD_DEVICES` (default 40; acceptance 1000, half of it over SignalR) |
+| `ConcurrencyTests` | a push waits for an uncommitted office edit and reports the conflict (LES-0073); office writers committing out of order never hide a change from devices syncing meanwhile; one batch sent twice at once is applied once; opposite-order pushes do not deadlock (LES-0077) |
+| `AdmissionTests` | a storm past a tiny pool is refused as busy, never fails waiting for a connection (LES-0074); the startup warning |
+| `Resilience/ChangeListenerTests` | pokes resume after the listener's connection is killed, and after it goes half-open (`FreezingTcpProxy`, LES-0076) |
+| `Resilience/SignalRErrorPathTests` | a missing server is a retryable network failure, a refused credential is unauthorized and asked once, an internal failure is retryable and carries none of its internals, a throwing change handler does not break the connection |
+| `Conflicts/ClockTests` | Hello reports the store's (database's) clock; the device's offset matches it (LES-0075) |
+| `Conflicts/KeptConflictTests` | `KeepLostConflicts` (LES-0072); same values are not kept (LES-0085) |
+| `Writes/MalformedLocalValueTests` | a value its column type cannot carry (an empty GUID text) refuses that row on the device with `G9S-REJ-MALFORMED` and the column, the rest of the push lands, and a corrected row goes like any other (LES-0088) |
+| `Conflicts/HeldValueTests` | a row inserted again with the server's values is accepted with no conflict and not rewritten (xmin unchanged), on a client that keeps nothing too; a column merge reports only the differing overlap; a read-only column is never lost; a timestamp equal to the microsecond is not lost (LES-0086) |
+| `SignalRTransportTests.After_the_connection_reconnects_by_itself_…` | pokes resume after every socket of the server is cut (`WireCounter.AbortAll`) and the client reconnects by itself (LES-0087) |
+| `G9SyncData.Tests/Server/SubscriptionResolverTests` | every way a device's subscription reference can be wrong, and server parameters of every shape (LES-0078) |
+
+```powershell
+$env:G9SYNC_LOAD_DEVICES = 1000; dotnet test tests/G9SyncData.IntegrationTests --filter "FullyQualifiedName~Load"; $env:G9SYNC_LOAD_DEVICES = $null
+```
+## Running the suite in both capture modes
+
+The integration suite is run **twice**: once as is (trigger capture) and once with the WAL consumer:
+
+```powershell
+$env:G9SYNC_TEST_CAPTURE = "wal"; dotnet test tests/G9SyncData.IntegrationTests -- xUnit.MaxParallelThreads=3; $env:G9SYNC_TEST_CAPTURE = $null
+```
+⛔ **Limit the parallelism in WAL mode.** Every test database needs a replication slot, and a server with `max_replication_slots = 10`
+runs out when the whole suite starts at once: ~120 tests then fail on timeouts that have nothing to do with what they test.
+
+In WAL mode every test database gets its own publication and slot (named after the database), the harness starts the
+consumer, and **every harness server write waits until it has been captured** (`SyncHarness.WaitForCaptureAsync`), so tests
+keep reading "committed means tracked" in both modes. A test that writes through its own connection must call it too.
+
+`Capture/WalCaptureModeTests` forces WAL mode regardless of the variable and covers what only WAL mode has: a push with the
+consumer stopped, column merge against an unrecorded server edit, a push recorded once, a no-op update, seeding of rows that
+predate WAL mode, and a capture gap repaired by a rescan. `Capture/LogicalReplicationChangeSourceTests` covers pgoutput
+decoding itself, including that an unconfirmed batch is redelivered (LES-0015).
+
+**After every run, `select count(*) from pg_replication_slots` must be 0.** The harness drops each slot before its database;
+a leaked slot retains WAL on the machine indefinitely.
+
+## Harness (`tests/G9SyncData.IntegrationTests/Infrastructure`)
+
+`SyncHarness.CreateAsync(output, configure, transport, model, server, seedBeforeCapture)`:
+
+| Parameter | Use |
+|---|---|
+| `configure` | server options (e.g. `MaxRejectionsPerPush`) |
+| `transport` | `InMemory` (plain provider, no hosted services) or `SignalR` (Kestrel on `127.0.0.1:0`, listener and pokes running) |
+| `model` | server model variant — `TestSchema.ConfigureServer(m, new ServerModelOptions(PotConflicts, IncludePotNote, SiteDirection))` |
+| `server` | extra registrations: `UseAuthContextProvider<MutableAuthProvider>()`, `AddValidator<…>()`, `AddConnectGate<…>()`, singletons |
+| `seedBeforeCapture` | rows written before capture is installed (no tracking history — how existing production data looks) |
+
+- `TestSchema`: a farm domain with a partial unique index, a row-state filter, a parameterised dependent subscription, a
+  permission-scoped subscription (`allowed-pots`, server parameter `AllowedSites`), decimals, timestamps and ColumnMerge.
+- `harness.CreateClientAsync(configure, caller, prepareDatabase)` — a device; `prepareDatabase` writes the SQLite file
+  first (data from an earlier sync system). `harness.CreateSubscribedClientAsync(site)` — subscribed and synced.
+- `harness.CreateAdditionalServerAsync(model)` — a second engine on the same database (the next deployment); assign it to
+  `client.InMemory.Engine` to simulate a server upgrade between runs.
+- `client.ExecAsync(sql)` writes like the app (its own connection, so capture triggers fire); `client.SyncOkAsync()`
+  asserts success and prints error code, problems and counts otherwise.
+- `TestHooks.cs`: `MutableAuthProvider`, `HookRecorder`, `NegativeStatusValidator`, `UpperCaseCodeTransformer`,
+  recording delete/post-commit handlers, `NoteDrivenConflictResolver`, `MinimumVersionGate`, `RecordingProgress`, `Wait`.
+
+## Fault injection (`G9CTransportFaults`)
+
+| Call | Simulates |
+|---|---|
+| `FailBefore(op, times)` | the call never reached the server |
+| `FailAfter(op, times)` | the server completed the call, the response was lost (push applied, ack lost) |
+| `BreakStreamAfter(op, chunks, times)` | a pull/reconcile/fetch stream dies mid-way |
+| `Latency` | delay per call and per chunk (keeps a run busy for queue tests) |
+
+## Rules
+
+- A bug fix starts with a failing test when the harness can express it.
+- Test names state the behaviour, in sentence case with underscores.
+- Never assert on log text or exception messages — assert codes, counts and data.
+- Metric assertions use `>=`: listeners are process-wide and tests run in parallel.

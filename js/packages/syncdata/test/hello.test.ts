@@ -16,7 +16,7 @@ import { createTriggers, dropTriggers } from '../src/sqlite/sql.js';
 import { G9SqliteSyncStore } from '../src/sqlite/store.js';
 
 // saveHello writes in ONE batch what the .NET store (SaveHello) writes table by table — ~90 bridge calls per run for
-// AgriPad's 47 tables before (LES-0055). The reference below is the per-table path; both must leave the same database.
+// The reference app\'s 47 tables before (LES-0055). The reference below is the per-table path; both must leave the same database.
 
 const T = G9ESyncColumnType;
 const model = new G9SyncClientModelBuilder()

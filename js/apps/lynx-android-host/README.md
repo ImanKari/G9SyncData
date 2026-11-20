@@ -1,6 +1,6 @@
 # Lynx Android device host
 
-A small Lynx Android app (`com.g9tm.syncdatahost`, not AgriPad) that runs `@g9tm/syncdata`'s interop scenario on a
+A small Lynx Android app (`com.g9tm.syncdatahost`, not the reference app) that runs `@g9tm/syncdata`'s interop scenario on a
 **real Lynx runtime** — PrimJS on Android — against the .NET sample server, with the real native modules:
 
 | Module | Package | Used for |
@@ -42,7 +42,7 @@ write each segment natively - and the run fails unless at least three files' seg
 `both` runs rows first, then files, each on a fresh server database, so the two `all pots` lines compare directly.
 
 **Mode `farm`** (`src/farmTest.ts`) replays a REAL farm's first download instead of the interop scenario: the extras
-`--es mode farm --es hub <hub URL> --es files on|off` make the page subscribe to `farm-replay` (AgriPad's farm-site tables,
+`--es mode farm --es hub <hub URL> --es files on|off` make the page subscribe to `farm-replay` (the reference app's farm-site tables,
 the twin of `tests/Shared/FarmReplaySchema.Client.cs`), sync once into a new database and log
 `G9SYNC-DEVICE RESULT … counts={…}`. The server side is the .NET test
 `AndroidFarmReplayTests.A_real_farm_first_download_on_Lynx…` (it loads the farm from `G9SYNC_FARM_DB`, installs
@@ -60,7 +60,7 @@ After re-packing a tarball the lock file still holds the old hash: delete that p
 | Variable | Effect |
 |---|---|
 | `G9_KEEP_LIBRARY_TOOLCHAINS=1` | Keeps the libraries' `jvmToolchain(17)`; by default they compile on the running JDK with bytecode level 17 (a machine with only JDK 21). |
-| `G9_GRADLE_INIT_SCRIPT` | A Maven mirror init script (Google Maven answers 404 on some networks); default: the AgriPadMapBench Myket mirror script when it exists. |
+| `G9_GRADLE_INIT_SCRIPT` | A Maven mirror init script (Google Maven answers 404 on some networks); unset = Google Maven directly. |
 
 ## Results (2026-10-05)
 

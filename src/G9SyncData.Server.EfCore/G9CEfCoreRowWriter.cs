@@ -114,7 +114,7 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
                 db.Entry(entity).Property(plan.Key.Name).CurrentValue = key;
 
                 // Add, not Entry(entity).State = Added: Add walks the graph, so owned instances the constructor created (a JSON
-                // document's default, e.g. Agriwise's AttachmentCount) are tracked and saved with the row. Setting the state tracks
+                // document's default, e.g. the reference server's AttachmentCount) are tracked and saved with the row. Setting the state tracks
                 // the root only, and the owned column is written as NULL (LES-0034).
                 db.Add(entity);
                 Apply(plan, db.Entry(entity), row);

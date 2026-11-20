@@ -21,7 +21,7 @@
     The source generator is named explicitly as an analyzer: the package ships it under analyzers/ and it flows
     transitively, but a ProjectReference carries compiled output, not packaging rules (G9SignalRSuperNetCore.Server
     references it with PrivateAssets="all"). Without it G9SyncHub compiles with no generated twin.
-    First used 2026-10-10 by Agriculture.Server.Mobile's docker image (AgriPad Lynx, agent A6).
+    First used 2026-10-10 by the reference app's sync server's docker image (the reference app's Lynx port).
   -->
   <PropertyGroup>
     <G9SignalRSourceRoot Condition="'$(G9SignalRSourceRoot)' == ''">$(MSBuildThisFileDirectory)..\..\..\G9SignalRSuperNetCore\G9SignalRSuperNetCore\</G9SignalRSourceRoot>

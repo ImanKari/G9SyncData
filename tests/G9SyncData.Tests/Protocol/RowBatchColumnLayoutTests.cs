@@ -114,7 +114,7 @@ public sealed class RowBatchColumnLayoutTests
     }
 
     [Fact]
-    public void Grouping_by_column_makes_a_page_of_agripad_pots_markedly_smaller_once_compressed()
+    public void Grouping_by_column_makes_a_page_of_field_app_pots_markedly_smaller_once_compressed()
     {
         using var writer = new G9CRowBatchWriter();
         G9ESyncColumnType[] types =

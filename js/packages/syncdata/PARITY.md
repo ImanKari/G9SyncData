@@ -78,7 +78,7 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   triggers, the AUTOINCREMENT counter) in ONE driver call and runs the resulting statements in ONE batch, in the order
   the .NET store's per-table `ProvisionTable` runs them; a new table gets its tid explicitly (the value AUTOINCREMENT
   would hand out, in model order) so its triggers are written in the same batch. Same objects, rows, tids and counter
-  (`test/provision.test.ts` compares both paths on fresh, reopened, evolved and repaired databases). AgriPad's 47 tables:
+  (`test/provision.test.ts` compares both paths on fresh, reopened, evolved and repaired databases). The reference app's 47 tables:
   14 driver calls on every start instead of 296, 17 instead of 534 on the first.
 - **Hello sends the model once per connection (1.5.21).** `G9CSignalRSyncTransport.HelloAsync` / `G9SignalRSyncTransport.hello`
   strip the tables on a later Hello of the same connection (`_modelOnConnection`, keyed by the connection id and the engine's one
@@ -90,7 +90,7 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
 - **Per-run bookkeeping.** `saveHello` writes the meta rows, the definitions' move-out policies and every negotiated
   table (with its capture triggers) in ONE batch, after one read for the only per-table question (does a table with
   newly negotiated columns hold rows?); the rows an apply protects (`readRowsChangedAfter`) are read with one
-  `UNION ALL` statement instead of a query per table. Same database (`test/hello.test.ts`). AgriPad: a no-change sync
+  `UNION ALL` statement instead of a query per table. Same database (`test/hello.test.ts`). The reference app: a no-change sync
   of a site went from 216 driver calls to ~40.
 - **Staging a chunk.** One atomic driver call (`runAtomic`) instead of begin + insert + commit, and the connection's
   journal mode and `synchronous` read once per connection rather than per chunk: 3 calls per chunk instead of ~7

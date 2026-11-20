@@ -1,0 +1,48 @@
+# Decisions ADR-0041 … ADR-0081
+
+The second half of the decisions (the first, and how to supersede one: `decisions.md`). A new decision is the next free
+number, added here as one row: the rule, then why, and the test that pins it when there is one.
+
+| ADR | The rule | Why |
+|---|---|---|
+| 0041 | Superseded by 0072 | — |
+| 0042 | Echo suppression stays unbuilt; if devices ever push thousands of rows routinely, build an `Echo` section (key + version), never a skip by origin | the echo of a 5,000-row push costs ~390 KB and ~0.2 s; a skip breaks membership moves |
+| 0043 | Brotli quality 4 (window 22) for frames; no Zstandard dependency; the compression byte keeps a free value | bytes dominate on field links; the layout (0040) was worth three times any codec |
+| 0044 | Android device tests are a permanent, opt-in suite (`G9SYNC_ANDROID`); a client change runs on an emulator before it is done; a real phone is the final validation before adoption | desktop numbers did not predict the device (platform MD5 3.3× slower, AOT, memory) |
+| 0045 | The apply and the digest allocate nothing per row: typed positional binds over UTF-8 spans, managed MD5 (`G9CMd5`) | the platform MD5 is a JNI call per hash on Android; a 500,000-row sync allocated 508 MB |
+| 0046 | A staged pull resumes only while its generation (epoch, subscriptions with definition and auth hash, negotiated columns) matches, and never over a row whose `local_seq` moved past the stage | a resumed stage reverted an acknowledged edit and restored a revoked row |
+| 0047 | The first authenticated caller claims a client id; any later use by another principal is `G9S-AUTH-401` | quoting another device's id and batch returned its canonical rows |
+| 0048 | `Forbidden` at Hello is a revocation (`G9ERevocationReason.AccessRevoked`), released like an unsubscribe; the record stays so a regrant refills it | "I may not refresh this" is not "I could not reach the server"; revoked rows must leave |
+| 0049 | `TRUNCATE` clears the table's tracking and sets `max_removed_xid` (a removal point) | it fires no row trigger and carries no row images: devices kept everything |
+| 0050 | A configured token signing key that is too short fails at construction | a silently random per-process key makes nodes refuse each other's tokens under load |
+| 0051 | A frame's declared decoded size is budgeted before allocation (`MaxDecodedFrameBytes` 64 MiB, `MaxDecodedPushBytes` 256 MiB) | a 96-byte hostile frame could ask for 576 MiB |
+| 0052 | Durable effects (`IG9EffectHandler`) are written inside the push transaction and delivered at least once by a dispatcher (`EffectId` = idempotency key); `IG9PostCommitHandler` stays best-effort | work a committed push owes was lost to one throw, a crash or a replay |
+| 0053 | `ApplySliceRows` commits a staged pull in slices announced through `RowsApplied` with their keys; cursors move only with the last slice; protected rows read once | a progressive UI can draw rows as they land; a partial pull still converges |
+| 0054 | Every GUID column is `COLLATE NOCASE`, not only the key (tables the library creates) | a foreign-key lookup in another casing silently matched nothing |
+| 0055 | `GetChangeSequenceAsync()` returns where the local change feed ends; a consumer watermark above it belongs to a gone store: rebuild | a projection past the end of the feed goes silently, permanently blind |
+| 0056 | A plan with a snapshot of ≥ `RebuildIndexesAfterRows` rows into a table defers its indexes and does not slice; otherwise it slices | a first pull is fastest atomic with one index build; deltas are what an app watches |
+| 0057 | `G9CSyncRunResult.PhaseMs` exposes per-phase milliseconds | attribute a slow sync (network, planning, apply) without instrumenting |
+| 0058 | `G9CApplyReport.Diagnostics` says how the apply ran (triggers off or the foreign trigger by name, deferred indexes, per-table time; event 20112); unchanged rows are not rewritten; deferral by growth; slices double; maintenance after large applies | one forgotten trigger silently costs 5×; an app must not treat "sent" as "changed" |
+| 0059 | The change-feed floor (`feed_floor_seq`) is the highest purged sequence; a watermark below it must rebuild | a consumer below the floor has missed deletions |
+| 0060 | A staged pull is kept per generation (subscription set + model, not cursors); the last slice moves a cursor only if it still holds the planned-from value; stages pruned by age and `StagedPullsMaxBytes` | interleaved small scopes destroyed a large one's download |
+| 0061 | A column whose client type disagrees is reported (`TypeMismatchColumns`, `ModelProblems`, event 20022) and with `FailOnTypeMismatch` fails the run | the column silently synced in neither direction |
+| 0062 | Admission: `MaxConcurrentPulls` 48, `MaxConcurrentPushes` 32, `MaxConcurrentPlans` 16, `AdmissionWait` 5 s, then `G9S-SRV-BUSY` (retryable); a push takes its slot before reading the upload | a reconnecting fleet exhausted a shared connection pool; the defaults fit Npgsql's 100 |
+| 0063 | Without named refusals, a push refused for the cap halves its batch down to one row (event 20023) | the identical batch failed identically forever (0078 is the first answer now) |
+| 0064 | `PreviousTokenSigningKeys` verify, never sign; `RequireTokenSigningKey` refuses to start without a key | rotation and deploys must not discard pulls in flight |
+| 0065 | Failed effects are visible and requeueable (`GetFailedEffectsAsync`, `RequeueFailedEffectsAsync`, gauges, `AddG9SyncEffects()` health check — not a readiness probe) | a poisoned effect must alert someone, not vanish |
+| 0066 | Reconciliation fetches and applies in groups (`ReconcileApplyRows` 20,000); at `ReconcileSnapshotThreshold` (100,000) it clears the cursor and lets a snapshot do it | a large repair held hundreds of thousands of decoded rows in memory |
+| 0067 | `IncarnationMarkerPath` (a file the platform never backs up) detects a copied database: new client id, batch counter reset, in-flight rows pushed again; `ReplicaIdentityWasReplaced` | a restored or transferred file shared a push history and lost edits as "already applied" |
+| 0068 | Local failures are classified (`G9S-LOCAL-CORRUPT`, `-DISK-FULL` final; `-BUSY` retryable); `CheckIntegrityAsync`, `ExportPendingChangesAsync`; the library never repairs or deletes a database | a damaged file may hold the only copy of unsent work; the app decides after the export |
+| 0069 | Stateful reconnect exists, off by default (both sides opt in) | it costs server memory per connection and needs WebSockets end to end |
+| 0070 | The TypeScript/Lynx client lives in `js/` with the family version, every change on both clients, parity proven by golden vectors, interop and database comparison | a separate port drifts in a week; the local database is the same file for both clients |
+| 0071 | The TypeScript store reaches the .NET store's database state through batched SQL (`changes()`-driven metadata, explicit `local_seq`), dropping its own triggers for large applies | every bridged statement is a round trip; 25,000 released rows went from 850 s to 6.3 s |
+| 0072 | A large first download (≥ `MinRows` 20,000, non-ephemeral) may travel as ONE SQLite snapshot file per subscription, built with the device's own DDL, streamed as verified 1 MiB segments on the Pull stream, copied in SQL; cached by visibility identity; fallback to rows once per run | device CPU, not bytes, is the cost users feel: the device CPU halves, a Lynx apply goes from minutes to seconds (`snapshot-files.md`) |
+| 0073 | A page is bounded by bytes too (`MaxPageBytes` 1 MiB, checked after each row) | one 17.8 MB message over LongPolling outlived the disconnect timeout |
+| 0074 | Every call has a time limit (Hello 60 s, PlanPull 5 min, push 10 min) and every stream an idle limit (120 s); a limit ending is a retryable `G9S-NET-FAILURE` and stops the connection | a silent server held a device at 89% for 30 minutes |
+| 0075 | A push locks every row it will touch (`FOR NO KEY UPDATE`, model order, key order) before the conflict check | two pushes of one row both passed; opposite lock orders deadlocked |
+| 0076 | Hello reports the database clock (`GetClockAsync`); a device stores the offset from its round trip's midpoint | last-writer-wins must compare on the clock that stamped the change |
+| 0077 | Before the conflict policy, a changed column the server already holds with the same value is no change; a row left with nothing to write is accepted unapplied | a resent identical row (a restored copy, a second device) was reported as a conflict |
+| 0078 | Over the rejection cap the push answers a RESULT (`G9S-REJ-TOO-MANY` with every refusal found); the client parks those and resends the rest at once | halving cost six full pushes per cause and half an hour for 1,243 refusals |
+| 0079 | An ordered table (unique index beyond its key) is written in runs (`G9COrderedSegments`): a new run only where a value is claimed twice or released | one `SaveChangesAsync` per row was O(n²) on a bulk upload |
+| 0080 | Refusals a later row may cure (outside scope, 23503) are re-armed once per run and pushed together (`RetryRejectedRowsAsync`); `ResequencePendingAsync` reorders a parents-first queue, in-flight rows too | a batch boundary between parent and child parked both forever |
+| 0081 | A missing parent is refused for the whole staged set in one statement per foreign key before the write (`G9S-REJ-CONSTRAINT`, 23503, event 22014); a row whose parent was forced out by its own earlier failure reports that failure | no failed statements and no bisection for the most common refusal; the operator must read the real cause |

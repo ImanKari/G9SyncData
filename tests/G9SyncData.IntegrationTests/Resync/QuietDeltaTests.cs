@@ -10,7 +10,7 @@ namespace G9SyncData.IntegrationTests.Resync;
 
 /// <summary>
 ///     A pull plan does not plan a delta part of a table that recorded no change since the part's cursor
-///     (<c>IG9SyncServerStore.HasChangesAsync</c>, AgriPad TR-0069, 2026-11-13): estimating and reading an empty delta cost a query each, per
+///     (<c>IG9SyncServerStore.HasChangesAsync</c>, a field report, 2026-11-13): estimating and reading an empty delta cost a query each, per
 ///     table and subscription, on every sync - a no-change sync of 63 subscriptions took 1.4 s and takes 0.05 s without them. What must not
 ///     change: every change still arrives (updates, inserts, deletes, in any subscription), and every cursor still advances.
 /// </summary>

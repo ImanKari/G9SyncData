@@ -37,7 +37,7 @@ public interface IG9SyncServerStore
     /// <summary>
     ///     Both cursor checks - <see cref="IsSnapshotAheadAsync" /> first, then <see cref="IsBeyondTombstoneHorizonAsync" /> - for every
     ///     cursor of one request at once, answers in the order asked. A Hello or a pull plan checks every subscription the device holds;
-    ///     two round trips each made a no-change sync of a device holding 63 subscriptions take 1.4 s against 0.13 s for 3 (AgriPad
+    ///     two round trips each made a no-change sync of a device holding 63 subscriptions take 1.4 s against 0.13 s for 3 (the reference app
     ///     TR-0069, 2026-11-13). The default asks the two single checks, so a store that cannot batch stays correct.
     /// </summary>
     async Task<IReadOnlyList<G9EStoreCursorVerdict>> CheckCursorsAsync(IReadOnlyList<G9CStoreCursorCheck> checks, CancellationToken cancellationToken)
@@ -60,7 +60,7 @@ public interface IG9SyncServerStore
     ///     For each probe, whether its table recorded ANY change a delta from <see cref="G9CStoreChangeProbe.PreviousSnapshot" /> to
     ///     <paramref name="newSnapshot" /> would read - the delta's own visibility rule without the subscription's scope, so a false
     ///     answer means the delta is empty for every scope. A pull plan drops those parts: estimating and reading an empty delta cost a
-    ///     query each, per table and subscription, on every sync (AgriPad TR-0069, 2026-11-13). The default answers true for every
+    ///     query each, per table and subscription, on every sync (a field report, 2026-11-13). The default answers true for every
     ///     probe (plan everything), which is always correct.
     /// </summary>
     Task<IReadOnlyList<bool>> HasChangesAsync(IReadOnlyList<G9CStoreChangeProbe> probes, string newSnapshot, CancellationToken cancellationToken)

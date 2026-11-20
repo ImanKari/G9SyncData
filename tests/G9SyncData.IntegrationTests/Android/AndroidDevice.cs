@@ -8,7 +8,7 @@ using G9SyncData.IntegrationTests.Infrastructure;
 namespace G9SyncData.IntegrationTests.Android;
 
 /// <summary>
-///     The Android target of the device tests (AiGuides/12-Testing.md → "Android"): adb, the chosen serial, building and installing the
+///     The Android target of the device tests (.agents/skills/g9-syncdata/references/testing-android.md): adb, the chosen serial, building and installing the
 ///     device test app once per test run, starting a scenario and reading its results.
 /// </summary>
 /// <remarks>

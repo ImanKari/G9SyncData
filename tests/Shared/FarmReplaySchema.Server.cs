@@ -35,8 +35,8 @@ public static partial class FarmReplaySchema
     }
 
     /// <summary>
-    ///     Copies one farm's farm-site rows out of an AgriPad device database (<paramref name="deviceDatabase" />, opened read-only) into
-    ///     the server tables with binary COPY. The farm is selected as AgriPad's farm-site scope selects it: ridges of the farm's
+    ///     Copies one farm's farm-site rows out of an the reference app device database (<paramref name="deviceDatabase" />, opened read-only) into
+    ///     the server tables with binary COPY. The farm is selected as the reference app's farm-site scope selects it: ridges of the farm's
     ///     blocks of its fields, their pots, the current placements of those pots, their trees, those trees' grafts. Returns the rows
     ///     per table.
     /// </summary>

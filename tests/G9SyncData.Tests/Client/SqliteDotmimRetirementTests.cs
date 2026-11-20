@@ -9,7 +9,7 @@ using AppConnection = Microsoft.Data.Sqlite.SqliteConnection;
 namespace G9SyncData.Tests.Client;
 
 /// <summary>
-///     Cut-over from Dotmim on the device (ADR-0038), against Dotmim's objects exactly as an AgriPad device has them
+///     Cut-over from Dotmim on the device (ADR-0038), against Dotmim's objects exactly as an the reference app device has them
 ///     (<see cref="DotmimDeviceSql" />): only Dotmim's capture goes, unsynchronised Dotmim work becomes G9SyncData work, and afterwards
 ///     downloads take the fast path again. The database is prepared the way a device reaches the cut-over: Dotmim synced it, the user kept
 ///     working offline, then the app with G9SyncData starts.
@@ -181,7 +181,7 @@ public sealed class SqliteDotmimRetirementTests : IAsyncLifetime
     [Fact]
     public async Task Imported_work_on_a_table_the_server_makes_download_only_stops_being_pending_and_takes_the_servers_copy()
     {
-        // AgriPad's Block: bidirectional under Dotmim (a block's state uploaded through INITIAL), download-only under G9SyncData
+        // The reference app\'s Block: bidirectional under Dotmim (a block's state uploaded through INITIAL), download-only under G9SyncData
         // (the state travels as a StateTransitionHistories row). The 5.8.8 -> 6.0.4 upgrade test left such a row "pending" for ever:
         // never pushed, never rejected, counted in the pill, and protected from the server's updates as a local edit.
         await PrepareDotmimDeviceAsync(withForeignTable: false, withAppTriggers: false);
@@ -287,7 +287,7 @@ public sealed class SqliteDotmimRetirementTests : IAsyncLifetime
     [Fact]
     public async Task Asked_to_retire_tables_outside_the_model_it_drops_their_capture_and_downloads_skip_triggers_again()
     {
-        // AgriPad 6.2 (upgrade test 2026-10-22): Dotmim's INITIAL scope carried Region and Village, the G9 model leaves them out, and
+        // The reference app (upgrade test 2026-10-22): Dotmim's INITIAL scope carried Region and Village, the G9 model leaves them out, and
         // their leftover triggers kept every later download on the slow path on every upgraded device.
         await PrepareDotmimDeviceAsync(withForeignTable: true, withAppTriggers: false);
         var store = await OpenStoreAsync();

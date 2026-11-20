@@ -1,7 +1,7 @@
 namespace G9SyncData.Tests.Shared;
 
 /// <summary>
-///     Dotmim.Sync 1.3.x's SQLite objects exactly as they exist on an AgriPad device - copied from a device database (emulator, 2026-09-17,
+///     Dotmim.Sync 1.3.x's SQLite objects exactly as they exist on an the reference app device - copied from a device database (emulator, 2026-09-17,
 ///     table <c>Block</c>) with only the table name substituted. Note the DOUBLE underscore in the trigger names; the tracking table has one.
 /// </summary>
 public static class DotmimDeviceSql

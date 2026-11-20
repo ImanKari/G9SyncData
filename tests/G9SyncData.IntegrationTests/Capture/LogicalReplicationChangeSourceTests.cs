@@ -301,7 +301,7 @@ public sealed class PostgresLogicalFactAttribute : FactAttribute
             var walLevel = command.ExecuteScalar() as string;
             return string.Equals(walLevel, "logical", StringComparison.Ordinal)
                 ? null
-                : $"wal_level is '{walLevel}', not 'logical' - see AiGuides/20-Infrastructure-PostgreSQL.md";
+                : $"wal_level is '{walLevel}', not 'logical' - see .agents/skills/g9-syncdata-host/references/postgresql-setup.md";
         }
         catch (Exception ex)
         {

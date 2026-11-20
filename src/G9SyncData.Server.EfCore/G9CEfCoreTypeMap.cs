@@ -21,7 +21,7 @@ public static class G9CEfCoreTypeMap
     /// <remarks>
     ///     <c>GetProviderClrType()</c> alone is not enough: it is set by <c>HasConversion&lt;string&gt;()</c> but NOT by
     ///     <c>HasConversion(new ValueConverter&lt;TModel, TProvider&gt;(…))</c>, where the provider type lives on the converter
-    ///     (Agriwise's <c>AttributeDefinition.DataTypeConfig</c>, LES-0034). Converters chosen by the type mapping count too.
+    ///     (the reference server's <c>AttributeDefinition.DataTypeConfig</c>, LES-0034). Converters chosen by the type mapping count too.
     /// </remarks>
     public static Type EffectiveClrType(IProperty property)
     {

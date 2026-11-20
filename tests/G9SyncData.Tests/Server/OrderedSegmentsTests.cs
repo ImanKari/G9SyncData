@@ -4,7 +4,7 @@ namespace G9SyncData.Tests.Server;
 
 /// <summary>
 ///     Which rows of an ordered table may be written together (ADR-0079): rows touching distinct values of the table's unique indexes
-///     commute; a row that touches a value it does not name is written alone. Shaped like AgriPad's Placement (three partial unique
+///     commute; a row that touches a value it does not name is written alone. Shaped like the reference app's Placement (three partial unique
 ///     indexes on PotId, TreeId and the greenhouse cell, WHERE IsCurrent).
 /// </summary>
 public sealed class OrderedSegmentsTests

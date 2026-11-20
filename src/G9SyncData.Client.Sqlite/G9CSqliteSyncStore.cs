@@ -13,7 +13,7 @@ namespace G9SyncData.Client.Sqlite;
 
 /// <summary>
 ///     SQLite implementation of <see cref="IG9SyncClientStore" />. Every object it creates is listed in
-///     AiGuides/08-Client-Sqlite.md. Library writes are serialised in-process; app writes on other connections are
+///     .agents/skills/g9-syncdata/references/client-sqlite.md. Library writes are serialised in-process; app writes on other connections are
 ///     captured by triggers and wait on SQLite's busy timeout.
 /// </summary>
 public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
@@ -249,7 +249,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
             SetMeta(connection, transaction, "epoch", hello.Epoch.ToString("D"));
             SetMeta(connection, transaction, "last_hello_utc", NowMs().ToString(CultureInfo.InvariantCulture));
             SetMeta(connection, transaction, "server_offset_ms", ((long)(hello.ServerTimeUtc - localMidpointUtc).TotalMilliseconds).ToString(CultureInfo.InvariantCulture));
-            // An "unchanged" answer (1.5.21, TR-0069) carries what this store already holds: the engine put it back, nothing to write.
+            // An "unchanged" answer (1.5.21) carries what this store already holds: the engine put it back, nothing to write.
             if (!hello.DefinitionsUnchanged)
             {
                 SetMeta(connection, transaction, "definitions_json", JsonSerializer.Serialize(hello.Definitions, G9SyncJsonContext.Default.ListG9DtSubscriptionDefinition));
@@ -303,7 +303,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                     // server's updates. The engine's own capture cannot produce one (the table has no triggers); they come from
                     // outside it - RetireDotmimCaptureAsync imports every unsent row of the old tracking tables before the first
                     // Hello says which tables may upload, and a table that was bidirectional under Dotmim may be download-only here
-                    // (AgriPad's Block: a block's state travels as its StateTransitionHistories row). The server's copy wins.
+                    // (the reference app's Block: a block's state travels as its StateTransitionHistories row). The server's copy wins.
                     var cleared = Exec(connection, transaction,
                         "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0 WHERE tid = $t AND dirty <> 0", ("$t", local.Tid));
                     if (cleared > 0)

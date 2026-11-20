@@ -14,7 +14,7 @@ namespace G9SyncData.Protocol.RowBatch;
 ///     <para>Frame header: <c>'G' '9' 'R' 'B' | version u8 | compression u8 | body length i32 LE</c>.</para>
 ///     <para>Body: <c>section count i32 LE</c>, then per section
 ///     <c>op u8 | table id varint | key type u8 | column count varint | column types u8[] | row count i32 LE | rows</c>.</para>
-///     <para>Row layouts and value encodings are specified in <c>AiGuides/04-Protocol.md</c>.</para>
+///     <para>Row layouts and value encodings are specified in <c>.agents/skills/g9-syncdata/references/protocol-frames.md</c>.</para>
 ///     The writer is single-threaded and pooled; dispose it (or reuse it with <see cref="Reset" />).
 /// </remarks>
 public sealed class G9CRowBatchWriter : IDisposable

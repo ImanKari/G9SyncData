@@ -21,7 +21,7 @@ namespace G9SyncData.Server.PostgreSql.Capture;
 ///         ⚠ Operational contract: a slot retains WAL until its consumer confirms. <see cref="ConfirmAsync" /> is what
 ///         releases it, and a consumer that reads without confirming will eventually invalidate its own slot (or fill
 ///         the disk, on an instance with no <c>max_slot_wal_keep_size</c>). See
-///         <c>AiGuides/20-Infrastructure-PostgreSQL.md</c>.
+///         <c>.agents/skills/g9-syncdata-host/references/postgresql-setup.md</c>.
 ///     </para>
 /// </summary>
 public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
@@ -76,7 +76,7 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
             {
                 throw new G9CSyncException(G9SyncErrorCodes.ModelInvalid,
                     $"Publication '{_options.PublicationName}' does not exist. Create it with an explicit table list "
-                    + "(never FOR ALL TABLES) - see AiGuides/20-Infrastructure-PostgreSQL.md section 3.");
+                    + "(never FOR ALL TABLES) - see .agents/skills/g9-syncdata-host/references/postgresql-setup.md, section Settings reference.");
             }
         }
 
@@ -107,7 +107,7 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
                 // Surfacing it is the whole point - the caller re-seeds rather than trusting an incomplete stream.
                 throw new G9CSyncException(G9SyncErrorCodes.ResyncHorizon,
                     $"Replication slot '{_options.SlotName}' is '{status}': the WAL it needed has been removed. "
-                    + "Drop the slot and re-seed - see AiGuides/20-Infrastructure-PostgreSQL.md section 9.");
+                    + "Drop the slot and re-seed - see .agents/skills/g9-syncdata-host/references/postgresql-operations.md, section Runbook.");
             }
         }
     }

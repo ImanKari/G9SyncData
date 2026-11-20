@@ -1,5 +1,5 @@
 // Twins of G9SyncData.Client/Progress/G9DtSyncProgress.cs and G9CSyncProgressTracker.cs
-// (AiGuides/09-Progress-Model.md): monotonic progress from phase transitions and row/byte counts.
+// (.agents/skills/g9-syncdata/references/progress.md): monotonic progress from phase transitions and row/byte counts.
 
 /** Phases of a sync run, in execution order (`G9ESyncPhase`). */
 export const G9ESyncPhase = {

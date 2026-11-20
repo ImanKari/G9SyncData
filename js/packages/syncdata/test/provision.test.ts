@@ -204,7 +204,7 @@ describe('provisioning in one bulk read and one batch', () => {
     const { batched, reference, calls } = await both([{ model: v1 }]);
     expect(batched).toEqual(reference);
     // Fixed overhead (connections, PRAGMAs, metadata, the store's own column checks) + 1 bulk read + 1 batch — not
-    // ~11 calls per table (534 for AgriPad's 47 tables before this change).
+    // ~11 calls per table (534 for the reference app's 47 tables before this change).
     expect(calls[0]).toBeLessThanOrEqual(18);
   });
 

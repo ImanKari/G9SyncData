@@ -12,7 +12,7 @@ namespace G9SyncData.IntegrationTests.Writes;
 
 /// <summary>
 ///     A NOT NULL column without a default that devices cannot write: fatal for uploads through the store's SQL, fine when an
-///     application row writer supplies it (AgriPad's <c>AttachmentCount</c>, filled by EF Core, found by the pilot - LES-0034).
+///     application row writer supplies it (the reference app's <c>AttachmentCount</c>, filled by EF Core, found by the pilot - LES-0034).
 /// </summary>
 public sealed class RequiredColumnTests(ITestOutputHelper output)
 {
@@ -49,7 +49,7 @@ public sealed class RequiredColumnTests(ITestOutputHelper output)
     [PostgresFact]
     public async Task Rows_a_writer_returns_carry_every_column_the_device_holds_including_server_owned_ones()
     {
-        // AgriPad's pilot: a read-only (server-owned) column plus a row writer made every push fail on the device with
+        // The reference app\'s pilot: a read-only (server-owned) column plus a row writer made every push fail on the device with
         // "the frame has 12 columns, 13 were negotiated" - canonical rows were built in the PUSH shape (LES-0035).
         await using var harness = await SyncHarness.CreateAsync(output, model: m => ConfigureServer(m, new ServerModelOptions(PotNoteReadOnly: true)),
             server: builder => builder.AddRowWriter(new StampingPotWriter(("Note", "server-owned"))));

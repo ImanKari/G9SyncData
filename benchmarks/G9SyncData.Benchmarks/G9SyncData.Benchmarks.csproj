@@ -4,8 +4,8 @@
     Plan §12 spikes that a development machine can measure (S1 capture overhead, S2 server reads, S4 wire, S5 reconcile,
     and a desktop proxy for S3). Device numbers (DOOGEE S99) still need the app on the device.
       dotnet run -c Release project benchmarks/G9SyncData.Benchmarks, optionally passing the rows argument (default 144316)
-    v2 scope scenario (EF Core query vs SQL template on a copy of Agriwise data): pass the scopes argument with
-    G9SYNC_BENCH_SCOPES_PG set to a prepared g9bench* copy database; see AiGuides/12-Testing.md.
+    v2 scope scenario (EF Core query vs SQL template on a copy of production data): pass the scopes argument with
+    G9SYNC_BENCH_SCOPES_PG set to a prepared g9bench* copy database; see .agents/skills/g9-syncdata/references/performance.md.
     Needs a disposable PostgreSQL (G9SYNC_BENCH_PG, default localhost:15433); it creates and drops its own database.
   -->
   <PropertyGroup>

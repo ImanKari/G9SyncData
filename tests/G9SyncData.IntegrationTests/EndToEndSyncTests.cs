@@ -9,7 +9,7 @@ namespace G9SyncData.IntegrationTests;
 
 /// <summary>
 ///     The guarantees G9SyncData exists for, each proven against real PostgreSQL and SQLite. Names state the behaviour;
-///     AiGuides/12-Testing.md maps them to the plan's requirements (P-xx).
+///     .agents/skills/g9-syncdata/references/testing-proofs.md maps them to the requirements (P-xx, .agents/skills/g9-syncdata/references/design-ids.md).
 /// </summary>
 public sealed class EndToEndSyncTests(ITestOutputHelper output)
 {

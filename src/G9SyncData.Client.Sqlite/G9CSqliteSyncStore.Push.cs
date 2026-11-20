@@ -422,7 +422,7 @@ public sealed partial class G9CSqliteSyncStore
     /// <summary>
     ///     Puts the device's lost values back over the canonical rows just applied and parks them as rejections (LES-0072). Until 1.5.6
     ///     the canonical row simply replaced the device's change and nothing recorded it: a move made on a tablet while the office moved
-    ///     the same tree was gone without a word (AgriPad emulator, 2026-10-22). Now the row keeps the device's values for exactly what was
+    ///     the same tree was gone without a word (the reference app on an emulator, 2026-10-22). Now the row keeps the device's values for exactly what was
     ///     lost (everything else is the server's), stays pending with its base at the server's version, and is listed with the conflict's
     ///     code, the lost columns and the server's values for them. The operator decides: <c>RetryRejectedAsync</c> sends it again on top
     ///     of the server's version (no longer a conflict, so the device's values win), <c>RevertRejectedAsync</c> takes the server's.
@@ -456,7 +456,7 @@ public sealed partial class G9CSqliteSyncStore
             {
                 var lostColumns = table.Model.Columns.Select((c, i) => (c.Name, Index: i))
                     .Where(c => (item.LostMask & (1L << c.Index)) != 0 && item.Values.ContainsKey(c.Name)).ToArray();
-                // A column the server already holds with the device's own value lost nothing (AgriPad night 2026-10-27: two devices
+                // A column the server already holds with the device's own value lost nothing (the reference app's night lab 2026-10-27: two devices
                 // of one user saved the same two observations in the same second; the second got «2 changes refused» for values the
                 // server already had). Only the columns whose values differ are kept; when none does, the row is simply in sync.
                 var differing = lostColumns.Where(c => !SameValue(table.Model.Columns[c.Index].Type, item.Values[c.Name], now.GetValueOrDefault(c.Name))).ToArray();

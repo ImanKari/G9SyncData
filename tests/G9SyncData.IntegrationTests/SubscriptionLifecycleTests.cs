@@ -43,7 +43,7 @@ public sealed class SubscriptionLifecycleTests(ITestOutputHelper output)
     /// <summary>
     ///     The incumbent's 2026-10-14 field loss, pinned for this engine: a permission change re-pulled the scope as a NEW scope, uploaded
     ///     nothing, and moved the watermark past the device's unsent edits — an indicator marked on a tablet vanished from it and never
-    ///     reached the server (AgriPad agripad-hot-fix). Here the run pushes before it reconciles, and the reconcile never overwrites a
+    ///     reached the server (a hot fix of the reference app). Here the run pushes before it reconciles, and the reconcile never overwrites a
     ///     row with a pending change, so both the edit and the insert must land and stay.
     /// </summary>
     [PostgresFact]
@@ -71,7 +71,7 @@ public sealed class SubscriptionLifecycleTests(ITestOutputHelper output)
         await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, Note, IsDeleted) VALUES ($p0, $p1, 'LOCAL-1', 2, 'unsent insert', 0)",
             Key(created), Key(north));
 
-        // A grant: the auth hash changes, so this run reconciles - and is forced to as well, as AgriPad forces its repair runs.
+        // A grant: the auth hash changes, so this run reconciles - and is forced to as well, as the reference app forces its repair runs.
         auth.AllowedSites = [north, south];
         await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });
 
@@ -122,7 +122,7 @@ public sealed class SubscriptionLifecycleTests(ITestOutputHelper output)
 
         await harness.ExecServerAsync("""UPDATE farm."Pot" SET "SiteId" = $1 WHERE "Id" = $2""", south, moved);
         await client.SyncOkAsync();
-        Assert.True(await client.ExistsAsync("Pot", moved), "A delta cannot see a row that left the scope (documented in 17-Known-Limitations).");
+        Assert.True(await client.ExistsAsync("Pot", moved), "A delta cannot see a row that left the scope (documented in .agents/skills/g9-syncdata/references/limitations.md).");
 
         await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });
         Assert.False(await client.ExistsAsync("Pot", moved));

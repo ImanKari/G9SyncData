@@ -1,0 +1,86 @@
+# Protocol: the G9RowBatch frame and the reconciliation hash
+
+The binary row format inside every chunk, and the digest both sides compute.
+
+## G9RowBatch frame
+
+```
+header (10 bytes):  'G' '9' 'R' 'B' | version u8 (1 row-wise, 2 column-grouped) | compression u8 (0 none, 1 Brotli) | body length i32 LE
+body:               section count i32 LE | section*
+section (layout 1): op u8 | table id varint | key type u8 | column count varint | column types u8[count] | row count i32 LE | row*
+section (layout 2): the same header | stream byte length varint * streams | stream*
+```
+### Body layouts (ADR-0040)
+
+**Layout 1** is row-wise: each row's fields in turn (below). **Layout 2** holds the same fields, encoded identically, grouped by field:
+every stream is that field of every row, in row order.
+
+| Op | Streams, in order |
+|---|---|
+| `Upsert`, `Backfill` | keys · versions · null bitmaps · one per column (values of non-null cells only) |
+| `Tombstone`, `MoveOut` | keys · versions |
+| `KeyVersions` | keys · versions · row hashes |
+| `Push` | keys · push ops · local sequences · base versions · dirty masks · HLC ms · null bitmaps (upsert rows only) · one per column |
+
+A stream with bytes no row used, or too few bytes, makes the frame malformed. The reader accepts both layouts everywhere. Which layout a
+response uses is negotiated per request: `G9DtPullRequest`, `G9DtReconcileRequest`, `G9DtFetchRowsRequest` and `G9DtPushRequest` carry
+`FrameVersion` (the newest layout the client reads; absent = 1), the server answers with `G9SyncProtocol.NegotiateFrameVersion(FrameVersion)`,
+and a pull token records the layout chosen at planning. Clients send push frames in layout 1.
+
+- The writer compresses with Brotli (quality 4, window 22) when the body exceeds 128 bytes and compression helps;
+  otherwise the body is stored raw. Body limit 512 MiB.
+- Varints are LEB128 (7 bits per byte); signed values are ZigZag-encoded first.
+- Column types are `G9ESyncColumnType` values; key-only sections carry zero columns.
+
+### Rows per op (`G9ERowBatchOp`)
+
+| Op | Row layout | Writer call |
+|---|---|---|
+| `Upsert` (1) | key · version varint · null bitmap · values | `BeginRow` + `Write*` + `EndRow` |
+| `Tombstone` (2) | key · version varint | `AddKey` |
+| `MoveOut` (3) | key · version varint | `AddKey` |
+| `KeyVersions` (4) | key · version varint · row hash i64 LE | `AddKeyVersion` |
+| `Push` (5) | key · push op u8 (1 upsert, 2 delete) · local sequence varint · base version varint · dirty mask i64 LE (bits in the request's column order) · HLC ms zigzag varint · for upserts: null bitmap · values | `BeginPushRow` + `Write*` + `EndRow` |
+| `Backfill` (6) | like `Upsert`, but only the backfilled columns (named by the pull request) | `BeginRow` |
+
+The writer enforces the row kind per section and that every declared column is written exactly once in order.
+
+### Keys
+
+| Key type | Encoding |
+|---|---|
+| Guid | 16 bytes, big-endian (RFC 4122 byte order, i.e. the order of the text form) |
+| Int32 / Int64 | zigzag varint |
+| String | varint byte length · UTF-8 |
+
+Readers expose keys in canonical text (`decisions.md`).
+
+### Values
+
+A row with values starts with a **null bitmap** of `ceil(columns / 8)` bytes; bit `i` (LSB first within each byte) set
+means column `i` is NULL and has no value bytes.
+
+| Type | Encoding |
+|---|---|
+| Boolean | 1 byte (0/1) |
+| Int32, Int64 | zigzag varint |
+| Double | 8 bytes IEEE-754 LE |
+| Decimal | 4 × i32 LE (`decimal.GetBits`: low, mid, high, flags — scale preserved) |
+| String | varint byte length · UTF-8 |
+| Guid | 16 bytes big-endian |
+| DateTime | ticks i64 LE · `DateTimeKind` u8 |
+| DateTimeOffset | UTC ticks i64 LE · offset minutes i16 LE |
+| TimeSpan | ticks zigzag varint |
+| Bytes | varint length · bytes |
+
+## Reconciliation hash
+
+Defined once in `G9CSyncDigest` and reproduced in SQL (ADR-0012):
+
+- bucket = first byte of `md5(canonical key)` → `get_byte(decode(md5(key), 'hex'), 0)`
+- row hash = first 8 bytes, big-endian signed, of `md5(key ":" version [":" computed text …])` →
+  `('x' || left(md5(...), 16))::bit(64)::bigint`
+- bucket digest = XOR of row hashes; counts compared too.
+
+Computed values use `G9CSyncDigest.CanonicalText` (booleans `1`/`0`, lower-case GUIDs, invariant numbers). Only Boolean,
+Int32, Int64, String and Guid computed columns are supported in hashes.

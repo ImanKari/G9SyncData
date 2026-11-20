@@ -110,7 +110,7 @@ public interface IG9ChangeSource : IAsyncDisposable
     ///     <para>
     ///         ⚠ For logical replication this is what lets PostgreSQL recycle WAL. A consumer that reads but never
     ///         confirms makes the slot retain WAL until the disk (or <c>max_slot_wal_keep_size</c>) says otherwise -
-    ///         see <c>AiGuides/20-Infrastructure-PostgreSQL.md</c>.
+    ///         see <c>.agents/skills/g9-syncdata-host/references/postgresql-setup.md</c>.
     ///     </para>
     /// </summary>
     ValueTask ConfirmAsync(G9CChangePosition position, CancellationToken cancellationToken);

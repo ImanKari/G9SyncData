@@ -16,10 +16,10 @@ import type { G9SqlValue } from '../src/sqlite/driver.js';
 import { G9SqliteSyncStore } from '../src/sqlite/store.js';
 import { parseDateTime, ticksOf } from '../src/sqlite/values.js';
 
-// A database upgraded from the .NET client (AgriPad MAUI ≥ 6.2.29) holds DateTime text with a SPACE
+// A database upgraded from the .NET client (the reference app's MAUI build since mid-2026) holds DateTime text with a SPACE
 // ('2026-11-02 10:00:00'); this store writes 'T' and seven fraction digits. Both are the same value to sync: a conflict
 // whose lost column the server already holds as the same INSTANT lost nothing (LES-0085 / LES-0086), and either form
-// reads back as the same ticks. (AgriPad Lynx-Port-Plan P3.11.)
+// reads back as the same ticks. (the reference app's Lynx port.)
 
 const T = G9ESyncColumnType;
 const model = new G9SyncClientModelBuilder().table('farm.Visit', 'Visit', (t) => t.key('Id').column('At', T.DateTime).column('Note', T.String)).build();

@@ -8,7 +8,7 @@ using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 namespace G9SyncData.IntegrationTests.Writes;
 
 /// <summary>
-///     A row whose writable scope runs through a row of a LATER table in the same push (AgriPad: a new Tree is in the farm only
+///     A row whose writable scope runs through a row of a LATER table in the same push (the reference app: a new Tree is in the farm only
 ///     through the Placement planted with it). Post-write authorisation is judged once the whole push is applied (LES-0062);
 ///     deletes go child-first, before the upserts, and are authorised by the scope the row had before the push (LES-0063).
 /// </summary>
@@ -81,7 +81,7 @@ public sealed class CrossTableWriteScopeTests(ITestOutputHelper output)
         await client.Engine.SubscribeAsync("owned");
         await client.SyncOkAsync();
 
-        // AgriPad's replant: the old tree is updated (it died) and its placement now holds the new tree. The old tree was inside
+        // The reference app\'s replant: the old tree is updated (it died) and its placement now holds the new tree. The old tree was inside
         // its scope when written; the placement that moved is checked on its own.
         await client.ExecAsync("UPDATE Site SET Name = 'Old, retired' WHERE Id = $p0", Key(old));
         await client.ExecAsync("UPDATE Pot SET SiteId = $p0 WHERE Id = $p1", Key(other), Key(pot));
@@ -125,7 +125,7 @@ public sealed class CrossTableWriteScopeTests(ITestOutputHelper output)
         await client.SyncOkAsync();
         Assert.True(await client.ExistsAsync("Site", site));
 
-        // The site is writable only through the pot that is deleted with it (AgriPad: a tree and its placement).
+        // The site is writable only through the pot that is deleted with it (the reference app: a tree and its placement).
         await client.ExecAsync("DELETE FROM Pot WHERE Id = $p0", Key(pot));
         await client.ExecAsync("DELETE FROM Site WHERE Id = $p0", Key(site));
 
@@ -138,7 +138,7 @@ public sealed class CrossTableWriteScopeTests(ITestOutputHelper output)
     [PostgresFact]
     public async Task Parents_queued_before_all_their_children_and_cut_apart_by_the_batch_size_all_land_in_one_run()
     {
-        // AgriPad's bulk planting (2026-11-15): every new tree was written before every placement, so a batch - a PREFIX of the queue -
+        // The reference app\'s bulk planting (2026-11-15): every new tree was written before every placement, so a batch - a PREFIX of the queue -
         // carried trees whose placements came in the next one. Alone, such a tree is outside every scope (LEAVES-SCOPE) and its
         // placement then lacks its parent (23503): both were parked for ever. ADR-0080: refusals a later row may cure go once more.
         await using var harness = await CreateHarnessAsync();

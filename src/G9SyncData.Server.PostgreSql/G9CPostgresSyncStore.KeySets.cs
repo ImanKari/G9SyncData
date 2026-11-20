@@ -18,7 +18,7 @@ namespace G9SyncData.Server.PostgreSql;
 ///     Materialised visibility key sets (ADR-0030): the keys a scope admits, built once per snapshot or backfill part and paged
 ///     by primary key. Provider scopes always use them; SQL template scopes do by default (<see cref="G9CPostgresKeySetOptions.Scopes" />).
 ///     <para>
-///         <b>Why.</b> A provider's key query cannot be paged by itself. Measured on the Agriwise copy (1.28 M pots, a farm of
+///         <b>Why.</b> A provider's key query cannot be paged by itself. Measured on the production copy (1.28 M pots, a farm of
 ///         144 k): as an <c>EXISTS</c> inside <c>coalesce</c> the planner rebuilds the whole key set per page (2.4 s per page);
 ///         bare, the first page is 14 ms but a middle page 724 ms because the <c>after</c> bound is not carried into the key
 ///         query - either way a part costs O(pages x visible rows). A set built once makes it O(visible rows + pages x page).
