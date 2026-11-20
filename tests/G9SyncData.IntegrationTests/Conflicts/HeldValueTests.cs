@@ -13,7 +13,7 @@ namespace G9SyncData.IntegrationTests.Conflicts;
 /// </summary>
 public sealed class HeldValueTests(ITestOutputHelper output)
 {
-    /// <summary>The the reference app case (Production, 2026-10-28): the device inserted rows the server already has, from another copy of itself.</summary>
+    /// <summary>The reference app's case (Production, 2026-10-28): the device inserted rows the server already has, from another copy of itself.</summary>
     [PostgresTheory]
     [InlineData(G9EConflictPolicy.ColumnMerge, true)]
     [InlineData(G9EConflictPolicy.ColumnMerge, false)]

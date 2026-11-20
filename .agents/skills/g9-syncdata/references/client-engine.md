@@ -84,7 +84,7 @@ keep them quick and pure.
   run at the next safe point; applies are atomic, so pre-emption never leaves half-applied data. The pre-empted run ends
   `Canceled` and its request is **queued again** behind the new run (ADR-0020); a staged pull it left is resumed by
   whichever run plans next.
-- Every run is a `G9Sync.Run` activity and feeds the `G9SyncData.Client` meter (`architecture.md` → Observability).
+- Every run is a `G9Sync.Run` activity and feeds the `G9SyncData.Client` meter (`observability.md`).
 - **Locking rule (LES-0036):** nothing that runs other code — `CancellationTokenSource.Cancel()`, events, progress callbacks — is
   invoked while the queue lock is held. `Run` decides the pre-emption under the lock and cancels after releasing it; `QueuedRuns` is a
   count kept under the lock and read without it (the progress tracker samples it under its own lock).

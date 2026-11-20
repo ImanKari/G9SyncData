@@ -51,8 +51,8 @@ harness's Kestrel server at `127.0.0.1` through `adb reverse`; every step is a n
 app start, as in the field. Tests run one at a time (`[Collection("Android device")]`).
 
 Rules and traps:
-- **Never drive the the reference app from these tests** : only the test package is launched. The the reference app chapter
-  `server-postgresql.md` is the source of the adb mechanics used here (install, `am start`, logcat, `dumpsys`).
+- **Never drive any app but the test package** from these tests: only `com.g9tm.g9syncdata.devicetests` is installed,
+  started and read (adb `install`, `am start`, logcat, `dumpsys`); a consumer app on the same device keeps its data and session.
 - Git Bash rewrites `/sdcard/...` arguments into Windows paths: set `MSYS_NO_PATHCONV=1` (or run from PowerShell).
 - `System.GC.GetTotalPauseDuration` is 0 on Mono; the report's pause column is informational only.
 - **Numbers are only numbers on an idle emulator.** On 2026-09-17 another app working in the background on a swapping emulator made

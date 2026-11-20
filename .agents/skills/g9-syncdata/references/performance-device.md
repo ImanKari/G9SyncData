@@ -35,7 +35,7 @@ server in 1,423 ms (~63 k rows/s end to end over SignalR on loopback) on the raw
 
 ## Android emulator — 2026-09-17
 
-Measured with the opt-in Android suite (`testing.md`, ADR-0044): Google `sdk_gphone64_x86_64`, Android 16 (API 36), x86_64, 4 cores,
+Measured with the opt-in Android suite (`testing-android.md`, ADR-0044): Google `sdk_gphone64_x86_64`, Android 16 (API 36), x86_64, 4 cores,
 2,976 MB RAM, .NET 10.0.12 Release (profiled AOT, partial trimming — the reference app's settings), SQLite 3.53.4, SQLitePCLRaw 3.0.5. The emulator
 runs on the development machine's CPU, next to the harness server: relative costs are meaningful, absolute times are optimistic, and the
 server's CPU is contended by the emulator. A run on the reference fleet's oldest phone model is still owed. Result files: `benchmarks/results/android-*-latest.md`.
