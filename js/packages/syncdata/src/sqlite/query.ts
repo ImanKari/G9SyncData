@@ -24,6 +24,7 @@ import { findByServerName, getLocal, persistedJson, readSubscriptions, type Loca
 import { allColumnsMask, bit, keyExpression, literal, NOW_MS, quote } from './sql.js';
 import { deleteFiles, forgetPendingSegments, persistedPlan, stageFileSegment, takeStagedFiles } from './snapshotFiles.js';
 import { formatTicks, ticksOf, ticksToUnixMs } from './values.js';
+import { createSlicer } from '../internal/abort.js';
 
 // ================================================================ staging
 
@@ -237,17 +238,22 @@ export async function computeDigest(store: StoreInternals, subscriptionKey: stri
     counts.push(0);
   }
   const connection = store.reader();
+  const slice = createSlicer();
   if (computed.length === 0) {
     for (const r of (await memberRows(connection, local, subscriptionKey)) ?? []) {
       const key = asString(r[0]);
       const bucket = G9SyncDigest.getBucket(key);
       counts[bucket] = (counts[bucket] as number) + 1;
       digests[bucket] = (digests[bucket] as G9Long).xor(G9SyncDigest.getRowHash(key, asLong(r[1])));
+      const pause = slice();
+      if (pause) await pause;
     }
   } else {
     for (const entry of await readMemberEntries(connection, local, subscriptionKey, computed)) {
       counts[entry.bucket] = (counts[entry.bucket] as number) + 1;
       digests[entry.bucket] = (digests[entry.bucket] as G9Long).xor(entry.hash);
+      const pause = slice();
+      if (pause) await pause;
     }
   }
   return { tableId: table.tableId, computedColumns: computed, digests, counts };
@@ -266,8 +272,11 @@ export async function readLocalEntries(
   const computed = computedColumns(local, table);
   const entries = new Map<string, G9LocalRowEntry>();
   const connection = store.reader();
+  const slice = createSlicer();
   if (computed.length === 0) {
     for (const r of (await memberRows(connection, local, subscriptionKey)) ?? []) {
+      const pause = slice();
+      if (pause) await pause;
       const key = asString(r[0]);
       const bucket = G9SyncDigest.getBucket(key);
       if (!buckets.has(bucket)) continue;
@@ -326,7 +335,11 @@ async function readEntries(
     ' WHERE r.tid = $tid AND ' +
     where;
   const rows = await connection.query(select, { $tid: local.tid, ...params });
-  return rows.map((r) => {
+  const slice = createSlicer();
+  const out: G9LocalRowEntry[] = [];
+  for (const r of rows) {
+    const pause = slice();
+    if (pause) await pause;
     const key = asString(r[0]);
     const version = asLong(r[1]);
     const values: (string | null)[] = [];
@@ -335,8 +348,9 @@ async function readEntries(
       const storage = asString(r[4 + i * 2]);
       values.push(value === null ? null : G9SyncDigest.canonicalText(computedTypes[i] as number, value, storage === 'real' ? 'real' : storage === 'integer' ? 'integer' : undefined));
     }
-    return { key, bucket: G9SyncDigest.getBucket(key), version: version.toNumber(), hash: G9SyncDigest.getRowHash(key, version, values), member, dirty: asNumber(r[2]) !== 0 };
-  });
+    out.push({ key, bucket: G9SyncDigest.getBucket(key), version: version.toNumber(), hash: G9SyncDigest.getRowHash(key, version, values), member, dirty: asNumber(r[2]) !== 0 });
+  }
+  return out;
 }
 
 // ================================================================ queries

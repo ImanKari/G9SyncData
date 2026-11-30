@@ -2,6 +2,15 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## Unreleased (JS client)
+
+- **Long reconcile and apply loops give the event loop a turn** (bug, AgriPad TR-0124: opening a large farm — 377,674
+  trees with their pots, placements and grafts — held the Lynx JS thread ~19 s while every member row was hashed for the
+  reconcile digest; no tap, no orb, the sync sheet opened that late and every SQLite read looked 6 s slow because its
+  answer waited for the thread). `computeDigest`, `readLocalEntries` / `readEntries`, the reconcile's server-row and
+  compare loops and the row apply now yield (`yieldToEventLoop`) once a slice has run past 8 ms, checked every 256 rows
+  (`createSlicer`, exported from `internal/abort`). The work and its results are unchanged.
+
 ## 1.5.23
 
 - **`ResequencePendingAsync` moves the rows of a batch in flight too.** 1.5.22 skipped them, so a device upgraded in the middle of

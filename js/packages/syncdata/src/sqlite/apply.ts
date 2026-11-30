@@ -9,7 +9,7 @@
 import { G9EMoveOutPolicy } from '../abstractions/enums.js';
 import { G9SyncErrorCodes, G9SyncException } from '../abstractions/errors.js';
 import { G9Long } from '../abstractions/long.js';
-import { delay } from '../internal/abort.js';
+import { createSlicer, delay } from '../internal/abort.js';
 import { G9ApplyReport, G9ERevocationReason, REASON_TABLE_NOT_EMPTY, type G9ApplySlice } from '../client/storeTypes.js';
 import { G9EPullPartKind, type G9DtBackfillRequest, type G9DtNegotiatedTable, type G9DtPullPlan } from '../protocol/dtos.js';
 import { G9ERowBatchOp, G9RowBatchFormatError } from '../protocol/rowBatch/format.js';
@@ -394,8 +394,13 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     'WHERE changes() > 0 OR server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0';
   const dirtyTable = context.hasDirty(table.tid);
   const localName = table.model.localName;
+  // Decoding a frame and building its statements is JavaScript work between two native flushes: give the event loop a turn
+  // when a slice runs long, so a large first download never holds the app's taps (AgriPad TR-0124).
+  const slice = createSlicer();
 
   while (reader.readRow()) {
+    const pause = slice();
+    if (pause) await pause;
     const key = reader.key;
     if (dirtyTable && context.isDirty(table.tid, key)) {
       if (slot >= 0) await addMembership(context, table, key, slot, ephemeralKey);

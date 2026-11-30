@@ -138,3 +138,22 @@ export function delay(ms: number, signal?: AbortSignal | null): Promise<void> {
 export function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
+
+/**
+ * A long loop over a table's rows gives the event loop a turn every {@link HASH_SLICE_MS}: hashing a large farm's every
+ * row in one go (377,674 trees and their pots, placements, grafts on AgriPad's «زیدون6») held the Lynx JS thread ~19 s —
+ * no tap, no orb, the sync sheet opened that late (AgriPad TR-0124). The row work is unchanged; only its slicing is new.
+ */
+export const HASH_SLICE_MS = 8;
+
+/** Returns a function that, every 256 calls, yields to the event loop when the current slice has run past its budget. */
+export function createSlicer(budgetMs = HASH_SLICE_MS, now: () => number = Date.now): () => Promise<void> | null {
+  let count = 0;
+  let started = now();
+  return () => {
+    if ((++count & 255) !== 0 || now() - started < budgetMs) return null;
+    return yieldToEventLoop().then(() => {
+      started = now();
+    });
+  };
+}

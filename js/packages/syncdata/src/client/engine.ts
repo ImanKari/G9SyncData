@@ -5,7 +5,7 @@ import { G9SyncErrorCodes, G9SyncException, isSyncException } from '../abstracti
 import { guidToN, newGuid } from '../abstractions/guid.js';
 import { G9SyncParameters, compareOrdinal } from '../abstractions/parameters.js';
 import type { G9Long } from '../abstractions/long.js';
-import { delay, linkSignals, onAbort } from '../internal/abort.js';
+import { createSlicer, delay, linkSignals, onAbort } from '../internal/abort.js';
 import { sha256, toHex } from '../internal/sha256.js';
 import { utf8Encode } from '../internal/utf8.js';
 import {
@@ -1349,6 +1349,8 @@ export class G9SyncEngine {
 
     const serverRows: { [tableId: number]: Map<string, { version: number; hash: G9Long }> } = {};
     let summary: G9DtReconcileSummary | null = null;
+    // A large farm's rows come back here by the hundred thousand: the loops below give the event loop a turn (TR-0124).
+    const slice = createSlicer();
     for await (const chunk of this._transport.reconcile(request, ct)) {
       if (chunk.isFinal) {
         summary = chunk.reconcileSummary ?? null;
@@ -1359,7 +1361,11 @@ export class G9SyncEngine {
       while (reader.nextSection()) {
         let rows = serverRows[reader.tableId];
         if (!rows) serverRows[reader.tableId] = rows = new Map();
-        while (reader.readRow()) rows.set(reader.key, { version: reader.version, hash: reader.rowHash });
+        while (reader.readRow()) {
+          rows.set(reader.key, { version: reader.version, hash: reader.rowHash });
+          const pause = slice();
+          if (pause) await pause;
+        }
       }
     }
     if (!summary) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The reconcile stream ended before its summary.');
@@ -1380,7 +1386,9 @@ export class G9SyncEngine {
       const fetch: string[] = [];
       const addMembership: string[] = [];
       const moveOut: string[] = [];
-      server.forEach(({ hash }, key) => {
+      for (const [key, { hash }] of server) {
+        const pause = slice();
+        if (pause) await pause;
         const entry = localByKey.get(key);
         if (!entry) fetch.push(key);
         else if (entry.dirty) {
@@ -1388,7 +1396,7 @@ export class G9SyncEngine {
           if (!entry.member) addMembership.push(key);
         } else if (!entry.hash.equals(hash)) fetch.push(key);
         else if (!entry.member) addMembership.push(key);
-      });
+      }
       for (const entry of local) {
         // Rows with pending changes are released too; the store's revocation policy decides (ADR-0026).
         if (entry.member && buckets.has(entry.bucket) && !server.has(entry.key)) moveOut.push(entry.key);
