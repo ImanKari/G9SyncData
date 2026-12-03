@@ -125,6 +125,8 @@ export class G9SyncEngine {
    * What Hello does not send again (1.5.21, TR-0069; twin of .NET `G9CSyncEngine.HelloCache`): the last negotiated tables and definitions,
    * with the server's ids for them. In memory only: the first Hello of a process gets them in full.
    */
+  /** The server epoch the device last saw (undefined: not read from the store yet). */
+  private _knownEpoch: string | null | undefined = undefined;
   private _lastAnswer: {
     tablesHash: string | null;
     tables: G9DtHelloResult['tables'];
@@ -143,6 +145,8 @@ export class G9SyncEngine {
     this._transport = transport;
     this.model = model;
     this._options = resolveEngineOptions(options);
+    // A store given no logger of its own logs through the engine's (its 201xx events were silent in an app that set only this one).
+    if (this._options.logger) this._store.useEngineLogger?.(this._options.logger);
     this._unsubscribePokes = transport.onChangesAvailable((changes) => this._onChangesAvailable(changes));
   }
 
@@ -651,7 +655,11 @@ export class G9SyncEngine {
         const unchanged = (hello.tablesUnchanged ? 'tables' : '') + (hello.definitionsUnchanged ? (hello.tablesUnchanged ? '+' : '') + 'definitions' : '');
         restoreUnchanged(hello, known);
         const connectT4 = Date.now();
+        // The epoch the device last saw: a different one means its rows came from another database (1.5.26).
+        if (this._knownEpoch === undefined) this._knownEpoch = (await this._store.getServerState(ct)).epoch;
+        const epochChanged = this._knownEpoch !== null && this._knownEpoch.toLowerCase() !== String(hello.epoch).toLowerCase();
         await this._store.saveHello(hello, ct, helloMidpointMs);
+        this._knownEpoch = String(hello.epoch);
         this._lastAnswer =
           hello.tablesHash || hello.definitionsHash
             ? {
@@ -754,6 +762,8 @@ export class G9SyncEngine {
           // ------------------------------------------------------------ 4. reconcile
           const now = Date.now();
           const toReconcile = usable.filter((s) => needsReconcile(s, request, states, definitions, now));
+          // A subscription handed over to the snapshot is swept after the apply: the bar keeps a tail of the Applying span for it.
+          let handedOver = false;
           tracker.expect(G9ESyncPhase.Reconciling, toReconcile.length * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
           if (toReconcile.length > 0) {
             tracker.enter(G9ESyncPhase.Reconciling, toReconcile.length);
@@ -762,14 +772,18 @@ export class G9SyncEngine {
               try {
                 // Real counts inside the step (ADR-0083): the bar moves by the subscription's share, the app shows the counts.
                 const index = done;
+                const atOnce = epochChanged && this._options.reconcileHandOverOnNewEpoch && states[subscription.key]?.action === G9ESubscriptionAction.ResyncRequired;
                 const report = await this._reconcileSubscription(
                   subscription,
                   definitions[subscription.name] as G9DtSubscriptionDefinition,
                   negotiated,
                   hello.maxFetchKeys ?? 0,
-                  (step, stepDone, stepTotal, table, fraction) =>
-                    tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.length, table, subscription.key),
+                  (step, stepDone, stepTotal, table, fraction) => {
+                    if (step === G9EReconcileStep.HandedOver) handedOver = true;
+                    tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.length, table, subscription.key);
+                  },
                   ct,
+                  atOnce,
                 );
                 changes.merge(report);
                 reconciled += report.total;
@@ -864,10 +878,11 @@ export class G9SyncEngine {
               downloadedBytes = totals.bytes;
 
               // ------------------------------------------------------------ 7. apply (atomic, or in committed slices)
+              if (handedOver) tracker.reserveApplyTail(0.1);
               tracker.enter(G9ESyncPhase.Applying, downloaded);
               const applied = await this._store.applyStagedPull(
                 runId,
-                (rows) => tracker.report(rows),
+                (rows, step) => (step ? tracker.reportApplyStep(step.step, step.done, step.total, step.table) : tracker.report(rows)),
                 (slice) => {
                   if (slice.report.total > 0) this._raiseRowsApplied(slice.report, G9ESyncPhase.Applying, slice);
                 },
@@ -1350,6 +1365,7 @@ export class G9SyncEngine {
     serverMaxFetchKeys: number,
     progress: ReconcileProgress | null,
     ct: AbortSignal,
+    handOverAtOnce = false,
   ): Promise<G9ApplyReport> {
     const tables: G9DtNegotiatedTable[] = [];
     for (const name of definition.tables) {
@@ -1361,6 +1377,20 @@ export class G9SyncEngine {
     // A store that can confirm a snapshot's rows lets the server hand a large difference over (ADR-0083); an ephemeral subscription
     // shares its membership bit, so it is always repaired key by key.
     const handOver = this._store.supportsSnapshotHandOver === true && typeof this._store.markForSnapshot === 'function' && !subscription.ephemeral;
+    if (handOver && handOverAtOnce) {
+      // Another database (the epoch changed) and the server asks for a resync: every version differs, so a digest would only say
+      // "download". Hand over without one - the device's rows wait for the snapshot of this run to confirm them (1.5.26).
+      progress?.(G9EReconcileStep.HandedOver, 0, 0, null, 1);
+      const started = Date.now();
+      const marked = await (this._store.markForSnapshot as NonNullable<typeof this._store.markForSnapshot>)(subscription.key, tables, ct);
+      this._log(
+        'information',
+        20028,
+        `The server's epoch changed: ${subscription.key} handed over to a snapshot pull without a digest; ${marked} held rows wait for the snapshot to confirm them (marked in ${Date.now() - started} ms)`,
+      );
+      await this._store.updateSubscription(subscription.key, { clearCursor: true, state: G9ESubscriptionState.Active, clearError: true, reconciled: true }, ct);
+      return new G9ApplyReport();
+    }
     const request: G9DtReconcileRequest = { clientId: this._clientId, subscription: toSubscriptionRef(subscription), tables: [], frameVersion: this._options.maxFrameVersion, handOver };
     for (let i = 0; i < tables.length; i++) {
       const table = tables[i] as G9DtNegotiatedTable;

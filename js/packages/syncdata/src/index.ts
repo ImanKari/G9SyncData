@@ -4,7 +4,7 @@
 // separate package `@g9tm/syncdata-lynx`. Every public type keeps its .NET name without the G9C prefix (PARITY.md).
 
 /** The package version; equal to the .NET packages' (G9SyncDataVersion) — one release, both sides. */
-export const VERSION = '1.5.25';
+export const VERSION = '1.5.26';
 
 // abstractions
 export { G9EConflictPolicy, G9EMoveOutPolicy, G9ESyncColumnType, G9ESyncDirection, columnTypeName, isColumnType } from './abstractions/enums.js';
@@ -53,7 +53,7 @@ export { decimalToDouble, formatDecimal, formatDouble, parseDecimal, type Decima
 export { G9SyncClientModel, G9SyncClientModelBuilder, G9SyncClientTable, G9SyncClientTableBuilder, type G9SyncClientColumn, type G9SyncClientIndex } from './client/model.js';
 export * from './client/storeTypes.js';
 export type { G9SyncTransport } from './client/transport.js';
-export { G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, phaseName, type G9DtSyncProgress } from './client/progress.js';
+export { G9EApplyStep, G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, phaseName, type G9DtSyncProgress } from './client/progress.js';
 export {
   G9ESyncOutcome,
   G9ESyncPriority,

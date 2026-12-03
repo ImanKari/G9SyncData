@@ -170,6 +170,48 @@ describe.skipIf(!enabled)('a large reconciliation on the TypeScript client', () 
         await store.dispose();
         await psql(server, bump('-'));
       }
+
+      {
+        // The device's database was synced against ANOTHER environment (1.5.26, the reference app's field report): the server has a
+        // new epoch, every version differs and 10 % of the pots the device holds are not there at all.
+        await psql(server, 'UPDATE g9sync.install SET epoch = gen_random_uuid() WHERE id = 1');
+        await psql(server, 'UPDATE g9sync."farm__Pot" SET ver = ver + 1000000000');
+        await psql(server, `DELETE FROM farm."Pot" WHERE (('x' || substr(md5("Id"::text), 9, 8))::bit(32)::bigint & 1023) < 102`);
+        await psql(server, 'VACUUM ANALYZE g9sync."farm__Pot"');
+        await psql(server, 'VACUUM ANALYZE farm."Pot"');
+        {
+          // A throwaway device makes the server read a snapshot, and with it the new epoch.
+          const { store, transport, engine } = open(join(folder, 'probe.db'), { calls: 0, statements: 0, rows: 0 });
+          await engine.initialize();
+          await engine.subscribe('sites');
+          await engine.sync({ priority: G9ESyncPriority.UserInteractive });
+          await engine.dispose();
+          await transport.dispose();
+          await store.dispose();
+        }
+        const file = join(folder, 'scenario-environment.db');
+        copyFileSync(baseline, file);
+        for (const suffix of ['-wal', '-shm']) if (existsSync(baseline + suffix)) copyFileSync(baseline + suffix, file + suffix);
+        const counter: Counter = { calls: 0, statements: 0, rows: 0 };
+        const { store, transport, engine } = open(file, counter);
+        await engine.initialize();
+        const started = Date.now();
+        const timer = stepTimer();
+        let result = await engine.sync({ priority: G9ESyncPriority.UserInteractive, progress: timer.progress });
+        if (!result.isSuccess) result = await engine.sync({ priority: G9ESyncPriority.UserInteractive, progress: timer.progress });
+        const seconds = (Date.now() - started) / 1000;
+        if (!result.isSuccess) throw new Error(`another environment failed: ${result.error?.code} ${result.error?.message}`);
+        const phases = Object.entries(result.phaseMs)
+          .map(([phase, ms]) => `${phase} ${(ms / 1000).toFixed(1)} s`)
+          .join(', ');
+        const held = await store.getSubscriptions();
+        lines.push(
+          `| another environment (new epoch, every version, 10 % gone) | ${seconds.toFixed(1)} s | ${phases}; ${timer.text()} | ${result.applied} | ${counter.calls} | ${counter.statements} | ${counter.rows} | subscriptions ${held.length} |`,
+        );
+        await engine.dispose();
+        await transport.dispose();
+        await store.dispose();
+      }
     } finally {
       if (process.env.G9SYNC_RECONCILE_BENCH_SERVER_LOG) appendFileSync(process.env.G9SYNC_RECONCILE_BENCH_SERVER_LOG, server.log.join(''));
       await server.stop();

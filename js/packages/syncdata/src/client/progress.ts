@@ -44,6 +44,17 @@ export enum G9EReconcileStep {
   HandedOver = 5,
 }
 
+/** What the Applying phase is doing (1.5.26; .NET `G9EApplyStep`). */
+export enum G9EApplyStep {
+  /** Writing rows: rowsDone / rowsTotal = rows applied / rows downloaded. Also the value outside Applying. */
+  Rows = 0,
+  /**
+   * Moving out rows the server no longer sends: the sweep after a reconciliation handed over (ADR-0083), or a large MoveOut
+   * section. rowsDone / rowsTotal = rows moved out / rows to move out; table = the table being moved out.
+   */
+  MovingOut = 1,
+}
+
 export interface G9DtSyncProgress {
   runId: string;
   phase: G9ESyncPhase;
@@ -65,6 +76,8 @@ export interface G9DtSyncProgress {
   cancelPending: boolean;
   /** The reconciliation's step while `phase` is Reconciling; otherwise None (ADR-0083). */
   reconcileStep: G9EReconcileStep;
+  /** The apply's step while `phase` is Applying (MovingOut: "removing rows the server no longer sends"); otherwise Rows (1.5.26). */
+  applyStep: G9EApplyStep;
 }
 
 interface PlanEntry {
@@ -105,6 +118,13 @@ export class G9SyncProgressTracker {
   private _lastPublish = 0;
   private _realSignal = false;
   private _reconcileStep: G9EReconcileStep = G9EReconcileStep.None;
+  private _applyStep: G9EApplyStep = G9EApplyStep.Rows;
+  /** The phase's own row total (Applying: rows downloaded), restored after a step reported its own counts. */
+  private _phaseRowsTotal = 0;
+  /** The share of the Applying span kept for moving out after the rows (a run that handed a reconciliation over). */
+  private _applyTail = 0;
+  /** The phase fraction when the current MovingOut step began: the step fills the span from there. */
+  private _stepBase = 0;
   private _terminal = false;
   private _cancelPending = false;
   private _disposed = false;
@@ -173,6 +193,8 @@ export class G9SyncProgressTracker {
     this._fraction = 0;
     this._realSignal = false;
     this._reconcileStep = G9EReconcileStep.None;
+    this._applyStep = G9EApplyStep.Rows;
+    this._phaseRowsTotal = this._rowsTotal;
     this._phaseExpectedMs = expected;
     this._phaseStart = Date.now();
     if (this._timer === null) this._timer = setInterval(() => this._creep(), 200);
@@ -182,14 +204,42 @@ export class G9SyncProgressTracker {
   /** Reports absolute counts for the current phase. */
   report(rowsDone: number, bytesDone = -1, table: string | null = null, subscriptionKey: string | null = null): void {
     if (this._terminal || this._disposed) return;
+    const stepEnded = this._applyStep !== G9EApplyStep.Rows;
+    if (stepEnded) {
+      this._applyStep = G9EApplyStep.Rows;
+      this._rowsTotal = this._phaseRowsTotal;
+    }
     this._rowsDone = Math.max(0, rowsDone);
     if (bytesDone >= 0) this._bytesDone = bytesDone;
     if (table !== null) this._table = table;
     if (subscriptionKey !== null) this._subscription = subscriptionKey;
-    const fraction = this._rowsTotal > 0 ? this._rowsDone / this._rowsTotal : this._bytesTotal > 0 ? this._bytesDone / this._bytesTotal : this._fraction;
+    let fraction = this._rowsTotal > 0 ? this._rowsDone / this._rowsTotal : this._bytesTotal > 0 ? this._bytesDone / this._bytesTotal : this._fraction;
+    if (this._phase === G9ESyncPhase.Applying) fraction *= 1 - this._applyTail;
     this._realSignal = this._rowsTotal > 0 || this._bytesTotal > 0;
     this._advance(fraction);
-    this._emit(this._sample(false));
+    this._emit(this._sample(stepEnded));
+  }
+
+  /**
+   * Keeps `share` (0..0.5) of the Applying span for moving out after the rows: a run that handed a reconciliation over sweeps
+   * after its last slice, and without the reserve the bar sat at 99 % through it (1.5.26). Call before entering Applying.
+   */
+  reserveApplyTail(share: number): void {
+    this._applyTail = Math.min(0.5, Math.max(0, share));
+  }
+
+  /** Reports a step of the apply with its own counts (MovingOut: rows moved out of rows to move out); the bar fills the rest of the span. */
+  reportApplyStep(step: G9EApplyStep, done: number, total: number, table: string | null): void {
+    if (this._terminal || this._disposed || this._phase !== G9ESyncPhase.Applying) return;
+    const changed = step !== this._applyStep;
+    if (changed) this._stepBase = this._fraction;
+    this._applyStep = step;
+    this._rowsDone = Math.max(0, done);
+    this._rowsTotal = Math.max(0, total);
+    if (table !== null) this._table = table;
+    this._realSignal = true;
+    this._advance(this._stepBase + (1 - this._stepBase) * (total > 0 ? Math.min(1, done / total) : 1));
+    this._emit(this._sample(changed));
   }
 
   /** Reports a reconciliation's step (ADR-0083): real counts for the app, and the 0..1 fraction of the phase they amount to. */
@@ -299,6 +349,7 @@ export class G9SyncProgressTracker {
       postStepName: this._postStep,
       cancelPending: this._cancelPending,
       reconcileStep: this._phase === G9ESyncPhase.Reconciling ? this._reconcileStep : G9EReconcileStep.None,
+      applyStep: this._phase === G9ESyncPhase.Applying ? this._applyStep : G9EApplyStep.Rows,
     };
   }
 

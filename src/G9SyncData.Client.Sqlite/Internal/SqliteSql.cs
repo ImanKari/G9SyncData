@@ -170,12 +170,24 @@ internal static class SqliteSql
             ? "lower(" + alias + "." + Quote(table.KeyColumn) + ")"
             : "CAST(" + alias + "." + Quote(table.KeyColumn) + " AS TEXT)";
 
-    public static string TriggerName(G9CSyncClientTable table, string suffix) => Quote("g9_" + table.LocalName + "_" + suffix);
+    /// <summary>
+    ///     Every trigger the library creates is <c>g9_{table}_{kind}</c> with a kind of this list - the ONE place that names them:
+    ///     <see cref="TriggerName" /> takes only these, <see cref="DropTriggers" /> drops them all and the store's IsLibraryTrigger
+    ///     recognises them. A kind missing from the check made the merge-base trigger (<c>mb</c>, ADR-0082) look foreign (1.5.26, LES-0096).
+    ///     Capture: ai/au/ad; command mode: ci/cu/cd; merge base: mb.
+    /// </summary>
+    public static readonly IReadOnlyList<string> TriggerKinds = ["ai", "au", "ad", "ci", "cu", "cd", "mb"];
+
+    public static string TriggerName(G9CSyncClientTable table, string kind) => Quote(TriggerBareName(table.LocalName, kind));
+
+    /// <summary>The unquoted name, as <c>sqlite_master</c> lists it.</summary>
+    public static string TriggerBareName(string localName, string kind) =>
+        TriggerKinds.Contains(kind)
+            ? "g9_" + localName + "_" + kind
+            : throw new ArgumentOutOfRangeException(nameof(kind), kind, "Add a new trigger kind to SqliteSql.TriggerKinds.");
 
     public static string DropTriggers(G9CSyncClientTable table) =>
-        $"DROP TRIGGER IF EXISTS {TriggerName(table, "ai")}; DROP TRIGGER IF EXISTS {TriggerName(table, "au")}; DROP TRIGGER IF EXISTS {TriggerName(table, "ad")}; " +
-        $"DROP TRIGGER IF EXISTS {TriggerName(table, "ci")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cu")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cd")}; " +
-        $"DROP TRIGGER IF EXISTS {TriggerName(table, "mb")};";
+        string.Join("; ", TriggerKinds.Select(kind => "DROP TRIGGER IF EXISTS " + TriggerName(table, kind))) + ";";
 
     /// <summary>
     ///     The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server,

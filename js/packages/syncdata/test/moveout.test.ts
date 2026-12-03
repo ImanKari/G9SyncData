@@ -161,14 +161,15 @@ describe('a run of move-outs', () => {
     const south = await store.ensureSubscription('south', G9SyncParameters.fromValues(null), false, null, false);
     const session = await base.open({ path, create: true });
     const keys: string[] = [];
-    const statements = [{ sql: 'UPDATE g9_ctx SET applying = 1 WHERE id = 1', params: [] as G9SqlValue[] }];
+    // One transaction: 4,000 autocommits are 4,000 fsyncs (28 s on a loaded machine, the move-out itself ~30 ms).
+    const statements = [{ sql: 'BEGIN', params: [] as G9SqlValue[] }, { sql: 'UPDATE g9_ctx SET applying = 1 WHERE id = 1', params: [] as G9SqlValue[] }];
     for (let i = 0; i < 2000; i++) {
       const key = `6f1c2a7e-3b4d-4e5f-8a9b-${String(i).padStart(12, '0')}`;
       keys.push(key);
       statements.push({ sql: 'INSERT INTO Note (Id, Text) VALUES (?1, ?2)', params: [key, 't'] });
       statements.push({ sql: 'INSERT INTO g9_rows (tid, pk, server_ver, subs) VALUES (1, ?1, 1, ?2)', params: [key, 2 ** south.slot] });
     }
-    statements.push({ sql: 'UPDATE g9_ctx SET applying = 0 WHERE id = 1', params: [] });
+    statements.push({ sql: 'UPDATE g9_ctx SET applying = 0 WHERE id = 1', params: [] }, { sql: 'COMMIT', params: [] });
     await base.run(session, statements);
     await base.close(session);
     const note = store.byLocal.get('note')!;

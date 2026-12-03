@@ -8,7 +8,7 @@ import { G9ESyncColumnType, G9ESyncDirection } from '../src/abstractions/enums.j
 import { G9Long } from '../src/abstractions/long.js';
 import { G9SyncParameters } from '../src/abstractions/parameters.js';
 import { G9SyncClientModelBuilder } from '../src/client/model.js';
-import { G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, type G9DtSyncProgress } from '../src/client/progress.js';
+import { G9EApplyStep, G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, type G9DtSyncProgress } from '../src/client/progress.js';
 import { nodeSqliteDriver } from '../src/node/index.js';
 import type { G9DtNegotiatedTable, G9DtTableDigest } from '../src/protocol/dtos.js';
 import type { G9SqlValue } from '../src/sqlite/driver.js';
@@ -152,6 +152,29 @@ describe('the reconciliation hand-over on the TypeScript store (ADR-0083)', () =
     tracker.enter(G9ESyncPhase.Applying);
     tracker.report(1);
     expect(samples[samples.length - 1]!.reconcileStep).toBe(G9EReconcileStep.None);
+    tracker.dispose();
+  });
+
+  it('after a hand-over the Applying bar keeps a tail for moving out, and MovingOut fills it with its own counts (1.5.26)', () => {
+    const samples: G9DtSyncProgress[] = [];
+    const tracker = new G9SyncProgressTracker('run', (p) => samples.push(p), () => 0, 0);
+    tracker.plan(G9ESyncPhase.Applying, 1000);
+    tracker.reserveApplyTail(0.1);
+    tracker.enter(G9ESyncPhase.Applying, 1000);
+    tracker.report(1000);
+    const rowsDone = samples[samples.length - 1]!;
+    expect(rowsDone.phaseFraction).toBeCloseTo(0.9, 5);
+    expect(rowsDone.applyStep).toBe(G9EApplyStep.Rows);
+    tracker.reportApplyStep(G9EApplyStep.MovingOut, 0, 30_000, null);
+    tracker.reportApplyStep(G9EApplyStep.MovingOut, 15_000, 30_000, 'Pot');
+    const half = samples[samples.length - 1]!;
+    expect([half.applyStep, half.rowsDone, half.rowsTotal, half.table]).toEqual([G9EApplyStep.MovingOut, 15_000, 30_000, 'Pot']);
+    expect(half.phaseFraction).toBeCloseTo(0.95, 5);
+    expect(half.overall).toBeGreaterThan(rowsDone.overall);
+    tracker.report(1000); // rows again: the phase's own total comes back, the bar never goes back
+    const back = samples[samples.length - 1]!;
+    expect([back.applyStep, back.rowsTotal]).toEqual([G9EApplyStep.Rows, 1000]);
+    expect(back.overall).toBeGreaterThanOrEqual(half.overall);
     tracker.dispose();
   });
 });

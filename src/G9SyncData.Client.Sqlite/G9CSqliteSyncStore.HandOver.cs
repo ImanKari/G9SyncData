@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using G9SyncData.Client.Model;
+using G9SyncData.Client.Progress;
 using G9SyncData.Client.Sqlite.Internal;
+using G9SyncData.Client.Storage;
 using G9SyncData.Protocol;
 using Microsoft.Extensions.Logging;
 
@@ -54,9 +57,15 @@ public sealed partial class G9CSqliteSyncStore
     ///     After a staged pull that downloaded <paramref name="subscriptionKey" /> from no cursor: its member rows the snapshot did not
     ///     confirm left the scope. Runs in the last slice's transaction, before the cursor moves.
     /// </summary>
+    /// <summary>
+    ///     Set-based (1.5.26), as the TypeScript store's <c>sweepUnconfirmed</c>: the membership of every swept row goes in ONE statement and
+    ///     the rows are disposed table by table through <see cref="DisposeReleasedRows" /> in (tid, pk) order, each taking the next clock
+    ///     value whether or not it moved - the database the row-by-row <see cref="MoveOut" /> leaves. Reports MovingOut per table.
+    /// </summary>
     private void SweepUnconfirmed(ApplyContext context, string subscriptionKey)
     {
         if (!context.Subscriptions.TryGetValue(subscriptionKey, out var subscription) || subscription.Ephemeral) return;
+        var started = Stopwatch.StartNew();
         var bit = SqliteSql.Bit(subscription.Slot);
         var policy = context.Policies.GetValueOrDefault(subscriptionKey, G9EMoveOutPolicy.Delete);
         var rows = new List<(long Tid, string Key)>();
@@ -68,18 +77,39 @@ public sealed partial class G9CSqliteSyncStore
             while (reader.Read()) rows.Add((reader.GetInt64(0), reader.GetString(1)));
         }
 
-        var byTid = _byLocal.Values.ToDictionary(t => t.Tid);
-        foreach (var (tid, key) in rows)
+        if (rows.Count > 0)
         {
-            if (byTid.TryGetValue(tid, out var table)) MoveOut(context, table, key, subscriptionKey, subscription.Slot, ephemeral: false, policy);
+            context.ReportStep(G9EApplyStep.MovingOut, 0, rows.Count, null);
+            Exec(context.Connection, context.Transaction,
+                "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0", ("$b", bit));
+            Exec(context.Connection, context.Transaction,
+                "UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0", ("$n", ~bit), ("$b", bit));
+            context.Report.MoveOuts += rows.Count;
+            var byTid = _byLocal.Values.ToDictionary(t => t.Tid);
+            long done = 0;
+            foreach (var group in rows.GroupBy(r => r.Tid))
+            {
+                var released = group.ToList();
+                byTid.TryGetValue(group.Key, out var table);
+                if (policy == G9EMoveOutPolicy.Delete)
+                {
+                    var sequence = context.Clock;
+                    DisposeReleasedRows(context.Connection, context.Transaction, released, G9ERevocationReason.LeftScope, subscriptionKey, ref sequence,
+                        context.Report, (t, key) => context.AddChanged(t.Model.LocalName, key));
+                    context.Clock = sequence;
+                }
+
+                done += released.Count;
+                context.ReportStep(G9EApplyStep.MovingOut, done, rows.Count, table?.Model.LocalName);
+            }
         }
 
         Exec(context.Connection, context.Transaction, "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0",
             ("$b", bit));
-        if (rows.Count > 0) LogSwept(_logger, subscriptionKey, rows.Count);
+        if (rows.Count > 0) LogSwept(_logger, subscriptionKey, rows.Count, (long)started.Elapsed.TotalMilliseconds);
     }
 
     [LoggerMessage(EventId = 20123, Level = LogLevel.Information,
-        Message = "The snapshot of {Subscription} did not deliver {Rows} row(s) it held before a reconciliation handed over: moved out")]
-    private static partial void LogSwept(ILogger logger, string subscription, int rows);
+        Message = "The snapshot of {Subscription} did not deliver {Rows} row(s) it held before a reconciliation handed over: moved out in {Ms} ms")]
+    private static partial void LogSwept(ILogger logger, string subscription, int rows, long ms);
 }

@@ -10,7 +10,8 @@ import { G9EMoveOutPolicy } from '../abstractions/enums.js';
 import { G9SyncErrorCodes, G9SyncException } from '../abstractions/errors.js';
 import { G9Long } from '../abstractions/long.js';
 import { createSlicer, delay } from '../internal/abort.js';
-import { G9ApplyReport, G9ERevocationReason, REASON_TABLE_NOT_EMPTY, type G9ApplySlice } from '../client/storeTypes.js';
+import { G9EApplyStep } from '../client/progress.js';
+import { G9ApplyReport, G9ERevocationReason, REASON_TABLE_NOT_EMPTY, type G9ApplyProgress, type G9ApplySlice } from '../client/storeTypes.js';
 import { G9EPullPartKind, type G9DtBackfillRequest, type G9DtNegotiatedTable, type G9DtPullPlan } from '../protocol/dtos.js';
 import { G9ERowBatchOp, G9RowBatchFormatError } from '../protocol/rowBatch/format.js';
 import { openRowBatch, type G9RowBatchReader } from '../protocol/rowBatch/reader.js';
@@ -18,7 +19,7 @@ import { asNumber, asString, G9StatementBatch, statementsOf, type G9SqliteConnec
 import type { G9DriverStatement, G9SqlResult, G9SqlValue } from './driver.js';
 import { findByServerName, keyValue, meta, nowMs, persistedJson, readPersistedDefinitions, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
 import { disposeReleasedRow, disposeReleasedRows, REVOKED_REJECTION_CODE } from './revocation.js';
-import { bit, EPHEMERAL_SLOT, quote } from './sql.js';
+import { bit, EPHEMERAL_SLOT, quote, TRIGGER_KINDS } from './sql.js';
 import { frameValueToSql } from './values.js';
 import {
   applySnapshotFile,
@@ -53,11 +54,11 @@ export class ApplyContext {
   hasForeignTriggers = false;
   private readonly _dirtyTables = new Set<number>();
   private readonly _tableTime = new Map<string, number>();
-  private readonly _progress: ((rows: number) => void) | null;
+  private readonly _progress: G9ApplyProgress | null;
   private readonly _maxChangedKeys: number;
   private readonly _signal: AbortSignal | undefined;
 
-  constructor(connection: G9SqliteConnection, progress: ((rows: number) => void) | null, maxChangedKeys: number, statementsPerBatch: number, signal?: AbortSignal) {
+  constructor(connection: G9SqliteConnection, progress: G9ApplyProgress | null, maxChangedKeys: number, statementsPerBatch: number, signal?: AbortSignal) {
     this.connection = connection;
     this.batch = new G9StatementBatch(connection, statementsPerBatch);
     this._progress = progress;
@@ -92,6 +93,11 @@ export class ApplyContext {
     if (rows <= 0) return;
     this.rows += rows;
     if (this._progress) this._progress(this.rows);
+  }
+
+  /** Reports a step of the apply (moving out) with its own counts; the rows applied so far go with it. */
+  reportStep(step: G9EApplyStep, done: number, total: number, table: string | null): void {
+    if (this._progress) this._progress(this.rows, { step, done, total, table });
   }
 
   addChanged(table: string, key: string): void {
@@ -142,7 +148,7 @@ export async function beginApply(
   connection: G9SqliteConnection,
   options: {
     dirtyAfterSequence?: number | null;
-    progress?: ((rows: number) => void) | null;
+    progress?: G9ApplyProgress | null;
     backfills?: readonly G9DtBackfillRequest[];
     snapshotRows?: Map<number, number> | null;
     changedAfterSequence?: number | null;
@@ -223,12 +229,12 @@ export async function endApply(context: ApplyContext): Promise<void> {
   await context.connection.exec('UPDATE g9_ctx SET applying = 0 WHERE id = 1');
 }
 
-/** `g9_{table}_{ai|au|ad|ci|cu|cd}` for a table of the model. */
+/** `g9_{table}_{kind}` for a table of the model and a kind of `TRIGGER_KINDS` (the list `triggerName` takes its kinds from). */
 export function isLibraryTrigger(store: StoreInternals, name: string): boolean {
   const separator = name.lastIndexOf('_');
   if (separator <= 3 || name.slice(0, 3).toLowerCase() !== 'g9_') return false;
   const suffix = name.slice(separator + 1).toLowerCase();
-  return ['ai', 'au', 'ad', 'ci', 'cu', 'cd'].indexOf(suffix) >= 0 && store.byLocal.has(name.slice(3, separator).toLowerCase());
+  return (TRIGGER_KINDS as readonly string[]).indexOf(suffix) >= 0 && store.byLocal.has(name.slice(3, separator).toLowerCase());
 }
 
 /** The triggers the library did not create. */
@@ -544,27 +550,47 @@ export async function moveOutMany(
   policy: G9EMoveOutPolicy,
 ): Promise<void> {
   if (keys.length === 0) return;
+  const reported = keys.length >= MOVE_OUT_PROGRESS_ROWS;
+  if (reported) context.reportStep(G9EApplyStep.MovingOut, 0, keys.length, table.model.localName);
   const distinct = new Set(keys).size === keys.length;
   if (keys.length === 1 || ephemeral || policy !== G9EMoveOutPolicy.Delete || !distinct || context.hasForeignTriggers) {
-    for (const key of keys) await moveOut(store, context, table, key, subscriptionKey, slot, ephemeral, policy);
+    let done = 0;
+    for (const key of keys) {
+      await moveOut(store, context, table, key, subscriptionKey, slot, ephemeral, policy);
+      if (reported && ++done % 500 === 0) context.reportStep(G9EApplyStep.MovingOut, done, keys.length, table.model.localName);
+    }
+    if (reported) context.reportStep(G9EApplyStep.MovingOut, keys.length, keys.length, table.model.localName);
     return;
   }
-  const notBit = bit(slot).not();
-  for (const key of keys) await context.queue('UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk = $pk', { $n: notBit, $t: table.tid, $pk: key });
-  context.report.moveOuts += keys.length;
-  // The disposal reads the rows: run what is queued (this run's membership updates and everything the pull queued before).
+  // The disposal reads the rows: run what is queued first (everything the pull queued before).
   await context.flush();
+  // The keys in a keyed temp table, in their order (1.5.26): joined as json_each, SQLite could loop g9_rows outside and the keys
+  // inside - 30,000 move-outs took 22 s on Node. ONE statement for the run's memberships instead of one UPDATE per key.
+  await context.connection.runStatements(
+    statementsOf(
+      'CREATE TEMP TABLE IF NOT EXISTS g9_moveout (ord INTEGER PRIMARY KEY, pk TEXT NOT NULL); DELETE FROM temp.g9_moveout; ' +
+        'INSERT INTO temp.g9_moveout (ord, pk) SELECT key, value FROM json_each($keys); ' +
+        'UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk IN (SELECT pk FROM temp.g9_moveout)',
+      { $n: bit(slot).not(), $t: table.tid, $keys: JSON.stringify(keys) },
+    ),
+  );
+  context.report.moveOuts += keys.length;
   await disposeReleasedRows(
     store,
     context.connection,
-    'SELECT $tid AS tid, j.value AS pk FROM json_each($keys) AS j ORDER BY j.key',
-    { $tid: table.tid, $keys: JSON.stringify(keys) },
+    'SELECT $tid AS tid, m.pk AS pk FROM temp.g9_moveout AS m ORDER BY m.ord',
+    { $tid: table.tid },
     G9ERevocationReason.LeftScope,
     subscriptionKey,
     context.report,
     (_tid, key) => context.addChanged(table.model.localName, key),
   );
+  await context.connection.exec('DELETE FROM temp.g9_moveout');
+  if (reported) context.reportStep(G9EApplyStep.MovingOut, keys.length, keys.length, table.model.localName);
 }
+
+/** A run of move-outs this large reports its progress (a MoveOut section of thousands of rows is minutes row by row on a phone). */
+const MOVE_OUT_PROGRESS_ROWS = 1000;
 
 /** `AddMembership`. */
 export async function addMembership(context: ApplyContext, table: LocalTable, key: string, slot: number, ephemeralKey: string | null): Promise<void> {
@@ -587,7 +613,7 @@ async function readProtectedRows(store: StoreInternals, connection: G9SqliteConn
 export async function applyStagedPull(
   store: StoreInternals,
   runId: string,
-  rowsApplied: ((rows: number) => void) | null,
+  rowsApplied: G9ApplyProgress | null,
   slices: ((slice: G9ApplySlice) => void) | null,
   readStagedRun: (connection: G9SqliteConnection, runId: string) => Promise<import('../client/storeTypes.js').G9StagedPull | null>,
   signal?: AbortSignal,
@@ -840,28 +866,72 @@ export async function markForSnapshot(store: StoreInternals, subscriptionKey: st
   });
 }
 
-/** After a staged pull that downloaded a subscription from no cursor: its member rows the snapshot did not confirm left the scope. */
+/**
+ * After a staged pull that downloaded a subscription from no cursor: its member rows the snapshot did not confirm left the scope.
+ * Set-based (1.5.26): the `unconfirmed` bit already marks exactly those rows, so their membership goes in ONE statement and the
+ * released rows are disposed table by table through `disposeReleasedRows` - a handful of driver calls per table instead of ~8 per
+ * row (30,000 rows took ~10 minutes row by row on a phone). The same database as `moveOut` row by row in (tid, pk) order: each row
+ * takes the next clock value whether or not it moved. Row by row only with a foreign trigger. Reports MovingOut per table.
+ */
 async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, subscriptionKey: string): Promise<void> {
   const subscription = context.subscriptions.get(subscriptionKey);
   if (!subscription || subscription.ephemeral) return;
   await context.flush();
+  const started = Date.now();
   const b = bit(subscription.slot);
-  const rows = await context.connection.query('SELECT tid, pk FROM g9_rows WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0 ORDER BY tid, pk', { $b: b });
-  const byTid = new Map<number, string[]>();
-  for (const r of rows) {
-    const tid = asNumber(r[0]);
-    const keys = byTid.get(tid) ?? [];
-    keys.push(asString(r[1]));
-    byTid.set(tid, keys);
+  const marked = '(unconfirmed & $b) <> 0 AND (subs & $b) <> 0';
+  const counts = new Map<number, number>();
+  for (const r of await context.connection.query(`SELECT tid, count(*) FROM g9_rows WHERE unconfirmed <> 0 AND ${marked} GROUP BY tid`, { $b: b })) {
+    counts.set(asNumber(r[0]), asNumber(r[1]));
   }
+  let total = 0;
+  counts.forEach((n) => (total += n));
   const policy = context.policies.get(subscriptionKey) ?? G9EMoveOutPolicy.Delete;
-  for (const table of store.byLocal.values()) {
-    const keys = byTid.get(table.tid);
-    if (keys) await moveOutMany(store, context, table, keys, subscriptionKey, subscription.slot, false, policy);
+  let done = 0;
+  if (total > 0) {
+    context.reportStep(G9EApplyStep.MovingOut, 0, total, null);
+    const tables = Array.from(store.byLocal.values())
+      .filter((table) => counts.has(table.tid))
+      .sort((x, y) => x.tid - y.tid);
+    if (context.hasForeignTriggers) {
+      // A foreign trigger may read what a disposal writes: row by row, exactly as before.
+      for (const table of tables) {
+        const keys = (await context.connection.query(`SELECT pk FROM g9_rows WHERE tid = $t AND ${marked} ORDER BY pk`, { $t: table.tid, $b: b })).map((r) => asString(r[0]));
+        for (let i = 0; i < keys.length; i += 500) {
+          await moveOutMany(store, context, table, keys.slice(i, i + 500), subscriptionKey, subscription.slot, false, policy);
+          done += Math.min(500, keys.length - i);
+          context.reportStep(G9EApplyStep.MovingOut, done, total, table.model.localName);
+        }
+      }
+    } else {
+      // Rows of the swept set no longer held by this subscription (a delta moved them out meanwhile) are not part of it.
+      await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0', { $b: b });
+      await context.connection.exec(`UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND ${marked}`, { $n: b.not(), $b: b });
+      context.report.moveOuts += total;
+      for (const table of tables) {
+        if (policy === G9EMoveOutPolicy.Delete) {
+          // Every swept row of the table, held elsewhere or not: the clock moves for each, as row by row.
+          await disposeReleasedRows(
+            store,
+            context.connection,
+            'SELECT tid, pk FROM g9_rows WHERE tid = $t AND unconfirmed <> 0 AND (unconfirmed & $b) <> 0 ORDER BY pk',
+            { $t: table.tid, $b: b },
+            G9ERevocationReason.LeftScope,
+            subscriptionKey,
+            context.report,
+            (_tid, key) => context.addChanged(table.model.localName, key),
+          );
+        }
+        done += counts.get(table.tid) ?? 0;
+        context.reportStep(G9EApplyStep.MovingOut, done, total, table.model.localName);
+      }
+    }
+    await context.flush();
   }
-  await context.flush();
   await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0', { $b: b });
-  if (rows.length > 0) store.log('information', 20123, `The snapshot of ${subscriptionKey} did not deliver ${rows.length} row(s) it held before a reconciliation handed over: moved out`);
+  if (total > 0) {
+    store.log('information', 20123, `The snapshot of ${subscriptionKey} did not deliver ${total} row(s) it held before a reconciliation handed over: moved out in ${Date.now() - started} ms`);
+  }
 }
 
 /** For callers that need a G9Long bit as a bind value. */

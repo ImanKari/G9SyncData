@@ -2,6 +2,26 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.26
+
+- **No more minutes at 99 % after a hand-over** (ADR-0084, LES-0096, `client-engine.md`, `progress.md`).
+  - **The merge-base trigger is the library's own.** `g9_{table}_mb` (ADR-0082) was missing from the library-trigger check on both
+    clients, so a model with a merge column counted as having an app trigger: every apply kept triggers on (and .NET logged a false
+    event 20110), and every bulk move-out and the sweep after a hand-over went row by row - on Lynx one bridge call each, ~10
+    minutes for 30,000 rows. The trigger kinds are now ONE list (`SqliteSql.TriggerKinds` / `TRIGGER_KINDS`) that names, drops and
+    recognises them.
+  - **The sweep after a hand-over is set-based** on both clients: one membership UPDATE and `DisposeReleasedRows` per table in
+    (table, key) order (row by row only with a real app trigger). Event 20123 now carries the count and the time; the TypeScript
+    store logs through the engine's logger when its options name none, so 20123 reaches the app's log.
+  - **Progress while moving out**: `G9DtSyncProgress.ApplyStep` (`G9EApplyStep` Rows / MovingOut; TS `applyStep`). After a
+    hand-over the Applying span keeps its last 10 % for the sweep, which reports done/total rows per table; a reconciliation's
+    or a pull's run of 1,000+ move-outs reports the same step on TypeScript.
+  - **A device whose data came from another environment hands over at once**: when the server's epoch differs from the one the
+    device stored and the subscription needs a resync, the engine marks it for the snapshot without computing or sending a digest
+    (`ReconcileHandOverOnNewEpoch`, default true; event 20028). Both clients.
+  - **TypeScript `moveOutMany`**: the keys are staged in a temp table with their order; the `json_each` join it replaced was
+    quadratic (30,000 keys: 22 s → 0.4 s in Node).
+
 ## 1.5.25
 
 - **A large reconciliation is fast, observable and resumable** (ADR-0083, `client-engine.md`, `server-push.md`).

@@ -74,12 +74,16 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   by row while a foreign trigger exists. A run of move-outs (a MoveOut section of a pull, a reconciliation's move-out
   keys) goes the same way (`moveOutMany`): every membership update queued and flushed once, then the released rows
   disposed in bulk — same database as `moveOut` row by row (`test/moveout.test.ts`); row by row for an ephemeral
-  subscription, a Keep policy, duplicate keys or a foreign trigger.
+  subscription, a Keep policy, duplicate keys or a foreign trigger. The keys are staged in `temp.g9_moveout` (ordinal, key): a
+  `json_each` join was quadratic (LES-0096). A run of 1,000+ keys reports `applyStep` MovingOut on TypeScript; the .NET store's
+  MoveOut sections report no step (its per-row path is in-process, not a bridge). The TypeScript store logs through the
+  engine's logger when its options name none (`useEngineLogger`), so store events (20123) reach the app's log.
 - **Reconcile digest (ADR-0083).** The .NET store streams member rows through native MD5; the TypeScript store caches each
   row's bucket/cell (`bkt`), hash (`rh`) and hashed version (`rh_ver`) in `g9_rows`, fills the stale ones in batches of 10,000 (one
   upsert each), and computes the 256 digests and the sampled cells in ONE aggregate (XOR from bit sums, three lanes of 21 bits). Same
   digests (`test/reconcileHandOver.test.ts` against the uncached computation); a table with computed digest columns is hashed as before.
-  Hand-over (`markForSnapshot`, the unconfirmed sweep after the last slice), heartbeats skipped, `maxFetchKeys` cap and
+  Hand-over (`markForSnapshot`, the set-based unconfirmed sweep after the last slice with `applyStep` MovingOut, event 20123 with
+  count and ms; the hand-over at once on a new epoch, `reconcileHandOverOnNewEpoch`, event 20028), heartbeats skipped, `maxFetchKeys` cap and
   `reconcileStep` progress are the same on both.
 - **Provisioning.** `initialize` reads everything its decisions need (g9_tables, the tables and their columns, the
   triggers, the AUTOINCREMENT counter) in ONE driver call and runs the resulting statements in ONE batch, in the order

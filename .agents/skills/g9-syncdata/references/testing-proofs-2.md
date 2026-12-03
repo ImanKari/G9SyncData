@@ -98,6 +98,7 @@ The second half of the requirement map (the first: `testing-proofs.md`).
 | `A_small_difference_is_still_repaired_key_by_key` | below the ratio the repair path runs |
 | `A_repair_cut_short_keeps_the_groups_it_applied` | a FetchRows stream broken after the first group: that group stays applied, the next run completes |
 | Unit `Server/ReconcileHandOverTests`; TS `test/reconcileHandOver.test.ts` | the estimate within 40 % at 0.1-100 %, the decision under the options, heartbeats and their cancellation; TS cached digest = row-by-row digest, `markForSnapshot`, `reconcileStep` |
+| 1.5.26 (ADR-0084): TS `test/libraryTriggers.test.ts`; `MergeColumnTests.The_merge_base_trigger_is_the_librarys_own_so_applies_skip_the_triggers`; `EpochAndRestoreTests` (theory, hand-over on a new epoch on/off); unit `ApplyStepProgressTests`, TS tracker test in `reconcileHandOver.test.ts` | a merge model has no foreign trigger, applies skip triggers and restore them byte for byte; 3,000 move-outs and a sweep in < 60 driver calls with the same dump as row by row; MovingOut steps reported; a new epoch hands over with no Reconcile call and leaves no unconfirmed row; the 10 % tail fills and the bar never goes back |
 
 `SyncClient.SyncUntilSettledAsync` tolerates the conservative `ResyncRequired` a freshly purged tombstone can report under parallel load (LES-0029).
 

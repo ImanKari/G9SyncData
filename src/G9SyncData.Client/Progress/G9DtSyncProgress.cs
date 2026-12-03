@@ -38,6 +38,22 @@ public enum G9EReconcileStep : byte
     HandedOver = 5
 }
 
+/// <summary>What the <see cref="G9ESyncPhase.Applying" /> phase is doing (1.5.26).</summary>
+public enum G9EApplyStep : byte
+{
+    /// <summary>Writing rows: RowsDone / RowsTotal = rows applied / rows downloaded. Also the value outside Applying.</summary>
+    Rows = 0,
+
+    /// <summary>
+    ///     Moving out rows the server no longer sends: the sweep after a reconciliation handed over (ADR-0083), or a large MoveOut
+    ///     section. RowsDone / RowsTotal = rows moved out / rows to move out; <c>Table</c> = the table being moved out.
+    /// </summary>
+    MovingOut = 1
+}
+
+/// <summary>A step of an apply, reported by a store through the rows-applied progress when that progress also implements this one.</summary>
+public readonly record struct G9CApplyStepProgress(G9EApplyStep Step, long Done, long Total, string? Table);
+
 /// <summary>
 ///     One progress sample. <see cref="Overall" /> is guaranteed monotonic within a run and reaches 1.0 only when the run
 ///     completed. The library emits numbers and phases; localising them is the app's job.
@@ -76,4 +92,7 @@ public sealed record G9DtSyncProgress(
 {
     /// <summary>The reconciliation's step while <see cref="Phase" /> is <see cref="G9ESyncPhase.Reconciling" />; otherwise None (ADR-0083).</summary>
     public G9EReconcileStep ReconcileStep { get; init; }
+
+    /// <summary>The apply's step while <see cref="Phase" /> is <see cref="G9ESyncPhase.Applying" /> (MovingOut: "removing rows the server no longer sends"); otherwise Rows (1.5.26).</summary>
+    public G9EApplyStep ApplyStep { get; init; }
 }

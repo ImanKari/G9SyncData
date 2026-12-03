@@ -9,6 +9,7 @@ Dated measurements on emulators and phones. The method: `performance.md`.
 - Snapshot files on real devices — 2026-10-12 (ADR-0072)
 - SQLite apply experiments — 2026-09-20
 - Large reconciliation — 2026-12-03 (ADR-0083)
+- Moving out after a hand-over — 2026-12-04 (ADR-0084)
 
 ## Client store A/B: Microsoft.Data.Sqlite (0.1.0) vs SQLitePCL.raw (v2) — 2026-09-16
 
@@ -196,4 +197,13 @@ design can be judged against it). Full tables: `benchmarks/results/sqlite-apply-
   there; the hand-over is for devices.
 - **1 % changed:** the same path before and after (1 % scattered mismatches every bucket, so every key is listed); the TS
   digest itself is one aggregate (0.24 s per 300k rows once cached; the first digest after the upgrade fills the cache, ~2.5 s).
+
+## Moving out after a hand-over — 2026-12-04 (ADR-0084)
+
+`benchmarks/results/moveout-merge.md` (Node, `test/moveOutBench.test.ts`): 30,000 rows with a merge-column table in the model.
+1.5.25 swept 30,000 rows in 462.7 s with 210,024 driver calls (~8 min of bridge calls at 2.3 ms on a phone - the field's "99 %");
+1.5.26 in 0.5 s with 48 calls. 30,000 reconciliation move-outs: 464.9 s / 210,012 calls before, 0.4 s / 38 calls after.
+A device from **another environment** (`benchmarks/results/reconcile-typescript.md`, interop, 297k rows, new epoch, 10 % gone): no digest or key
+listing any more and 30,037 statements → 400; wall time 15-40 s before and 13-29 s after on a loaded shared machine (alternating
+runs; the time there is noise, the statements are what a bridge pays).
 

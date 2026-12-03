@@ -16,3 +16,18 @@ The machine was shared: the same scenario varied by up to 2-3× between runs (ev
 | 1 % changed (hashes cached) | after | 5.5 / 5.7 / 7.6 / 9.1 / 9.2 s | 154 | 7,267 – 7,591 | ~287,000 |
 | nothing changed, first digest | before | 2.0 – 2.5 s | 95 | 122 | 297,223 |
 | nothing changed, first digest (fills the hash cache once) | after | 6.8 s (the fill alone: 2.5 s per 300k rows in a store test; 0.24 s per digest afterwards) | 136 | 163 | 299,210 |
+
+## Another environment (1.5.26, ADR-0084) - 2026-12-04, a shared machine under load (antivirus, another session), alternating runs
+
+The server gets a new epoch, every version changes and 10 % of the pots are deleted; the device keeps its database from before. Columns as above (scenario, wall, phases and steps, applied, driver calls, statements, rows).
+
+### TypeScript reconciliation (1.5.25)
+| another environment (new epoch, every version, 10 % gone) | 15.1 s | Connecting 0.0 s, Reconciling 4.0 s, Planning 0.4 s, Downloading 1.8 s, Applying 8.8 s; digesting 0.4 s, listing 0.4 s, handed over 3.2 s | 297000 | 346 | 30421 | 122498 | subscriptions 4 |
+### TypeScript reconciliation (1.5.25 #1)
+| another environment (new epoch, every version, 10 % gone) | 40.1 s | Connecting 0.0 s, Reconciling 20.3 s, Planning 0.8 s, Downloading 6.5 s, Applying 12.3 s; digesting 0.4 s, listing 0.4 s, handed over 19.5 s | 297000 | 346 | 29797 | 120006 | subscriptions 4 |
+### TypeScript reconciliation (1.5.26 #1)
+| another environment (new epoch, every version, 10 % gone) | 19.8 s | Connecting 0.0 s, Reconciling 7.6 s, Planning 0.4 s, Downloading 3.4 s, Applying 8.3 s; handed over 7.6 s | 297003 | 333 | 400 | 89135 | subscriptions 4 |
+### TypeScript reconciliation (1.5.25 #2)
+| another environment (new epoch, every version, 10 % gone) | 23.2 s | Connecting 0.0 s, Reconciling 9.0 s, Planning 0.4 s, Downloading 5.0 s, Applying 8.7 s; digesting 0.4 s, listing 0.4 s, handed over 8.2 s | 297000 | 346 | 30037 | 120960 | subscriptions 4 |
+### TypeScript reconciliation (1.5.26 #2)
+| another environment (new epoch, every version, 10 % gone) | 20.6 s | Connecting 0.1 s, Reconciling 5.6 s, Planning 0.4 s, Downloading 4.2 s, Applying 10.3 s; handed over 5.6 s | 297003 | 333 | 400 | 89192 | subscriptions 4 |

@@ -29,7 +29,8 @@ Every apply is one write transaction with `applying = 1`:
 Measured on 500,000 rows: 8.45 s → 2.9 s for the apply, 392 MB → 267 MB on disk (`performance.md`).
 
 - **Triggers skipped, not dropped.** `BeginApply` reads `sqlite_master` for triggers; if every one is a library trigger
-  (`g9_{table}_{ai|au|ad|ci|cu|cd}` of a model table) it switches trigger execution off for the apply's connection. `applying = 1` is
+  (`g9_{table}_{ai|au|ad|ci|cu|cd|mb}` of a model table; the kinds are ONE list, `SqliteSql.TriggerKinds` / `TRIGGER_KINDS`,
+  that names, drops and recognises them, LES-0096) it switches trigger execution off for the apply's connection. `applying = 1` is
   still set: correctness never depends on the switch. `ApplyContext.Dispose` switches it back on — also after a failure.
 - **App triggers win.** One foreign trigger anywhere keeps execution on for every apply (event 20110, logged once per store): the app's
   FTS or audit triggers fire for downloaded rows exactly as before. Retire Dotmim's triggers when a table moves to G9SyncData, or the

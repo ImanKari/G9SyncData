@@ -85,7 +85,7 @@ await db.RunInTransactionAsync(conn =>
 | `g9_rejections` | last rejection per row (code, message, SQLSTATE, constraint, column, details) |
 | `g9_merge_base(tid, pk, col, value, pushed, pushed_batch)`, `g9_{table}_mb` | the server value of a merge column at its first local edit, and the trigger that keeps it (ADR-0082, `server-merge.md`) |
 | `g9_runs`, `g9_stats` | run reports; phase statistics (EWMA 0.7 old / 0.3 new) |
-| `g9_{table}_ai/_au/_ad` | capture triggers per synced table |
+| `g9_{table}_ai/_au/_ad` | capture triggers per synced table (every library kind, `mb` included, is in `TriggerKinds`) |
 | model indexes | declared with `.Index(...)` / `[G9AttrSyncIndex]` |
 
 Local names may not start with `g9_`. The app must never write `g9_*` tables.

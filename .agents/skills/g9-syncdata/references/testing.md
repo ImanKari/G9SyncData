@@ -82,11 +82,11 @@ transport's error paths (client 53.8 %, hub 67.5 %), the change listener's recov
 | Test | Proves |
 |---|---|
 | `FleetLoadTests` (in memory and over real SignalR) | a whole fleet's first syncs, pushes and pulls at once - own edits, inserts, one row everybody edits, an office writer meanwhile - converge exactly: no edit lost, exactly one winner on the shared row, every loser KEPT as a refusal. Size `G9SYNC_LOAD_DEVICES` (default 40; acceptance 1000, half of it over SignalR) |
-| `ConcurrencyTests` | a push waits for an uncommitted office edit and reports the conflict (LES-0073); office writers committing out of order never hide a change from devices syncing meanwhile; one batch sent twice at once is applied once; opposite-order pushes do not deadlock (LES-0077) |
+| `ConcurrencyTests` | a push waits for an uncommitted office edit and reports the conflict (LES-0073); office writers committing out of order never hide a change from devices syncing meanwhile; one batch sent twice at once is applied once; opposite-order pushes do not deadlock (LES-0077). The out-of-order writers test can fail on a saturated machine (2026-12-04, beside `npm run verify` and an antivirus scan): rerun it alone before suspecting a change |
 | `AdmissionTests` | a storm past a tiny pool is refused as busy, never fails waiting for a connection (LES-0074); the startup warning |
 | `Resilience/ChangeListenerTests` | pokes resume after the listener's connection is killed, and after it goes half-open (`FreezingTcpProxy`, LES-0076) |
 | `Resilience/SignalRErrorPathTests` | a missing server is a retryable network failure, a refused credential is unauthorized and asked once, an internal failure is retryable and carries none of its internals, a throwing change handler does not break the connection |
-| `Conflicts/ClockTests` | Hello reports the store's (database's) clock; the device's offset matches it (LES-0075) |
+| `Conflicts/ClockTests` | Hello reports the store's (database's) clock; the device's offset matches it (LES-0075); timing-sensitive like the one above |
 | `Conflicts/KeptConflictTests` | `KeepLostConflicts` (LES-0072); same values are not kept (LES-0085) |
 | `Writes/MalformedLocalValueTests` | a value its column type cannot carry (an empty GUID text) refuses that row on the device with `G9S-REJ-MALFORMED` and the column, the rest of the push lands, and a corrected row goes like any other (LES-0088) |
 | `Conflicts/HeldValueTests` | a row inserted again with the server's values is accepted with no conflict and not rewritten (xmin unchanged), on a client that keeps nothing too; a column merge reports only the differing overlap; a read-only column is never lost; a timestamp equal to the microsecond is not lost (LES-0086) |

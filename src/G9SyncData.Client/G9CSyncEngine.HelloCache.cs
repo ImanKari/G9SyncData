@@ -15,6 +15,11 @@ public sealed partial class G9CSyncEngine
         List<G9DtSubscriptionDefinition> Definitions);
 
     private HelloAnswer? _lastAnswer;
+
+    /// <summary>The server epoch the device last saw (null: not read from the store yet; its Value null: never saw one).</summary>
+    private KnownEpoch? _knownEpoch;
+
+    private sealed record KnownEpoch(Guid? Value);
     private List<G9DtClientTableModel>? _wireTables;
 
     /// <summary>The model as Hello sends it, built once: the transport recognises an unchanged model by this very list.</summary>

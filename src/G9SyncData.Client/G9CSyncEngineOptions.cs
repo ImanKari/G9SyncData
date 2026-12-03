@@ -47,6 +47,15 @@ public sealed class G9CSyncEngineOptions
     public int ReconcileSnapshotThreshold { get; set; } = 100_000;
 
     /// <summary>
+    ///     When the server's epoch differs from the one the device last saw (its rows came from another database, or the database was
+    ///     restored or copied), a subscription the server answers ResyncRequired is handed over to the run's snapshot pull AT ONCE: no
+    ///     digest, no reconcile round trip (1.5.26, event 20028). Its rows wait unconfirmed, the snapshot confirms what it delivers, the rest
+    ///     is moved out. Default true; false = the server decides from the digests (ADR-0083), which repairs a restored copy of the same
+    ///     data key by key instead of downloading it.
+    /// </summary>
+    public bool ReconcileHandOverOnNewEpoch { get; set; } = true;
+
+    /// <summary>
     ///     The largest decoded body the engine accepts from one server frame (ADR-0051, applied on the device by ADR-0066). A frame
     ///     declares how large it becomes before a byte is decompressed; a page of 2,000 rows is well under a megabyte. Default 64 MiB.
     /// </summary>
@@ -155,4 +164,12 @@ internal static class G9CSyncErrors
 internal sealed class G9CInlineProgress<T>(Action<T> handler) : IProgress<T>
 {
     public void Report(T value) => handler(value);
+}
+
+/// <summary>The rows-applied progress of a pull: rows go to <see cref="Progress.G9CSyncProgressTracker.Report" />, apply steps (moving out) to its <c>ReportApplyStep</c>.</summary>
+internal sealed class G9CApplyProgress(Progress.G9CSyncProgressTracker tracker) : IProgress<long>, IProgress<Progress.G9CApplyStepProgress>
+{
+    public void Report(long value) => tracker.Report(value);
+
+    public void Report(Progress.G9CApplyStepProgress value) => tracker.ReportApplyStep(value.Step, value.Done, value.Total, value.Table);
 }

@@ -47,6 +47,10 @@ internal sealed class G9CSyncProgressTracker : IDisposable
     private long _lastPublish;
     private bool _realSignal;
     private G9EReconcileStep _reconcileStep;
+    private G9EApplyStep _applyStep;
+    private long _phaseRowsTotal;
+    private double _applyTail;
+    private double _stepBase;
     private bool _terminal;
     private bool _cancelPending;
     private bool _disposed;
@@ -128,6 +132,8 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             _fraction = 0;
             _realSignal = false;
             _reconcileStep = G9EReconcileStep.None;
+            _applyStep = G9EApplyStep.Rows;
+            _phaseRowsTotal = _rowsTotal;
             _phaseExpectedMs = expected;
             _phaseClock.Restart();
             _timer.Change(200, 200);
@@ -144,6 +150,13 @@ internal sealed class G9CSyncProgressTracker : IDisposable
         lock (_lock)
         {
             if (_terminal || _disposed) return;
+            var stepEnded = _applyStep != G9EApplyStep.Rows;
+            if (stepEnded)
+            {
+                _applyStep = G9EApplyStep.Rows;
+                _rowsTotal = _phaseRowsTotal;
+            }
+
             _rowsDone = Math.Max(0, rowsDone);
             if (bytesDone >= 0) _bytesDone = bytesDone;
             if (table is not null) _table = table;
@@ -151,9 +164,40 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             var fraction = _rowsTotal > 0 ? (double)_rowsDone / _rowsTotal
                 : _bytesTotal > 0 ? (double)_bytesDone / _bytesTotal
                 : _fraction;
+            if (_phase == G9ESyncPhase.Applying) fraction *= 1 - _applyTail;
             _realSignal = _rowsTotal > 0 || _bytesTotal > 0;
             AdvanceLocked(fraction);
-            sample = SampleLocked(force: false);
+            sample = SampleLocked(force: stepEnded);
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>
+    ///     Keeps <paramref name="share" /> (0..0.5) of the Applying span for moving out after the rows: a run that handed a reconciliation
+    ///     over sweeps after its last slice, and without the reserve the bar sat at 99 % through it (1.5.26). Call before entering Applying.
+    /// </summary>
+    public void ReserveApplyTail(double share)
+    {
+        lock (_lock) _applyTail = Math.Clamp(share, 0, 0.5);
+    }
+
+    /// <summary>Reports a step of the apply with its own counts (MovingOut: rows moved out of rows to move out); the bar fills the rest of the span.</summary>
+    public void ReportApplyStep(G9EApplyStep step, long done, long total, string? table)
+    {
+        G9DtSyncProgress? sample;
+        lock (_lock)
+        {
+            if (_terminal || _disposed || _phase != G9ESyncPhase.Applying) return;
+            var changed = step != _applyStep;
+            if (changed) _stepBase = _fraction;
+            _applyStep = step;
+            _rowsDone = Math.Max(0, done);
+            _rowsTotal = Math.Max(0, total);
+            if (table is not null) _table = table;
+            _realSignal = true;
+            AdvanceLocked(_stepBase + (1 - _stepBase) * (total > 0 ? Math.Min(1, (double)done / total) : 1));
+            sample = SampleLocked(force: changed);
         }
 
         Emit(sample);
@@ -294,7 +338,8 @@ internal sealed class G9CSyncProgressTracker : IDisposable
         return new G9DtSyncProgress(_runId, _phase, _overall, _fraction, _rowsDone, _rowsTotal, _bytesDone, _bytesTotal, _subscription, _table,
             rowsPerSecond, eta, SafeQueued(), _postStep, _cancelPending)
         {
-            ReconcileStep = _phase == G9ESyncPhase.Reconciling ? _reconcileStep : G9EReconcileStep.None
+            ReconcileStep = _phase == G9ESyncPhase.Reconciling ? _reconcileStep : G9EReconcileStep.None,
+            ApplyStep = _phase == G9ESyncPhase.Applying ? _applyStep : G9EApplyStep.Rows
         };
     }
 

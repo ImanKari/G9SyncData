@@ -7,7 +7,7 @@ import { guidToN, newGuid } from '../abstractions/guid.js';
 import { G9Long } from '../abstractions/long.js';
 import { G9SyncParameters } from '../abstractions/parameters.js';
 import type { G9SyncClientModel, G9SyncClientTable } from '../client/model.js';
-import type { G9SyncLogLevel } from '../client/runs.js';
+import type { G9SyncLogger, G9SyncLogLevel } from '../client/runs.js';
 import {
   G9ApplyReport,
   G9ERevocationReason,
@@ -22,6 +22,7 @@ import {
   type G9LocalCommandWriter,
   type G9LocalRowEntry,
   type G9PendingSummary,
+  type G9ApplyProgress,
   type G9PushBatch,
   type G9QuarantinedRow,
   type G9ResumePoint,
@@ -67,6 +68,9 @@ import {
   createTable,
   createTriggers,
   dropTriggers,
+  triggerBareName,
+  triggerName,
+  type G9TriggerKind,
   EPHEMERAL_SLOT,
   keyExpression,
   METADATA,
@@ -120,7 +124,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
   }
 
   log(level: G9SyncLogLevel, eventId: number, message: string, error?: unknown): void {
-    logTo(this.options.logger, level, eventId, message, error);
+    logTo(this.options.logger ?? this._engineLogger, level, eventId, message, error);
+  }
+
+  private _engineLogger: G9SyncLogger | null = null;
+
+  /** The engine's logger, used when the store was given none: an app that logs only the engine still sees 201xx (1.5.26). */
+  useEngineLogger(logger: G9SyncLogger | null): void {
+    this._engineLogger = logger;
   }
 
   private async _open(): Promise<void> {
@@ -274,7 +285,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
       const negotiated = readPersistedNegotiated(negotiatedJson);
       const captureWanted = !negotiated || negotiated.direction !== G9ESyncDirection.DownloadOnly;
-      const has = (suffix: string): number => (triggerNames.has('g9_' + table.localName + '_' + suffix) ? 1 : 0);
+      const has = (kind: G9TriggerKind): number => (triggerNames.has(triggerBareName(table.localName, kind)) ? 1 : 0);
       const triggerCount = has('ai') + has('au') + has('ad');
       const commandTriggerCount = has('ci') + has('cu') + has('cd');
       const recreate = existingHash !== hash || (captureWanted && triggerCount !== 3) || commandTriggerCount !== 3;
@@ -291,7 +302,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
       // The merge-base trigger (ADR-0082) follows the merge columns the server announced; dropTriggers above removed it too.
       const mergeTrigger = captureWanted && negotiated ? createMergeBaseTrigger(table, tid, negotiated.mergeColumns ?? []) : null;
       if ((!recreate && has('mb') === 1) !== (mergeTrigger !== null)) {
-        batch.add('DROP TRIGGER IF EXISTS ' + quote('g9_' + table.localName + '_mb'));
+        batch.add('DROP TRIGGER IF EXISTS ' + triggerName(table, 'mb'));
         if (mergeTrigger !== null) batch.add(mergeTrigger);
       }
       if (isNew && exists) {
@@ -444,7 +455,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
             if (mergeTrigger !== null) batch.add(mergeTrigger);
           } else if (!sameNames(local.negotiated?.mergeColumns ?? [], negotiated.mergeColumns ?? [])) {
             // The merge columns changed (ADR-0082): the merge-base trigger follows them.
-            batch.add('DROP TRIGGER IF EXISTS ' + quote('g9_' + local.model.localName + '_mb'));
+            batch.add('DROP TRIGGER IF EXISTS ' + triggerName(local.model, 'mb'));
             const mergeTrigger = createMergeBaseTrigger(local.model, local.tid, negotiated.mergeColumns ?? []);
             if (mergeTrigger !== null) batch.add(mergeTrigger);
           }
@@ -679,7 +690,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     return query.getResumePoint(this, runId);
   }
 
-  applyStagedPull(runId: string, rowsApplied: ((rows: number) => void) | null, slices: ((slice: G9ApplySlice) => void) | null, signal?: AbortSignal): Promise<G9ApplyReport> {
+  applyStagedPull(runId: string, rowsApplied: G9ApplyProgress | null, slices: ((slice: G9ApplySlice) => void) | null, signal?: AbortSignal): Promise<G9ApplyReport> {
     return apply.applyStagedPull(this, runId, rowsApplied, slices, query.readStagedRun, signal);
   }
 

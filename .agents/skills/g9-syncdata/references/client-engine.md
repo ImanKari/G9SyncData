@@ -134,7 +134,12 @@ throws for any other direction.
    mismatched buckets and ends with a summary carrying the new cursor. Both streams send heartbeats (sequence -1, no payload).
 3. **Hand-over:** `MarkForSnapshotAsync` marks every member row `unconfirmed` and clears the cursor in one transaction; the
    staged pull of the same run downloads the subscription (snapshot files when large) and confirms each row it delivers; after its
-   last slice the rows still unconfirmed are moved out under the subscription's policy (event 20123; 20027 on the engine).
+   last slice the rows still unconfirmed are moved out under the subscription's policy, set-based (one membership UPDATE,
+   `DisposeReleasedRows` per table; event 20123 with the count and ms; 20027 on the engine). The Applying span keeps a 10 % tail
+   for it and the sweep reports `ApplyStep.MovingOut` with done/total rows (`progress.md`).
+   **A new epoch hands over at once** (1.5.26, `ReconcileHandOverOnNewEpoch`, default true): when the server's epoch differs
+   from the one the device stored and the subscription needs a resync, the device's data came from another environment, so the
+   engine marks it for the snapshot without computing or sending a digest (event 20028).
    Ephemeral subscriptions and a store without `SupportsSnapshotHandOver` are never handed over.
 4. **Repair:** per mismatched bucket the client compares: rows missing or different locally are **fetched**; rows present and
    equal gain **membership**; member rows the server no longer lists are **moved out**. Work is grouped by WHOLE buckets in bucket
@@ -201,6 +206,6 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 - **Local store failures (ADR-0068)** are normalised from `IG9SyncLocalStoreFailure`: `G9S-LOCAL-CORRUPT` and
   `G9S-LOCAL-DISK-FULL` end the run; `G9S-LOCAL-BUSY` and `G9S-SRV-BUSY` are transient.
 - Event ids: 20019 push failure (was sharing 20013 with transient retry), 20021 stages pruned, 20022 model problems, 20023 push
-  split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
+  split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), 20028 handed over at once on a new epoch (ADR-0084), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
   is replanned as rows (ADR-0072), 20030 the split of the Connecting phase (TypeScript engine; transport, ephemeral sweep,
   subscriptions, hello, save — a field report). 20017 is retired.

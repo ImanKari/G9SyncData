@@ -1,4 +1,4 @@
-# Lessons LES-0071 … LES-0095
+# Lessons LES-0071 … LES-0096
 
 Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed cost. How lessons are written: `lessons.md`.
 
@@ -29,3 +29,4 @@ Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed c
 | 0093 | Before calling sync slow per row, compare a big and a small push: a constant time is round trips and fixed overhead; a path that works per row is a defect (ADR-0078 … 0081); test a repair against the state a device is in mid-upgrade | 1,243 parents written before their children crawled for half an hour per sync |
 | 0094 | Time a SQL function inside a per-row statement, not alone: a nested set-returning SQL function given a non-constant argument is not inlined (~5 ms a call), and a CTE that re-reads two others for one boolean cost 12 ms a row; one materialized expansion and one aggregate made `merge_list` 4× faster. Profile with `auto_explain.log_nested_statements` | the first merge cost 17 ms a row at 1,000 elements and 24 s for a 2,000-row push |
 | 0095 | A mismatched-bucket share says nothing about the size of a difference: a 300k-row table has ~1,170 rows a bucket, so 1 % scattered changes mismatch all 256. Estimate from smaller cells (sampled), and measure a reconciliation on the device's path - per-row statements across a bridge, not bytes, dominate; a seeded benchmark must write AFTER capture is installed or no tracking row moves | the 1.5.24 client handed over only past 100k fetched rows, so a 99k-row site went key by key for 33 s on Node and minutes on a device |
+| 0096 | A list the code repeats is a list the code will miss: the merge-base trigger (ADR-0082) was not in `isLibraryTrigger`, so every apply on a merge model kept triggers on and every bulk move-out fell back to row by row - silently, at 99 %. Derive the names, the drops and the recognition from ONE list, and test that a model with every feature has no foreign trigger. Also: a `json_each(?)` joined to a table is quadratic on SQLite (30k keys: 22 s); stage keys in a temp table with an ordinal | 30,000 rows, ~10 minutes of bridge calls on a phone after a hand-over |

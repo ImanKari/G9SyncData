@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using G9SyncData.Client.Progress;
 using G9SyncData.Client.Sqlite.Internal;
 using G9SyncData.Client.Storage;
 using G9SyncData.Protocol;
@@ -514,13 +515,13 @@ public sealed partial class G9CSqliteSyncStore
         return foreign;
     }
 
-    /// <summary><c>g9_{table}_{ai|au|ad|ci|cu|cd}</c> for a table of the model (SqliteSql.TriggerName).</summary>
+    /// <summary><c>g9_{table}_{kind}</c> for a table of the model and a kind of <see cref="SqliteSql.TriggerKinds" />.</summary>
     private bool IsLibraryTrigger(string name)
     {
         var separator = name.LastIndexOf('_');
         if (separator <= 3 || !name.StartsWith("g9_", StringComparison.OrdinalIgnoreCase)) return false;
         var suffix = name[(separator + 1)..].ToLowerInvariant();
-        return suffix is "ai" or "au" or "ad" or "ci" or "cu" or "cd" && _byLocal.ContainsKey(name[3..separator]);
+        return SqliteSql.TriggerKinds.Contains(suffix) && _byLocal.ContainsKey(name[3..separator]);
     }
 
     /// <summary>
@@ -970,6 +971,12 @@ public sealed partial class G9CSqliteSyncStore
         {
             Rows++;
             if (progress is not null && Rows % 1000 == 0) progress.Report(Rows);
+        }
+
+        /// <summary>Reports a step of the apply (moving out) when the caller's progress also takes steps (1.5.26).</summary>
+        public void ReportStep(G9EApplyStep step, long done, long total, string? table)
+        {
+            if (progress is IProgress<G9CApplyStepProgress> steps) steps.Report(new G9CApplyStepProgress(step, done, total, table));
         }
 
         /// <summary>Time is kept as a TimeSpan per table and published once: summing whole milliseconds per section would round most of it away.</summary>

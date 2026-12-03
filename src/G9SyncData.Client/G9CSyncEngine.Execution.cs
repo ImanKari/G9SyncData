@@ -85,7 +85,11 @@ public sealed partial class G9CSyncEngine
             }, ct).ConfigureAwait(false);
             if (hello.Error is not null) throw hello.Error.ToException();
             RestoreUnchanged(hello, known);
+            // The epoch the device last saw: a different one means its rows came from another database (1.5.26).
+            _knownEpoch ??= new KnownEpoch((await _store.GetServerStateAsync(ct).ConfigureAwait(false)).Epoch);
+            var epochChanged = _knownEpoch.Value is { } previous && previous != hello.Epoch;
             await _store.SaveHelloAsync(hello, helloMidpoint, ct).ConfigureAwait(false);
+            _knownEpoch = new KnownEpoch(hello.Epoch);
             RememberAnswer(hello);
             if (hello.UnknownTables.Count > 0) LogUnknownTables(_logger, string.Join(", ", hello.UnknownTables));
 
@@ -183,6 +187,8 @@ public sealed partial class G9CSyncEngine
                 // ------------------------------------------------------------ 4. reconcile
                 var now = DateTime.UtcNow;
                 var toReconcile = usable.Where(s => NeedsReconcile(s, request, states, definitions, now)).ToList();
+                // A subscription handed over to the snapshot is swept after the apply: the bar keeps a tail of the Applying span for it.
+                var handedOver = false;
                 tracker.Expect(G9ESyncPhase.Reconciling, toReconcile.Count * History(history, StatReconcilePerSubscription, 2500));
                 if (toReconcile.Count > 0)
                 {
@@ -194,9 +200,15 @@ public sealed partial class G9CSyncEngine
                         {
                             // Real counts inside the step (ADR-0083): the bar moves by the subscription's share, the app shows the counts.
                             var index = done;
+                            var atOnce = epochChanged && _options.ReconcileHandOverOnNewEpoch
+                                                      && states.TryGetValue(subscription.Key, out var subscriptionState)
+                                                      && subscriptionState.Action == G9ESubscriptionAction.ResyncRequired;
                             var report = await ReconcileSubscriptionAsync(subscription, definitions[subscription.Name], negotiated, hello.MaxFetchKeys,
-                                (step, stepDone, stepTotal, table, fraction) => tracker.ReportReconcile(step, stepDone, stepTotal,
-                                    (index + fraction) / toReconcile.Count, table, subscription.Key), ct).ConfigureAwait(false);
+                                (step, stepDone, stepTotal, table, fraction) =>
+                                {
+                                    if (step == G9EReconcileStep.HandedOver) handedOver = true;
+                                    tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.Count, table, subscription.Key);
+                                }, ct, atOnce).ConfigureAwait(false);
                             changes.Merge(report);
                             reconciled += report.Total;
                             if (report.Total > 0) RaiseRowsApplied(report, G9ESyncPhase.Reconciling);
@@ -293,11 +305,12 @@ public sealed partial class G9CSyncEngine
                         (downloaded, downloadedBytes) = await DownloadAsync(runId, plan, tracker, ct).ConfigureAwait(false);
 
                         // ------------------------------------------------------------ 7. apply (atomic, or in committed slices)
+                        if (handedOver) tracker.ReserveApplyTail(0.1);
                         tracker.Enter(G9ESyncPhase.Applying, downloaded);
 
                         // Each slice is committed and readable when it is announced, so the application can draw those rows immediately
                         // instead of waiting for the whole pull (ADR-0053). Without slicing configured, exactly one slice arrives at the end.
-                        var applied = await _store.ApplyStagedPullAsync(runId, new G9CInlineProgress<long>(rows => tracker.Report(rows)),
+                        var applied = await _store.ApplyStagedPullAsync(runId, new G9CApplyProgress(tracker),
                             new G9CInlineProgress<G9CApplySlice>(slice =>
                             {
                                 if (slice.Report.Total > 0) RaiseRowsApplied(slice.Report, G9ESyncPhase.Applying, slice);

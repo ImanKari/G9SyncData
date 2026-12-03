@@ -15,14 +15,16 @@ namespace G9SyncData.IntegrationTests.Resync;
 /// </summary>
 public sealed class EpochAndRestoreTests(ITestOutputHelper output)
 {
-    [PostgresFact]
-    public async Task Reinstalling_capture_changes_the_epoch_and_devices_reconcile_to_the_rows_including_changes_made_without_capture()
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reinstalling_capture_changes_the_epoch_and_devices_reconcile_to_the_rows_including_changes_made_without_capture(bool handOverOnNewEpoch)
     {
         await using var harness = await SyncHarness.CreateAsync(output);
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
         await harness.InsertPotsAsync(site, 30);
-        await using var client = await harness.CreateSubscribedClientAsync(site);
+        await using var client = await harness.CreateSubscribedClientAsync(site, o => o.ReconcileHandOverOnNewEpoch = handOverOnNewEpoch);
         var pots = await harness.PotIdsAsync(site);
         var oldEpoch = harness.Store.Epoch;
 
@@ -39,7 +41,11 @@ public sealed class EpochAndRestoreTests(ITestOutputHelper output)
         await client.ExecAsync("UPDATE Pot SET Status = 4 WHERE Id = $p0", Key(pots[2]));   // an edit the device has not uploaded yet
         await SyncUntilConvergedAsync(client);
 
-        Assert.True(client.InMemory.CallCount(G9ETransportOperation.Reconcile) >= 1, "A new epoch must be reconciled, not trusted.");
+        // A new epoch is never trusted: by default its rows are handed over to a snapshot at once (1.5.26) - no digest, no Reconcile
+        // call - and the snapshot confirms what the server has; with the option off the server decides from the digests (ADR-0083).
+        if (handOverOnNewEpoch) Assert.Equal(0, client.InMemory.CallCount(G9ETransportOperation.Reconcile));
+        else Assert.True(client.InMemory.CallCount(G9ETransportOperation.Reconcile) >= 1, "A new epoch must be reconciled, not trusted.");
+        Assert.Equal(0L, await client.ScalarAsync("SELECT count(*) FROM g9_rows WHERE unconfirmed <> 0"));
         Assert.Equal(29, await client.CountAsync("Pot"));
         Assert.False(await client.ExistsAsync("Pot", pots[0]));
         Assert.Equal("untracked edit", await client.ScalarAsync("SELECT Note FROM Pot WHERE Id = $p0", Key(pots[1])));

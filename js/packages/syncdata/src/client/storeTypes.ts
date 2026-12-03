@@ -19,6 +19,8 @@ import type {
   G9DtTableDigest,
 } from '../protocol/dtos.js';
 import type { G9SyncClientModel } from './model.js';
+import type { G9SyncLogger } from './runs.js';
+import type { G9EApplyStep } from './progress.js';
 
 // ---------------------------------------------------------------- server state and subscriptions
 
@@ -120,6 +122,17 @@ export interface G9StagedPull {
 }
 
 /** One committed slice of a staged pull (`G9CApplySlice`). */
+/** A step of an apply, reported through the same callback as the rows (its optional second argument). */
+export interface G9ApplyStepProgress {
+  step: G9EApplyStep;
+  done: number;
+  total: number;
+  table: string | null;
+}
+
+/** The rows-applied callback of `applyStagedPull`; a store that knows its steps passes the second argument. */
+export type G9ApplyProgress = (rows: number, step?: G9ApplyStepProgress) => void;
+
 export interface G9ApplySlice {
   report: G9ApplyReport;
   rowsApplied: number;
@@ -671,7 +684,7 @@ export interface G9SyncClientStore {
   getResumePoint(runId: string, signal?: AbortSignal): Promise<G9ResumePoint>;
   applyStagedPull(
     runId: string,
-    rowsApplied: ((rows: number) => void) | null,
+    rowsApplied: G9ApplyProgress | null,
     slices: ((slice: G9ApplySlice) => void) | null,
     signal?: AbortSignal,
   ): Promise<G9ApplyReport>;
@@ -683,6 +696,8 @@ export interface G9SyncClientStore {
    * moves out what that pull did not confirm. A store without it is never handed over: the server lists keys as before.
    */
   readonly supportsSnapshotHandOver?: boolean;
+  /** The engine's logger, for a store given none of its own (1.5.26). */
+  useEngineLogger?(logger: G9SyncLogger | null): void;
   /** Marks every member row of the subscription's tables unconfirmed and clears its cursor, in one transaction; returns the rows marked. */
   markForSnapshot?(subscriptionKey: string, tables: readonly G9DtNegotiatedTable[], signal?: AbortSignal): Promise<number>;
   readLocalEntries(

@@ -308,6 +308,14 @@ export interface G9SyncEngineOptions {
   reconcileApplyRows?: number;
   /** A reconciliation that would fetch at least this many rows of one table hands them to a staged snapshot (ADR-0066). 0 = never. */
   reconcileSnapshotThreshold?: number;
+  /**
+   * When the server's epoch differs from the one the device last saw (its rows came from another database, or the database was
+   * restored or copied), a subscription the server answers ResyncRequired is handed over to the run's snapshot pull AT ONCE: no
+   * digest, no reconcile round trip (1.5.26). Its rows wait unconfirmed, the snapshot confirms what it delivers, the rest is moved
+   * out. Default true; false = the server decides from the digests (ADR-0083), which repairs a restored copy of the same data
+   * key by key instead of downloading it.
+   */
+  reconcileHandOverOnNewEpoch?: boolean;
   /** The largest decoded body accepted from one server frame (ADR-0051). */
   maxDecodedFrameBytes?: number;
   /** The newest G9RowBatch body layout to ask the server for (ADR-0040). */
@@ -349,6 +357,7 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     fetchKeysPerRequest: options?.fetchKeysPerRequest ?? 10000,
     reconcileApplyRows: options?.reconcileApplyRows ?? 20000,
     reconcileSnapshotThreshold: options?.reconcileSnapshotThreshold ?? 100000,
+    reconcileHandOverOnNewEpoch: options?.reconcileHandOverOnNewEpoch ?? true,
     maxDecodedFrameBytes: options?.maxDecodedFrameBytes ?? 64 * 1024 * 1024,
     maxFrameVersion: options?.maxFrameVersion ?? G9SyncProtocol.MaxFrameVersion,
     failOnTypeMismatch: options?.failOnTypeMismatch ?? false,

@@ -215,16 +215,26 @@ export function keyExpression(table: G9SyncClientTable, alias: string): string {
   return table.keyType === G9ESyncColumnType.Guid ? 'lower(' + alias + '.' + quote(table.keyColumn) + ')' : 'CAST(' + alias + '.' + quote(table.keyColumn) + ' AS TEXT)';
 }
 
-export function triggerName(table: G9SyncClientTable, suffix: string): string {
-  return quote('g9_' + table.localName + '_' + suffix);
+/**
+ * Every trigger the library creates is `g9_{table}_{kind}` with a kind of this list - the ONE place that names them: `triggerName`
+ * takes only these, `dropTriggers` drops them all and `isLibraryTrigger` recognises them. A kind missing from the check made the
+ * library's own merge-base trigger (`mb`, ADR-0082) look foreign, which sent every move-out row by row (1.5.26, LES-0096).
+ * Capture: ai/au/ad; command mode: ci/cu/cd; merge base: mb.
+ */
+export const TRIGGER_KINDS = ['ai', 'au', 'ad', 'ci', 'cu', 'cd', 'mb'] as const;
+export type G9TriggerKind = (typeof TRIGGER_KINDS)[number];
+
+export function triggerName(table: G9SyncClientTable, kind: G9TriggerKind): string {
+  return quote(triggerBareName(table.localName, kind));
+}
+
+/** The unquoted name, as `sqlite_master` lists it. */
+export function triggerBareName(localName: string, kind: G9TriggerKind): string {
+  return 'g9_' + localName + '_' + kind;
 }
 
 export function dropTriggers(table: G9SyncClientTable): string {
-  return (
-    `DROP TRIGGER IF EXISTS ${triggerName(table, 'ai')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'au')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'ad')}; ` +
-    `DROP TRIGGER IF EXISTS ${triggerName(table, 'ci')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cu')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cd')}; ` +
-    `DROP TRIGGER IF EXISTS ${triggerName(table, 'mb')};`
-  );
+  return TRIGGER_KINDS.map((kind) => `DROP TRIGGER IF EXISTS ${triggerName(table, kind)}`).join('; ') + ';';
 }
 
 /**

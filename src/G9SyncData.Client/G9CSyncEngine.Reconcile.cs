@@ -17,7 +17,7 @@ public sealed partial class G9CSyncEngine
     internal delegate void ReconcileProgress(G9EReconcileStep step, long done, long total, string? table, double fraction);
 
     private async Task<G9CApplyReport> ReconcileSubscriptionAsync(G9CSyncSubscriptionRecord subscription, G9DtSubscriptionDefinition definition,
-        IReadOnlyList<G9DtNegotiatedTable> negotiated, int serverMaxFetchKeys, ReconcileProgress? progress, CancellationToken ct)
+        IReadOnlyList<G9DtNegotiatedTable> negotiated, int serverMaxFetchKeys, ReconcileProgress? progress, CancellationToken ct, bool handOverAtOnce = false)
     {
         var tables = definition.Tables
             .Select(name => negotiated.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
@@ -32,6 +32,21 @@ public sealed partial class G9CSyncEngine
             ClientId = _clientId, Subscription = subscription.ToReference(), FrameVersion = _options.MaxFrameVersion,
             HandOver = _store.SupportsSnapshotHandOver && !subscription.Ephemeral
         };
+        if (request.HandOver && handOverAtOnce)
+        {
+            // Another database (the epoch changed) and the server asks for a resync: every version differs, so a digest would only say
+            // "download". Hand over without one - the device's rows wait for the snapshot of this run to confirm them (1.5.26).
+            progress?.Invoke(G9EReconcileStep.HandedOver, 0, 0, null, 1);
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var marked = await _store.MarkForSnapshotAsync(subscription.Key, tables, ct).ConfigureAwait(false);
+            LogHandedOverOnNewEpoch(_logger, subscription.Key, marked, (long)started.Elapsed.TotalMilliseconds);
+            await _store.UpdateSubscriptionAsync(subscription.Key, new G9CSubscriptionUpdate
+            {
+                ClearCursor = true, State = G9ESubscriptionState.Active, ClearError = true, Reconciled = true
+            }, ct).ConfigureAwait(false);
+            return new G9CApplyReport();
+        }
+
         for (var i = 0; i < tables.Count; i++)
         {
             progress?.Invoke(G9EReconcileStep.Digesting, i, tables.Count, tables[i].Name, 0.1 * i / Math.Max(1, tables.Count));
@@ -273,6 +288,10 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20027, Level = LogLevel.Information,
         Message = "The server handed the reconciliation of {Subscription} over to a snapshot pull: ~{Differing} of {Rows} rows differ; {Marked} held rows wait for the snapshot to confirm them")]
     private static partial void LogServerHandedOver(ILogger logger, string subscription, long differing, long rows, long marked);
+
+    [LoggerMessage(EventId = 20028, Level = LogLevel.Information,
+        Message = "The server's epoch changed: {Subscription} handed over to a snapshot pull without a digest; {Marked} held rows wait for the snapshot to confirm them (marked in {Ms} ms)")]
+    private static partial void LogHandedOverOnNewEpoch(ILogger logger, string subscription, long marked, long ms);
 
     [LoggerMessage(EventId = 20020, Level = LogLevel.Information, Message = "Reconciled {Subscription} / {Table}: {Buckets} buckets differed, fetched {Fetched}, adopted {Adopted}, moved out {MovedOut}")]
     private static partial void LogReconciledTable(ILogger logger, string subscription, string table, int buckets, int fetched, int adopted, int movedOut);

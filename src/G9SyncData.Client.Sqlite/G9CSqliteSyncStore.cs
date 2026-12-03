@@ -184,7 +184,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
         var captureWanted = negotiated?.Direction != G9ESyncDirection.DownloadOnly;
         var triggerCount = Convert.ToInt64(Scalar(connection, transaction,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ($a, $b, $c)",
-            ("$a", "g9_" + table.LocalName + "_ai"), ("$b", "g9_" + table.LocalName + "_au"), ("$c", "g9_" + table.LocalName + "_ad")), CultureInfo.InvariantCulture);
+            ("$a", SqliteSql.TriggerBareName(table.LocalName, "ai")), ("$b", SqliteSql.TriggerBareName(table.LocalName, "au")), ("$c", SqliteSql.TriggerBareName(table.LocalName, "ad"))), CultureInfo.InvariantCulture);
         var commandTriggerCount = Convert.ToInt64(Scalar(connection, transaction,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ($a, $b, $c)",
             ("$a", "g9_" + table.LocalName + "_ci"), ("$b", "g9_" + table.LocalName + "_cu"), ("$c", "g9_" + table.LocalName + "_cd")), CultureInfo.InvariantCulture);
@@ -231,7 +231,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
         IReadOnlyList<string>? mergeColumns, bool rebuild)
     {
         var sql = mergeColumns is null ? null : SqliteSql.CreateMergeBaseTrigger(table, tid, mergeColumns);
-        var exists = Scalar(connection, transaction, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = $n", ("$n", "g9_" + table.LocalName + "_mb")) is not null;
+        var exists = Scalar(connection, transaction, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = $n", ("$n", SqliteSql.TriggerBareName(table.LocalName, "mb"))) is not null;
         if (!rebuild && exists == (sql is not null)) return;
         Exec(connection, transaction, "DROP TRIGGER IF EXISTS " + SqliteSql.TriggerName(table, "mb"));
         if (sql is not null) Exec(connection, transaction, sql);

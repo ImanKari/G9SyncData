@@ -7,7 +7,7 @@ when the run is really done, and moves in proportion to real work.
 
 `G9DtSyncProgress(RunId, Phase, Overall, PhaseFraction, RowsDone, RowsTotal, BytesDone, BytesTotal, SubscriptionKey,
 Table, RowsPerSecond, Eta, QueuedBehind, PostStepName, CancelPending)` and the init property `ReconcileStep`
-(`G9EReconcileStep`; TS `reconcileStep`, ADR-0083).
+(`G9EReconcileStep`; TS `reconcileStep`, ADR-0083) and `ApplyStep` (`G9EApplyStep` Rows / MovingOut; TS `applyStep`, ADR-0084).
 
 - `Overall` 0..1, **monotonic within a run**, 1.0 only on completion.
 - Numbers and phases only — localisation is the app's job.
@@ -28,6 +28,9 @@ Phases in order: `Queued, Connecting, Pushing, Reconciling, Planning, Downloadin
    `ReportReconcile(step, done, total, fraction, table, subscription)`: `Digesting` tables digested / tables, `Listing` keys listed
    (no total), `Fetching` / `Applying` rows of `Table` / rows to fetch, `HandedOver` estimated differing / rows (the pull follows).
    The fraction is (subscription index + its share) / subscriptions to reconcile. `ReconcileStep` is `None` outside the phase.
+   In `Applying` after a hand-over, `ReserveApplyTail(0.1)` keeps the last 10 % of the span for moving out: rows fill 0-90 %,
+   `ReportApplyStep(MovingOut, done, total, table)` fills the rest with its own counts (also a large MoveOut section, 1,000+
+   keys); a rows report afterwards restores the phase's row total. The exact sweep count is known only when it starts.
 4. A phase with no signal yet (connect, plan) **creeps** toward 90% of its span on an exponential curve scaled by its
    expected duration, so the bar never freezes.
 5. A phase never reports its span complete until the next phase starts.
@@ -52,5 +55,6 @@ measured history, then the learned duration. The step reports 0..1 through `cont
 ## UI guidance
 
 - Show `Phase` as the label and `Overall` as the bar; show `RowsDone/RowsTotal` in `Downloading`/`Applying`, and in
-  `Reconciling` with `ReconcileStep` as the sub-label ("Checking 3/9 tables", "Fetching 12,000 / 40,000").
+  `Reconciling` with `ReconcileStep` as the sub-label ("Checking 3/9 tables", "Fetching 12,000 / 40,000"), and in `Applying` with
+  `ApplyStep == MovingOut` ("Removing 15,000 / 30,000").
 - `QueuedBehind > 0` → "queued" badge; `CancelPending` → "finishing…" (an apply is atomic and completes first).

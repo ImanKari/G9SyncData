@@ -261,6 +261,27 @@ public sealed class MergeColumnTests(ITestOutputHelper output)
         Assert.Equal(0L, (long)(await client.ScalarAsync("SELECT count(*) FROM sqlite_master WHERE name = 'g9_Task_mb'"))!);
     }
 
+    /// <summary>
+    ///     1.5.26: the merge-base trigger is the library's own. 1.5.24/25 did not count its kind, so a model with a merge column held a
+    ///     "foreign" trigger: every apply kept the capture triggers on (and logged a false warning), and the TypeScript store moved every
+    ///     row out one by one (~10 minutes for 30,000 rows on a phone).
+    /// </summary>
+    [PostgresFact]
+    public async Task The_merge_base_trigger_is_the_librarys_own_so_applies_skip_the_triggers()
+    {
+        await using var harness = await CreateAsync(m => Model(m));
+        var (client, _) = await OneTaskAsync(harness, checkList: FourItems);
+        await using var __ = client;
+        Assert.Equal(1L, (long)(await client.ScalarAsync("SELECT count(*) FROM sqlite_master WHERE name = 'g9_Task_mb'"))!);
+        Assert.Empty(await client.Store.GetForeignTriggersAsync());
+
+        await harness.ExecServerAsync("""INSERT INTO farm."Task" ("Id", "Title") SELECT gen_random_uuid(), 'T' || i FROM generate_series(1, 50) i""");
+        var result = await client.SyncOkAsync();
+        Assert.Empty(result.Changes.Diagnostics.ForeignTriggers);
+        Assert.True(result.Changes.Diagnostics.TriggersSkipped, "the library's own triggers are off during an apply");
+        Assert.Equal(1L, (long)(await client.ScalarAsync("SELECT count(*) FROM sqlite_master WHERE name = 'g9_Task_mb'"))!);
+    }
+
     /// <summary>The set-based statement over a whole 2,000-row push: every row overlaps, every row is merged, one push.</summary>
     [PostgresFact]
     public async Task A_two_thousand_row_push_merges_every_overlapping_row_in_one_push()
