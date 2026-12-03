@@ -16,7 +16,7 @@ its server: `.agents/skills/g9-syncdata-host/SKILL.md`.
 | Any change at all: the rules, done means, the boundary | `working.md` |
 | Understand the whole: packages, contracts, a run, the source map | `architecture.md` |
 | Change DTOs, hub names, cursors, tokens, the frame format | `protocol.md`, `protocol-frames.md`, then `decisions-2.md` |
-| Change the server model, subscriptions, authorisation, conflicts | `server-model.md`, `server-efcore.md`, `server-options.md` |
+| Change the server model, subscriptions, authorisation, conflicts | `server-model.md`, `server-efcore.md`, `server-options.md`; JSON/array merges: `server-merge.md` |
 | Change PostgreSQL capture, reads, scopes, push apply, reconcile | `server-postgresql.md`, `server-scopes.md`, `server-push.md` |
 | Change the client engine (runs, retries, reconcile, subscriptions) | `client-engine.md`, `progress.md` |
 | Change the SQLite store (objects, triggers, apply, push batches) | `client-sqlite.md`, `client-apply.md`, `client-push.md` |

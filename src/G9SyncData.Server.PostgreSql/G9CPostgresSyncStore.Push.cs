@@ -190,6 +190,7 @@ public sealed partial class G9CPostgresSyncStore
     private List<PushWork> PlanPush(G9CStorePushRequest request, G9DtPushResult result)
     {
         var work = new Dictionary<int, PushWork>();
+        var pendingBases = new List<(int TableId, int Frame, int Section)>();
         var total = 0;
         var decoded = 0L;
         for (var frameIndex = 0; frameIndex < request.Frames.Count; frameIndex++)
@@ -208,6 +209,14 @@ public sealed partial class G9CPostgresSyncStore
                 while (reader.NextSection())
                 {
                     sectionIndex++;
+                    if (reader.Op == G9ERowBatchOp.Upsert)
+                    {
+                        // The merge bases of a table (ADR-0082) - not rows: they count toward the bytes, not the rows.
+                        // A section that does not match the declared merge columns is ignored: the rows are judged without bases.
+                        if (AcceptsMergeBases(reader, request)) pendingBases.Add((reader.TableId, frameIndex, sectionIndex));
+                        continue;
+                    }
+
                     total += reader.RowCount;
                     if (total > request.MaxRows)
                     {
@@ -242,6 +251,8 @@ public sealed partial class G9CPostgresSyncStore
             }
         }
 
+        // Attached once every section is read: a base section may come before its table's rows.
+        foreach (var (tableId, frame, section) in pendingBases) work.GetValueOrDefault(tableId)?.BaseSections.Add((frame, section));
         if (result.Rejections.Count > request.MaxRejections) throw TooManyRejections(request.MaxRejections);
         return work.Values.ToList();
     }
@@ -275,7 +286,11 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>One table's deletes or upserts, staged and write-authorised, waiting for its turn to apply.</summary>
     private sealed record StagedTable(PushWork Work, PgBoundColumn[] Columns, string Stage, bool Deletes, string? AuthPredicate,
-        List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)> AuthBindings);
+        List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)> AuthBindings)
+    {
+        /// <summary>The temp table of the merge bases staged for this set (ADR-0082): only the rows that overlap; null when none did.</summary>
+        public string? BaseStage { get; set; }
+    }
 
     /// <summary>Steps 1-2 for the deletes (or the upserts) of one table; null when the push carries none.</summary>
     private async Task<StagedTable?> StageTableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request,
@@ -293,7 +308,7 @@ public sealed partial class G9CPostgresSyncStore
             .Append(" g9_action smallint NOT NULL DEFAULT 1, g9_apply_mask bigint NULL, g9_conflict_mask bigint NULL, g9_server_ver bigint NULL,")
             .Append(" g9_server_deleted boolean NOT NULL DEFAULT false, g9_server_changed_ms bigint NULL, g9_partial boolean NOT NULL DEFAULT false,")
             .Append(" g9_code text NULL, g9_message text NULL, g9_sqlstate text NULL, g9_constraint text NULL, g9_column text NULL, g9_details text NULL,")
-            .Append(" g9_noop boolean NOT NULL DEFAULT false");
+            .Append(" g9_noop boolean NOT NULL DEFAULT false, g9_merged_mask bigint NOT NULL DEFAULT 0");
         foreach (var column in columns) ddl.Append(", ").Append(column.Db!.Quoted).Append(' ').Append(column.StagingType);
         ddl.Append(") ON COMMIT DROP");
         await ExecuteAsync(connection, transaction, ddl.ToString(), ct).ConfigureAwait(false);
@@ -356,6 +371,12 @@ public sealed partial class G9CPostgresSyncStore
         var key = table.Key.Quoted;
         var stage = staged.Stage;
 
+        // 2b. declared merges (ADR-0082) BEFORE validators and transformers, so both see the merged value
+        if (!staged.Deletes && work.BaseSections.Count > 0 && work.Shape.MergeColumns.Count > 0)
+        {
+            await MergeStagedAsync(connection, transaction, request, staged, ct).ConfigureAwait(false);
+        }
+
         // 3. validators and transformers
         var context = new G9CUploadStepContext((rejections, token) => RejectRowsAsync(connection, transaction, stage, table, rejections, token))
         {
@@ -397,13 +418,20 @@ public sealed partial class G9CPostgresSyncStore
 
         await ExecuteAsync(connection, transaction, $"""
             UPDATE {stage} AS s
-            SET g9_conflict_mask = CASE WHEN k.deleted THEN -1 ELSE {_schema}.changed_mask(k.col_vers, s.g9_base_ver, @g9_idx) END,
+            SET g9_conflict_mask = CASE WHEN k.deleted THEN -1 ELSE {_schema}.changed_mask(k.col_vers, s.g9_base_ver, @g9_idx) & ~s.g9_merged_mask END,
                 g9_server_ver = k.ver,
                 g9_server_deleted = k.deleted,
                 g9_server_changed_ms = (extract(epoch FROM k.changed_at) * 1000)::bigint
             FROM {table.TrackingName} AS k
             WHERE k.{key} = s.g9_key AND s.g9_action = 1 AND k.ver <> s.g9_base_ver AND NOT (k.deleted AND s.g9_op = 2)
             """, ct, P("g9_idx", NpgsqlDbType.Array | NpgsqlDbType.Integer, columns.Select(c => c.Model.CaptureIndex + 1).ToArray())).ConfigureAwait(false);
+        if (staged.BaseStage is not null)
+        {
+            // A row whose only overlap was merged is no conflict, under any policy (ADR-0082).
+            await ExecuteAsync(connection, transaction,
+                $"UPDATE {stage} SET g9_conflict_mask = NULL WHERE g9_merged_mask <> 0 AND g9_conflict_mask = 0 AND NOT g9_server_deleted AND g9_action = 1", ct).ConfigureAwait(false);
+        }
+
         await DropHeldValuesAsync(connection, transaction, table, columns, stage, ct).ConfigureAwait(false);
         await ApplyConflictPolicyAsync(connection, transaction, request, table, columns, stage, ct).ConfigureAwait(false);
         await ExecuteAsync(connection, transaction, $"UPDATE {stage} SET g9_apply_mask = g9_dirty_mask WHERE g9_action = 1 AND g9_apply_mask IS NULL", ct)
@@ -1220,6 +1248,12 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         if (transformed) canonicalKeys.UnionWith(upserted);
+        // A merged row (ADR-0082) holds values the device does not have: it takes the server's row, so it never keeps its own list.
+        if (work.BaseSections.Count > 0)
+        {
+            canonicalKeys.UnionWith(await ReadKeysAsync(connection, transaction, $"SELECT g9_key::text FROM {stage} WHERE g9_action = 1 AND g9_merged_mask <> 0", ct)
+                .ConfigureAwait(false));
+        }
         // The device's base was older than the server's row (or 0): it takes the server's row and version, in every column it holds.
         canonicalKeys.UnionWith(alreadyHeld);
         if (canonicalKeys.Count == 0 || table.Model.Direction == G9ESyncDirection.UploadOnly) return;   // upload-only rows never go back
@@ -1330,6 +1364,9 @@ public sealed partial class G9CPostgresSyncStore
         public required PgTable Table { get; init; }
         public required G9CPushTableShape Shape { get; init; }
         public List<(int Frame, int Section)> Sections { get; } = [];
+
+        /// <summary>The push's <c>Upsert</c> sections of this table: merge bases (ADR-0082).</summary>
+        public List<(int Frame, int Section)> BaseSections { get; } = [];
     }
 
     private readonly record struct ApplyRow(long Seq, short Op, bool Exists);

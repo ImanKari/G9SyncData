@@ -1,4 +1,4 @@
-# Decisions ADR-0041 … ADR-0081
+# Decisions ADR-0041 … ADR-0082
 
 The second half of the decisions (the first, and how to supersede one: `decisions.md`). A new decision is the next free
 number, added here as one row: the rule, then why, and the test that pins it when there is one.
@@ -46,3 +46,4 @@ number, added here as one row: the rule, then why, and the test that pins it whe
 | 0079 | An ordered table (unique index beyond its key) is written in runs (`G9COrderedSegments`): a new run only where a value is claimed twice or released | one `SaveChangesAsync` per row was O(n²) on a bulk upload |
 | 0080 | Refusals a later row may cure (outside scope, 23503) are re-armed once per run and pushed together (`RetryRejectedRowsAsync`); `ResequencePendingAsync` reorders a parents-first queue, in-flight rows too | a batch boundary between parent and child parked both forever |
 | 0081 | A missing parent is refused for the whole staged set in one statement per foreign key before the write (`G9S-REJ-CONSTRAINT`, 23503, event 22014); a row whose parent was forced out by its own earlier failure reports that failure | no failed statements and no bisection for the most common refusal; the operator must read the real cause |
+| 0082 | A JSON or array column may declare a merge (`G9CSyncMerge`: Set, ListByKey, MapByKey, Object); the DEVICE keeps and uploads the column's base, the server merges three-way only the rows it also changed, before validators, never failing the push (`server-merge.md`) | one ticked checklist item on each side was a whole-row conflict; server-side value history would have doubled every web write to serve the rare overlap |

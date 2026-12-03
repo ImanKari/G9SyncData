@@ -538,6 +538,9 @@ public sealed class JsGoldenVectorsTests
                 ["createTriggers"] = SqliteSql.CreateTriggers(table, tid).ReplaceLineEndings("\n"),
                 ["createCommandTriggers"] = SqliteSql.CreateCommandTriggers(table, tid).ReplaceLineEndings("\n"),
                 ["dropTriggers"] = SqliteSql.DropTriggers(table),
+                // ADR-0082: the merge-base trigger over the table's String columns (null for a table without one)
+                ["createMergeBaseTrigger"] = SqliteSql.CreateMergeBaseTrigger(table, tid,
+                    table.Columns.Where(c => c.Type == G9ESyncColumnType.String).Select(c => c.Name).ToList()),
                 ["tid"] = tid
             });
             tid++;

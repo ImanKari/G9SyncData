@@ -283,7 +283,14 @@ public sealed class G9CStoreFetchRequest
 }
 
 /// <summary>The column layout of one table inside the push frames.</summary>
-public sealed record G9CPushTableShape(G9CSyncServerTable Table, IReadOnlyList<G9CSyncServerColumn> Columns);
+public sealed record G9CPushTableShape(G9CSyncServerTable Table, IReadOnlyList<G9CSyncServerColumn> Columns)
+{
+    /// <summary>
+    ///     The columns whose base values the push's <c>Upsert</c> sections of this table carry, in their order (ADR-0082). Empty when the
+    ///     device sends none - or named one that is not a pushed merge column, and then its bases are ignored.
+    /// </summary>
+    public IReadOnlyList<G9CSyncServerColumn> MergeColumns { get; init; } = [];
+}
 
 public sealed class G9CStorePushRequest
 {

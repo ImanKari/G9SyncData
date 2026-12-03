@@ -1,4 +1,4 @@
-# Lessons LES-0071 … LES-0093
+# Lessons LES-0071 … LES-0094
 
 Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed cost. How lessons are written: `lessons.md`.
 
@@ -27,3 +27,4 @@ Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed c
 | 0091 | An engine method is not released until its TypeScript twin is; a release checks `js/packages/syncdata/PARITY.md` for what it adds | 1.5.19 shipped two .NET-only methods |
 | 0092 | Measure a no-change run with many subscriptions: quiet deltas are not planned (`HasChangesAsync`), cursor checks are one query, Hello sends the model once per connection | a no-change sync cost ~22 ms per held subscription |
 | 0093 | Before calling sync slow per row, compare a big and a small push: a constant time is round trips and fixed overhead; a path that works per row is a defect (ADR-0078 … 0081); test a repair against the state a device is in mid-upgrade | 1,243 parents written before their children crawled for half an hour per sync |
+| 0094 | Time a SQL function inside a per-row statement, not alone: a nested set-returning SQL function given a non-constant argument is not inlined (~5 ms a call), and a CTE that re-reads two others for one boolean cost 12 ms a row; one materialized expansion and one aggregate made `merge_list` 4× faster. Profile with `auto_explain.log_nested_statements` | the first merge cost 17 ms a row at 1,000 elements and 24 s for a 2,000-row push |

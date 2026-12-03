@@ -52,6 +52,12 @@ public sealed class G9DtNegotiatedTable
     /// <summary>Negotiated columns the client may not upload.</summary>
     public List<string> ReadOnlyColumns { get; set; } = [];
 
+    /// <summary>
+    ///     Negotiated, writable columns the server MERGES (ADR-0082): the device keeps the value it last had from the server (its base) at
+    ///     the first local edit and uploads it with the change. Empty from an older server - and then nothing is kept or sent.
+    /// </summary>
+    public List<string> MergeColumns { get; set; } = [];
+
     /// <summary>Columns the client asked for that the server does not have.</summary>
     public List<string> MissingColumns { get; set; } = [];
 

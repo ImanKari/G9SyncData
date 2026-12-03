@@ -172,12 +172,14 @@ public static class G9CEfCoreModelExtractor
         public G9CEfCorePropertyBuilder? Overrides(string memberPath, string columnName) =>
             Entity.Properties.TryGetValue(memberPath, out var byMember) ? byMember : Entity.Properties.GetValueOrDefault(columnName);
 
-        public void Add(string columnName, G9ESyncColumnType columnType, bool nullable, string? readSql, string? writeSql, bool readOnly) =>
+        public void Add(string columnName, G9ESyncColumnType columnType, bool nullable, string? readSql, string? writeSql, bool readOnly,
+            G9CSyncMerge? merge = null) =>
             Columns.Add(table => table.Column(columnName, columnType, nullable, column =>
             {
                 if (readSql is not null) column.ReadAs(readSql);
                 if (writeSql is not null) column.WriteAs(writeSql);
                 if (readOnly) column.ReadOnly();
+                if (merge is not null) column.Merge(merge);
             }));
     }
 
@@ -201,6 +203,15 @@ public static class G9CEfCoreModelExtractor
             // current Dotmim path uses, so the device's stored representation does not change.
             columnType = G9ESyncColumnType.String;
         }
+        else if (overrides?.MergeDeclaration is not null && property.GetColumnType() is { } arrayType && arrayType.EndsWith("[]", StringComparison.Ordinal)
+                 && !G9CEfCoreTypeMap.TryMap(G9CEfCoreTypeMap.EffectiveClrType(property), out _))
+        {
+            // A merged array (ADR-0082) travels as its PostgreSQL text, '{a,b}', and is cast back on write - the shape an app declared by hand.
+            columnType = G9ESyncColumnType.String;
+            table.Add(columnName, columnType, table.IsNullable(columnName, property.IsNullable), overrides.ReadSql ?? $"{{row}}.\"{columnName}\"::text",
+                overrides.WriteSql ?? $"{{value}}::{arrayType}", overrides.IsReadOnly || IsStoreGenerated(property), overrides.MergeDeclaration);
+            return;
+        }
         else if (!G9CEfCoreTypeMap.TryMap(G9CEfCoreTypeMap.EffectiveClrType(property), out columnType))
         {
             table.Errors.Add(
@@ -213,7 +224,7 @@ public static class G9CEfCoreModelExtractor
         var readOnly = overrides?.IsReadOnly == true || IsStoreGenerated(property);
         var readSql = overrides?.ReadSql ?? (isSpatial ? $"{{row}}.\"{columnName}\"::text" : null);
         var writeSql = overrides?.WriteSql ?? (isSpatial ? "{value}::geometry" : null);
-        table.Add(columnName, columnType, table.IsNullable(columnName, property.IsNullable), readSql, writeSql, readOnly);
+        table.Add(columnName, columnType, table.IsNullable(columnName, property.IsNullable), readSql, writeSql, readOnly, overrides?.MergeDeclaration);
     }
 
     /// <summary>
@@ -274,7 +285,8 @@ public static class G9CEfCoreModelExtractor
 
         // Text on the wire (the device stores the document as TEXT, as Dotmim did); cast back to json/jsonb on write.
         table.Add(containerColumn, overrides?.TypeOverride ?? G9ESyncColumnType.String, table.IsNullable(containerColumn, fallback: true),
-            overrides?.ReadSql ?? $"{{row}}.\"{containerColumn}\"::text", overrides?.WriteSql ?? $"{{value}}::{storeType}", overrides?.IsReadOnly == true);
+            overrides?.ReadSql ?? $"{{row}}.\"{containerColumn}\"::text", overrides?.WriteSql ?? $"{{value}}::{storeType}", overrides?.IsReadOnly == true,
+            overrides?.MergeDeclaration);
     }
 
     /// <summary>

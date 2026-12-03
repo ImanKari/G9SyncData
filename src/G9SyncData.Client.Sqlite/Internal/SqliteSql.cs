@@ -91,6 +91,9 @@ internal static class SqliteSql
         CREATE TABLE IF NOT EXISTS g9_quarantine (
             tid INTEGER NOT NULL, pk TEXT NOT NULL, reason INTEGER NOT NULL, rule TEXT NULL, row_json TEXT NOT NULL,
             had_pending INTEGER NOT NULL, dirty_mask INTEGER NOT NULL, at_utc INTEGER NOT NULL, PRIMARY KEY (tid, pk)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS g9_merge_base (
+            tid INTEGER NOT NULL, pk TEXT NOT NULL, col INTEGER NOT NULL, value TEXT NULL, pushed TEXT NULL, pushed_batch INTEGER NULL,
+            PRIMARY KEY (tid, pk, col)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS g9_revoked (
             tid INTEGER NOT NULL, pk TEXT NOT NULL, disposition INTEGER NOT NULL, reason INTEGER NOT NULL, rule TEXT NULL, at_utc INTEGER NOT NULL,
             PRIMARY KEY (tid, pk)) WITHOUT ROWID;
@@ -161,7 +164,37 @@ internal static class SqliteSql
 
     public static string DropTriggers(G9CSyncClientTable table) =>
         $"DROP TRIGGER IF EXISTS {TriggerName(table, "ai")}; DROP TRIGGER IF EXISTS {TriggerName(table, "au")}; DROP TRIGGER IF EXISTS {TriggerName(table, "ad")}; " +
-        $"DROP TRIGGER IF EXISTS {TriggerName(table, "ci")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cu")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cd")};";
+        $"DROP TRIGGER IF EXISTS {TriggerName(table, "ci")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cu")}; DROP TRIGGER IF EXISTS {TriggerName(table, "cd")}; " +
+        $"DROP TRIGGER IF EXISTS {TriggerName(table, "mb")};";
+
+    /// <summary>
+    ///     The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server,
+    ///     the value it had - the server's - is kept in <c>g9_merge_base</c> (one row per key and column, in the edit's own transaction).
+    ///     A later edit of the same column finds its bit in <c>dirty_mask</c> and keeps the first. Rows the server never had
+    ///     (<c>server_ver</c> 0) have no base. Null when the table merges nothing. A push marks the bases it sends with
+    ///     <c>pushed_batch = -batch</c>; the first edit while that push is in flight keeps what it sent (<c>OLD</c>) in <c>pushed</c> and
+    ///     flips the sign, so only rows edited in flight carry a copy.
+    /// </summary>
+    public static string? CreateMergeBaseTrigger(G9CSyncClientTable table, long tid, IReadOnlyList<string> mergeColumns)
+    {
+        var columns = mergeColumns.Select(table.IndexOf).Where(i => i is >= 0 and < 63).Distinct().ToArray();
+        if (columns.Length == 0) return null;
+        var oldKey = KeyExpression(table, "OLD");
+        var tidLiteral = Literal(tid);
+        var body = new StringBuilder();
+        var changed = string.Join(" OR ", columns.Select(i => $"OLD.{Quote(table.Columns[i].Name)} IS NOT NEW.{Quote(table.Columns[i].Name)}"));
+        foreach (var i in columns)
+        {
+            var column = Quote(table.Columns[i].Name);
+            body.Append($"    INSERT OR REPLACE INTO g9_merge_base (tid, pk, col, value) SELECT {tidLiteral}, r.pk, {Literal(i)}, OLD.{column} FROM g9_rows AS r ")
+                .Append($"WHERE r.tid = {tidLiteral} AND r.pk = {oldKey} AND r.server_ver > 0 AND r.dirty <> 2 AND (r.dirty_mask & {Literal(1L << i)}) = 0 ")
+                .Append($"AND OLD.{column} IS NOT NEW.{column}; ")
+                .Append($"UPDATE g9_merge_base SET pushed = OLD.{column}, pushed_batch = -pushed_batch WHERE tid = {tidLiteral} AND pk = {oldKey} AND col = {Literal(i)} ")
+                .Append($"AND pushed_batch < 0 AND OLD.{column} IS NOT NEW.{column}; ");
+        }
+
+        return $"CREATE TRIGGER {TriggerName(table, "mb")} BEFORE UPDATE ON {Quote(table.LocalName)} WHEN {Applying} AND ({changed}) BEGIN {body}END;";
+    }
 
     /// <summary>
     ///     Command-mode triggers (ADR-0025), on EVERY table regardless of direction: a command may change a table the device cannot

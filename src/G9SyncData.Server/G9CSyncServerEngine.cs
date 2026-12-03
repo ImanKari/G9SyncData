@@ -157,7 +157,10 @@ public sealed partial class G9CSyncServerEngine
 
         var result = new G9DtHelloResult
         {
-            Epoch = _store.Epoch, ServerTimeUtc = DateTime.UtcNow, MaxPushRows = _options.MaxPushRows, MaxPushBytes = _options.MaxPushBytes
+            // A push frame carries one table and the device fills it up to this budget: never past what one decoded frame may be, or the
+            // push could never be read (a merged column's bases double its bytes, ADR-0082).
+            Epoch = _store.Epoch, ServerTimeUtc = DateTime.UtcNow, MaxPushRows = _options.MaxPushRows,
+            MaxPushBytes = Math.Min((long)_options.MaxPushBytes, _options.MaxDecodedFrameBytes)
         };
         if (request.ProtocolVersion != G9SyncProtocol.Version)
         {
@@ -1036,6 +1039,7 @@ public sealed partial class G9CSyncServerEngine
             negotiated.Columns.Add(new G9DtColumnModel { Name = column.Name, Type = column.Type, Nullable = column.Nullable });
             if (column.IsComputed) negotiated.ComputedColumns.Add(column.Name);
             if (column.IsReadOnly) negotiated.ReadOnlyColumns.Add(column.Name);
+            else if (column.Merge is not null) negotiated.MergeColumns.Add(column.Name);
         }
 
         negotiated.MissingColumns.AddRange(clientColumns.Keys);
@@ -1196,7 +1200,23 @@ public sealed partial class G9CSyncServerEngine
                 columns.Add(column);
             }
 
-            if (valid) shapes[requested.TableId] = new G9CPushTableShape(table, columns);
+            if (!valid) continue;
+            // Merge bases (ADR-0082): every named column must be a pushed column that declares a merge; otherwise the bases are ignored
+            // and the push is judged as before - a model changed between Hello and push must never fail it.
+            var merges = new List<G9CSyncServerColumn>(requested.MergeColumns.Count);
+            foreach (var name in requested.MergeColumns)
+            {
+                var column = columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (column?.Merge is null || merges.Contains(column))
+                {
+                    merges.Clear();
+                    break;
+                }
+
+                merges.Add(column);
+            }
+
+            shapes[requested.TableId] = new G9CPushTableShape(table, columns) { MergeColumns = merges };
         }
 
         return shapes;

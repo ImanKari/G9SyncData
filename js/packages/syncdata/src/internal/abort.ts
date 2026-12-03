@@ -141,8 +141,8 @@ export function yieldToEventLoop(): Promise<void> {
 
 /**
  * A long loop over a table's rows gives the event loop a turn every {@link HASH_SLICE_MS}: hashing a large farm's every
- * row in one go (377,674 trees and their pots, placements, grafts on AgriPad's «زیدون6») held the Lynx JS thread ~19 s —
- * no tap, no orb, the sync sheet opened that late (AgriPad TR-0124). The row work is unchanged; only its slicing is new.
+ * row in one go (377,674 trees and their pots, placements, grafts on the reference app's largest farm) held the Lynx JS thread ~19 s —
+ * no tap, no orb, the sync sheet opened that late (a field report from the reference app). The row work is unchanged; only its slicing is new.
  */
 export const HASH_SLICE_MS = 8;
 

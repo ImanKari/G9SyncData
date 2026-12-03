@@ -169,6 +169,16 @@ public sealed class G9CEfCoreEntityBuilder
         configure(builder);
         return this;
     }
+
+    /// <summary>
+    ///     A declared three-way merge for a JSON or array property (ADR-0082) - shorthand for <c>Property(name, p => p.Merge(merge))</c>. An
+    ///     array property (<c>uuid[]</c>, <c>text[]</c>) the type map cannot infer travels as its PostgreSQL text and is cast back on write.
+    /// </summary>
+    public G9CEfCoreEntityBuilder Property(string propertyName, G9CSyncMerge merge)
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        return Property(propertyName, p => p.Merge(merge));
+    }
 }
 
 /// <summary>Overrides for a single property.</summary>
@@ -178,6 +188,7 @@ public sealed class G9CEfCorePropertyBuilder
     internal string? ReadSql { get; private set; }
     internal string? WriteSql { get; private set; }
     internal bool IsReadOnly { get; private set; }
+    internal G9CSyncMerge? MergeDeclaration { get; private set; }
 
     /// <summary>Forces the wire type, for a store type the map cannot infer (jsonb, arrays, a custom converter).</summary>
     public G9CEfCorePropertyBuilder As(G9ESyncColumnType columnType)
@@ -206,6 +217,14 @@ public sealed class G9CEfCorePropertyBuilder
     public G9CEfCorePropertyBuilder ReadOnly()
     {
         IsReadOnly = true;
+        return this;
+    }
+
+    /// <summary>A declared three-way merge for this JSON or array column (ADR-0082); see <c>G9CSyncMerge</c>.</summary>
+    public G9CEfCorePropertyBuilder Merge(G9CSyncMerge merge)
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        MergeDeclaration = merge;
         return this;
     }
 }

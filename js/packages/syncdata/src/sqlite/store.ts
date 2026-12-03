@@ -58,7 +58,21 @@ import * as push from './push.js';
 import * as query from './query.js';
 import * as revocation from './revocation.js';
 import { describeSnapshotFiles, sweepOrphanSnapshotFiles } from './snapshotFiles.js';
-import { allColumnsMask, bit, columnDefinition, createCommandTriggers, createTable, createTriggers, dropTriggers, EPHEMERAL_SLOT, keyExpression, METADATA, modelHash, quote } from './sql.js';
+import {
+  allColumnsMask,
+  bit,
+  columnDefinition,
+  createCommandTriggers,
+  createMergeBaseTrigger,
+  createTable,
+  createTriggers,
+  dropTriggers,
+  EPHEMERAL_SLOT,
+  keyExpression,
+  METADATA,
+  modelHash,
+  quote,
+} from './sql.js';
 
 /** What exportPendingChanges managed to save (`G9CPendingExport`). */
 export interface G9PendingExport {
@@ -254,7 +268,8 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
       const has = (suffix: string): number => (triggerNames.has('g9_' + table.localName + '_' + suffix) ? 1 : 0);
       const triggerCount = has('ai') + has('au') + has('ad');
       const commandTriggerCount = has('ci') + has('cu') + has('cd');
-      if (existingHash !== hash || (captureWanted && triggerCount !== 3) || commandTriggerCount !== 3) {
+      const recreate = existingHash !== hash || (captureWanted && triggerCount !== 3) || commandTriggerCount !== 3;
+      if (recreate) {
         batch.add(dropTriggers(table));
         if (captureWanted) batch.add(createTriggers(table, tid));
         batch.add(createCommandTriggers(table, tid));
@@ -263,6 +278,12 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
           batch.add('UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1', { $m: allColumnsMask(table.columns.length), $t: tid });
         }
         batch.add('UPDATE g9_tables SET model_hash = $h WHERE tid = $t', { $h: hash, $t: tid });
+      }
+      // The merge-base trigger (ADR-0082) follows the merge columns the server announced; dropTriggers above removed it too.
+      const mergeTrigger = captureWanted && negotiated ? createMergeBaseTrigger(table, tid, negotiated.mergeColumns ?? []) : null;
+      if ((!recreate && has('mb') === 1) !== (mergeTrigger !== null)) {
+        batch.add('DROP TRIGGER IF EXISTS ' + quote('g9_' + table.localName + '_mb'));
+        if (mergeTrigger !== null) batch.add(mergeTrigger);
       }
       if (isNew && exists) {
         const localName = table.localName;
@@ -410,6 +431,13 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
             batch.add('DELETE FROM g9_rejections WHERE tid = $t', { $t: local.tid });
           } else if (local.negotiated && local.negotiated.direction === G9ESyncDirection.DownloadOnly) {
             batch.add(dropTriggers(local.model) + createTriggers(local.model, local.tid));
+            const mergeTrigger = createMergeBaseTrigger(local.model, local.tid, negotiated.mergeColumns ?? []);
+            if (mergeTrigger !== null) batch.add(mergeTrigger);
+          } else if (!sameNames(local.negotiated?.mergeColumns ?? [], negotiated.mergeColumns ?? [])) {
+            // The merge columns changed (ADR-0082): the merge-base trigger follows them.
+            batch.add('DROP TRIGGER IF EXISTS ' + quote('g9_' + local.model.localName + '_mb'));
+            const mergeTrigger = createMergeBaseTrigger(local.model, local.tid, negotiated.mergeColumns ?? []);
+            if (mergeTrigger !== null) batch.add(mergeTrigger);
           }
           updates.push({ local, negotiated, synced });
         }
@@ -870,3 +898,10 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
 /** Long values the store exposes for tests and tools. */
 export { G9Long };
+
+/** Two column lists name the same columns in the same order (case-insensitive, as SQLite names are). */
+function sameNames(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i]!.toLowerCase() !== b[i]!.toLowerCase()) return false;
+  return true;
+}

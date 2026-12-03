@@ -395,7 +395,7 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
   const dirtyTable = context.hasDirty(table.tid);
   const localName = table.model.localName;
   // Decoding a frame and building its statements is JavaScript work between two native flushes: give the event loop a turn
-  // when a slice runs long, so a large first download never holds the app's taps (AgriPad TR-0124).
+  // when a slice runs long, so a large first download never holds the app's taps (a field report from the reference app).
   const slice = createSlicer();
 
   while (reader.readRow()) {

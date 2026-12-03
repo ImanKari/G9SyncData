@@ -192,6 +192,8 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
             Exec(connection, transaction, "UPDATE g9_tables SET model_hash = $h WHERE tid = $t", ("$h", hash), ("$t", tid));
         }
 
+        SyncMergeBaseTrigger(connection, transaction, table, tid, captureWanted ? negotiated?.MergeColumns : null, rebuild: false);
+
         if (isNew && exists)
         {
             var adopted = Exec(connection, transaction,
@@ -207,6 +209,20 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
             Negotiated = negotiated,
             SyncedColumns = syncedJson is null ? [] : JsonSerializer.Deserialize(syncedJson, G9SyncClientJsonContext.Default.ListString) ?? []
         };
+    }
+
+    /// <summary>
+    ///     Keeps the merge-base trigger (ADR-0082) in step with the merge columns the server announced: created when there are any, dropped
+    ///     when there are none. <paramref name="rebuild" /> re-creates it even when one exists (the columns changed).
+    /// </summary>
+    private static void SyncMergeBaseTrigger(SqliteConnection connection, SqliteTransaction transaction, G9CSyncClientTable table, long tid,
+        IReadOnlyList<string>? mergeColumns, bool rebuild)
+    {
+        var sql = mergeColumns is null ? null : SqliteSql.CreateMergeBaseTrigger(table, tid, mergeColumns);
+        var exists = Scalar(connection, transaction, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = $n", ("$n", "g9_" + table.LocalName + "_mb")) is not null;
+        if (!rebuild && exists == (sql is not null)) return;
+        Exec(connection, transaction, "DROP TRIGGER IF EXISTS " + SqliteSql.TriggerName(table, "mb"));
+        if (sql is not null) Exec(connection, transaction, sql);
     }
 
     public async Task<Guid> GetClientIdAsync(CancellationToken cancellationToken)
@@ -315,6 +331,11 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                 else if (local.Negotiated?.Direction == G9ESyncDirection.DownloadOnly)
                 {
                     Exec(connection, transaction, SqliteSql.DropTriggers(local.Model) + SqliteSql.CreateTriggers(local.Model, local.Tid));
+                    SyncMergeBaseTrigger(connection, transaction, local.Model, local.Tid, negotiated.MergeColumns, rebuild: true);
+                }
+                else if (!(local.Negotiated?.MergeColumns ?? []).SequenceEqual(negotiated.MergeColumns, StringComparer.OrdinalIgnoreCase))
+                {
+                    SyncMergeBaseTrigger(connection, transaction, local.Model, local.Tid, negotiated.MergeColumns, rebuild: true);
                 }
 
                 updates.Add((local, negotiated, synced));

@@ -3,6 +3,7 @@ import { G9ESyncColumnType } from '../src/abstractions/enums.js';
 import { G9SyncClientModelBuilder } from '../src/client/model.js';
 import {
   createCommandTriggers,
+  createMergeBaseTrigger,
   createTable,
   createTriggers,
   dropTriggers,
@@ -70,6 +71,8 @@ describe('local schema (.NET golden)', () => {
       expect(createTriggers(table, v.tid)).toBe(v.createTriggers);
       expect(createCommandTriggers(table, v.tid)).toBe(v.createCommandTriggers);
       expect(dropTriggers(table)).toBe(v.dropTriggers);
+      const strings = table.columns.filter((c) => c.type === G9ESyncColumnType.String).map((c) => c.name);
+      expect(createMergeBaseTrigger(table, v.tid, strings)).toBe(v.createMergeBaseTrigger ?? null);
     });
   });
 
@@ -78,7 +81,7 @@ describe('local schema (.NET golden)', () => {
     const pot = model.tables[0]!;
     expect(splitSql(createTriggers(pot, 7))).toHaveLength(3);
     expect(splitSql(createCommandTriggers(pot, 7))).toHaveLength(3);
-    expect(splitSql(dropTriggers(pot))).toHaveLength(6);
+    expect(splitSql(dropTriggers(pot))).toHaveLength(7);
     expect(splitSql(METADATA)).toHaveLength(splitSql(METADATA).filter((s) => s.length > 0).length);
     expect(splitSql("SELECT 'a;b'; SELECT [x;y] FROM t; -- c;\nSELECT 1")).toEqual(["SELECT 'a;b'", 'SELECT [x;y] FROM t', '-- c;\nSELECT 1']);
   });

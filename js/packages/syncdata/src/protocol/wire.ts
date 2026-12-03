@@ -203,6 +203,7 @@ export function readNegotiatedTable(value: unknown): G9DtNegotiatedTable {
     columns: arr(v.columns).map(readColumn),
     computedColumns: strings(v.computedColumns),
     readOnlyColumns: strings(v.readOnlyColumns),
+    mergeColumns: strings(v.mergeColumns),
     missingColumns: strings(v.missingColumns),
     typeMismatchColumns: arr(v.typeMismatchColumns).map(readMismatch),
     direction: num(v.direction) as G9DtNegotiatedTable['direction'],

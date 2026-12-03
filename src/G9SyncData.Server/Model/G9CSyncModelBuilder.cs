@@ -242,6 +242,19 @@ public sealed class G9CSyncTableBuilder
             errors.Add($"Table '{logical}' has {physical} physical columns; the maximum is {G9CSyncModelBuilder.MaxPhysicalColumns}.");
         }
 
+        foreach (var column in _columns.Where(c => c.MergeDeclaration is not null))
+        {
+            if (column.Kind != G9ESyncColumnKind.Physical || column.IsReadOnlyDeclared || column.Type != G9ESyncColumnType.String)
+            {
+                errors.Add($"Table '{logical}' column '{column.Name}' declares a merge: only a writable String column (JSON or array text) can merge.");
+            }
+        }
+
+        if (_columns.Any(c => c.MergeDeclaration is not null) && _direction == G9ESyncDirection.DownloadOnly)
+        {
+            errors.Add($"Table '{logical}' is download-only: its merges would never run.");
+        }
+
         var rules = _conflictRules?.Build(logical, errors);
         if (rules is not null && _conflictPolicy == G9EConflictPolicy.Custom)
         {
@@ -260,6 +273,7 @@ public sealed class G9CSyncColumnBuilder
     private string? _readSql;
     private string? _writeSql;
     private bool _readOnly;
+    private G9CSyncMerge? _merge;
 
     internal G9CSyncColumnBuilder(string name, G9ESyncColumnType type, bool nullable, G9ESyncColumnKind kind, string? readSql)
     {
@@ -275,6 +289,8 @@ public sealed class G9CSyncColumnBuilder
     internal G9ESyncColumnType Type { get; }
     internal bool Nullable { get; }
     internal G9ESyncColumnKind Kind { get; }
+    internal G9CSyncMerge? MergeDeclaration => _merge;
+    internal bool IsReadOnlyDeclared => _readOnly;
 
     /// <summary>Read expression with <c>{row}</c>, e.g. <c>{row}."Location"::text</c> for a PostGIS geometry.</summary>
     public G9CSyncColumnBuilder ReadAs(string sql)
@@ -299,7 +315,18 @@ public sealed class G9CSyncColumnBuilder
         return this;
     }
 
-    internal G9CSyncServerColumn Build() => new(Name, Type, Nullable, Kind, _readSql, _writeSql, _readOnly);
+    /// <summary>
+    ///     A declared three-way merge for this JSON or array column (ADR-0082): a conflict on it is merged, not reported. Only for a writable
+    ///     String column.
+    /// </summary>
+    public G9CSyncColumnBuilder Merge(G9CSyncMerge merge)
+    {
+        ArgumentNullException.ThrowIfNull(merge);
+        _merge = merge;
+        return this;
+    }
+
+    internal G9CSyncServerColumn Build() => new(Name, Type, Nullable, Kind, _readSql, _writeSql, _readOnly, _merge);
 }
 
 /// <summary>Configures one subscription.</summary>

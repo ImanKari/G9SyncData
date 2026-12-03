@@ -2,9 +2,17 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
-## Unreleased (JS client)
+## Unreleased
 
-- **Long reconcile and apply loops give the event loop a turn** (bug, AgriPad TR-0124: opening a large farm — 377,674
+- **Declared merges of JSON and array columns** (ADR-0082, `server-merge.md`). A column declares `G9CSyncMerge.Set()`,
+  `ListByKey(key, fallbackKey)`, `MapByKey(key, min, max)` or `Object()`; when the office and a device change the same column of the
+  same row in one interval, the server merges per element (three-way: the device keeps and uploads the value it last had from the
+  server) instead of reporting `G9S-CON-COLUMNS`. Only overlapping rows pay; a failing merge falls back to today's conflict, never a
+  failed push. New wire members (optional both ways): `G9DtNegotiatedTable.MergeColumns`, `G9DtTableColumns.MergeColumns`, a base
+  `Upsert` section in push frames; device table `g9_merge_base` and trigger `g9_<table>_mb`; events 22015/22016. Both clients.
+- **Hello announces `MaxPushBytes` no larger than `MaxDecodedFrameBytes`** (bug): with the defaults (128 MiB / 64 MiB) a device
+  could fill one table's frame past what the server decodes, and that push could never be read.
+- **Long reconcile and apply loops give the event loop a turn** (JS client; bug, a field report from the reference app: opening a large farm — 377,674
   trees with their pots, placements and grafts — held the Lynx JS thread ~19 s while every member row was hashed for the
   reconcile digest; no tap, no orb, the sync sheet opened that late and every SQLite read looked 6 s slow because its
   answer waited for the thread). `computeDigest`, `readLocalEntries` / `readEntries`, the reconcile's server-row and

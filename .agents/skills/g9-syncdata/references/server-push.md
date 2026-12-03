@@ -17,7 +17,8 @@ One `READ COMMITTED` transaction per push:
    push, so a tree deleted with its placement is still in the farm when its delete is authorised (LES-0063).
    Then the staged sets apply in turn: **deletes child-first (reverse model order), then upserts parent-first (model
    order)** — Dotmim's order; it also lets a replaced row leave a partial unique index before its successor arrives. Each
-   set: validators → transformers → conflict policy against tracking versions/column versions → delete handlers → apply.
+   set: declared merges (ADR-0082, `server-merge.md`) → validators → transformers → conflict policy against tracking
+   versions/column versions → delete handlers → apply.
    A table can therefore report two `Accepted` entries in one result; both clients iterate them.
 4. Apply is set-based (delete → update of only dirty columns → insert), or row-by-row in device order for tables with extra
    unique indexes or `OrderedApply(true)`. When a statement fails, the staged set is **bisected under savepoints** until the

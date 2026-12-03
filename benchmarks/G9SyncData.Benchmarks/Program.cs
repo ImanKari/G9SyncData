@@ -45,6 +45,12 @@ if (args.Contains("--digest", StringComparer.Ordinal))
     return;
 }
 
+if (args.Contains("--merge", StringComparer.Ordinal))
+{
+    await MergeBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"), ReadIntArgument(args, "--repetitions", 15));
+    return;
+}
+
 if (args.Contains("--scopes", StringComparer.Ordinal))
 {
     await ScopeBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"));

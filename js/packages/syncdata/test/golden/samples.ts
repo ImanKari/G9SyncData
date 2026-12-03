@@ -47,7 +47,7 @@ export function pushRequest(): G9DtPushRequest {
     clientId,
     batchId: 77,
     subscriptions: [subscription()],
-    tables: [{ tableId: 3, columns: ['Code', 'Weight'] }],
+    tables: [{ tableId: 3, columns: ['Code', 'Weight', 'Notes'], mergeColumns: ['Notes'] }],
     commands: [{ commandId, sequence: 5, name: 'Pot.Move', version: 2, payload: '{"to":"r1"}', createdUtcMs: 1759667696789, touched: [{ tableId: 3, key: 'k1' }] }],
     heldTables: [{ tableId: 4, columns: ['Name'] }],
     frameVersion: 2,

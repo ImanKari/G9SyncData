@@ -5,7 +5,8 @@
 - Dirty, non-rejected rows of uploadable tables, ordered by `local_seq`, up to the batch's row limit AND byte budget
   (`BuildPushBatchAsync(tables, maxRows, maxBytes)`): each row's encoded size is estimated, the batch is the longest prefix that fits
   (`Truncated` when rows remain), and a row larger than the whole budget gets `rejected = 1` and a `G9S-REJ-TOO-LARGE` rejection
-  (`RejectedLocally`) instead of blocking the rows behind it (ADR-0037).
+  (`RejectedLocally`) instead of blocking the rows behind it (ADR-0037). A merge column's base counts in the row's size; the bases ride
+  in an `Upsert` section after the table's rows and are settled with the answer (ADR-0082, `server-merge.md`).
 - Local mask bits (model column order) are remapped to the negotiated column order; read-only and computed columns are
   never uploaded.
 - The first build of a batch stores `inflight_batch_id` / `inflight_max_seq`; rebuilding before the acknowledgement reuses

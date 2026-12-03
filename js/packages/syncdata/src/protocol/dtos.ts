@@ -133,6 +133,8 @@ export interface G9DtNegotiatedTable {
   columns: G9DtColumnModel[];
   computedColumns: string[];
   readOnlyColumns: string[];
+  /** Negotiated, writable columns the server merges (ADR-0082). Absent from an older server - then nothing is kept or sent. */
+  mergeColumns?: string[];
   missingColumns: string[];
   typeMismatchColumns: G9DtColumnTypeMismatch[];
   direction: G9ESyncDirection;
@@ -201,6 +203,11 @@ export interface G9DtHelloResult {
 export interface G9DtTableColumns {
   tableId: number;
   columns: string[];
+  /**
+   * Push only (ADR-0082): the merge columns whose BASE values ride in this table's `Upsert` sections of the push frames, in that section's
+   * column order (key, presence mask in the version field, one String per column). Absent from older clients.
+   */
+  mergeColumns?: string[];
 }
 
 export interface G9DtRowRef {

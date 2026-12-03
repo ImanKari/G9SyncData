@@ -13,8 +13,10 @@ public enum G9ESyncColumnKind : byte
 /// <summary>One synced column of a server table.</summary>
 public sealed class G9CSyncServerColumn
 {
-    internal G9CSyncServerColumn(string name, G9ESyncColumnType type, bool nullable, G9ESyncColumnKind kind, string? readSql, string? writeSql, bool readOnly)
+    internal G9CSyncServerColumn(string name, G9ESyncColumnType type, bool nullable, G9ESyncColumnKind kind, string? readSql, string? writeSql, bool readOnly,
+        G9CSyncMerge? merge = null)
     {
+        Merge = merge;
         Name = name;
         Type = type;
         Nullable = nullable;
@@ -37,6 +39,9 @@ public sealed class G9CSyncServerColumn
 
     /// <summary>SQL template converting an uploaded value; <c>{value}</c> is the staged value. Null casts to the column type.</summary>
     public string? WriteSql { get; }
+
+    /// <summary>The declared three-way merge of a JSON or array column (ADR-0082); null when a conflict on it is an ordinary conflict.</summary>
+    public G9CSyncMerge? Merge { get; }
 
     /// <summary>Index among the table's physical columns: the bit in change masks and the slot in column versions. -1 for computed columns.</summary>
     public int CaptureIndex { get; internal set; } = -1;
@@ -99,7 +104,14 @@ public sealed class G9CSyncServerTable
     /// <summary>Ordered conflict rules (A-05); null when the table uses its policy alone.</summary>
     public G9CConflictRules? ConflictRules { get; internal init; }
 
-    public bool TracksColumnVersions => ConflictPolicy == G9EConflictPolicy.ColumnMerge || ConflictRules is { Rules.Count: > 0 };
+    /// <summary>
+    ///     Per-column versions are kept for column merge, for conflict rules and for declared merges (ADR-0082): a merge runs only for a column
+    ///     the server really changed since the device's base version.
+    /// </summary>
+    public bool TracksColumnVersions => ConflictPolicy == G9EConflictPolicy.ColumnMerge || ConflictRules is { Rules.Count: > 0 } || HasMerges;
+
+    /// <summary>True when a column declares a merge (ADR-0082).</summary>
+    public bool HasMerges => PhysicalColumns.Any(c => c.Merge is not null);
     public bool AcceptsUploads => Direction != G9ESyncDirection.DownloadOnly;
 
     public G9CSyncServerColumn? FindColumn(string name) => _byName.GetValueOrDefault(name);

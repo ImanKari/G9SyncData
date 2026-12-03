@@ -36,7 +36,7 @@ and a pull token records the layout chosen at planning. Clients send push frames
 
 | Op | Row layout | Writer call |
 |---|---|---|
-| `Upsert` (1) | key · version varint · null bitmap · values | `BeginRow` + `Write*` + `EndRow` |
+| `Upsert` (1) | key · version varint · null bitmap · values; in a PUSH frame, after the table's `Push` section: merge bases, the version field a presence mask (ADR-0082) | `BeginRow` + `Write*` + `EndRow` |
 | `Tombstone` (2) | key · version varint | `AddKey` |
 | `MoveOut` (3) | key · version varint | `AddKey` |
 | `KeyVersions` (4) | key · version varint · row hash i64 LE | `AddKeyVersion` |

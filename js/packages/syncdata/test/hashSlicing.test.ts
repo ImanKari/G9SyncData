@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createSlicer, HASH_SLICE_MS } from '../src/internal/abort.js';
 
-// AgriPad TR-0124: hashing a large farm's every row held the Lynx JS thread ~19 s. The reconcile loops now give the event
+// A field report from the reference app: hashing a large farm's every row held the Lynx JS thread ~19 s. The reconcile loops now give the event
 // loop a turn once a slice has run past its budget, checked every 256 rows.
 describe('createSlicer', () => {
   it('never pauses inside the budget, and only on a 256th row', () => {

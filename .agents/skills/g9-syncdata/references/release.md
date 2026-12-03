@@ -79,7 +79,8 @@ earlier release may be protected from deletion; clone into a new short path inst
 6. `npm run pack:all` in `js/`, then `npm publish artifacts/npm/<tgz> --access public` with a temporary `--userconfig`.
    ⛔ `npm ci` in a fresh clone can fail on a dependency the registry withdrew (1.5.22: `url-parse-1.5.11.tgz` 404): pack in
    the working copy where `npm run verify` just passed, with `git status` clean at the release commit - the tarballs hold
-   the built `dist/` only, so they are the same bytes. Fix the lockfile in the next change.
+   the built `dist/` only, so they are the same bytes. Fix the lockfile in the SAME change (1.5.24 pinned `url-parse` 1.5.10,
+   the registry's latest; the withdrawn 1.5.11 had the same integrity). ⛔ A failed `npm ci` has already deleted `node_modules`.
 7. A consumer behind a private feed (a Nexus group proxying nuget.org): push the signed copies nuget.org serves to the
    feed's HOSTED repository, then pin. A hosted package is listed at once; through the nuget.org proxy it took hours (the
    proxy caches the version list).

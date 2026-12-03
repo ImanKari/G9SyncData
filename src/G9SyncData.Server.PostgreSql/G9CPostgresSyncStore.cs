@@ -317,6 +317,20 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
                 errors.Add($"{table.LogicalName}.{db.DbName}: {db.TypeName} cannot be written from {column.Type}; declare WriteAs(\"{{value}}::{db.DbType}\") or mark the column ReadOnly().");
             }
 
+            if (column.Merge is { } merge)
+            {
+                // ADR-0082: a merge reads the column as jsonb (or, for a Set over a PostgreSQL array, through to_jsonb).
+                var isArray = db.DbType.EndsWith("[]", StringComparison.Ordinal);
+                if (isArray && merge.Kind != G9ESyncMergeKind.Set)
+                {
+                    errors.Add($"{table.LogicalName}.{db.DbName}: {db.DbType} is an array; only G9CSyncMerge.Set() merges an array column.");
+                }
+                else if (!isArray && db.TypeName is not ("json" or "jsonb" or "text" or "varchar" or "bpchar"))
+                {
+                    errors.Add($"{table.LogicalName}.{db.DbName}: {db.DbType} cannot merge; a merge column is json, jsonb, text holding JSON, or an array.");
+                }
+            }
+
             var staging = PgTypes.Staging(column.Type, db.TypeName);
             bound[column.Name] = new PgBoundColumn
             {

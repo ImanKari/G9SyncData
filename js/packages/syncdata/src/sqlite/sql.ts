@@ -118,6 +118,9 @@ CREATE INDEX IF NOT EXISTS g9_command_rows_row ON g9_command_rows (tid, pk);
 CREATE TABLE IF NOT EXISTS g9_quarantine (
     tid INTEGER NOT NULL, pk TEXT NOT NULL, reason INTEGER NOT NULL, rule TEXT NULL, row_json TEXT NOT NULL,
     had_pending INTEGER NOT NULL, dirty_mask INTEGER NOT NULL, at_utc INTEGER NOT NULL, PRIMARY KEY (tid, pk)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS g9_merge_base (
+    tid INTEGER NOT NULL, pk TEXT NOT NULL, col INTEGER NOT NULL, value TEXT NULL, pushed TEXT NULL, pushed_batch INTEGER NULL,
+    PRIMARY KEY (tid, pk, col)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_revoked (
     tid INTEGER NOT NULL, pk TEXT NOT NULL, disposition INTEGER NOT NULL, reason INTEGER NOT NULL, rule TEXT NULL, at_utc INTEGER NOT NULL,
     PRIMARY KEY (tid, pk)) WITHOUT ROWID;`;
@@ -209,8 +212,40 @@ export function triggerName(table: G9SyncClientTable, suffix: string): string {
 export function dropTriggers(table: G9SyncClientTable): string {
   return (
     `DROP TRIGGER IF EXISTS ${triggerName(table, 'ai')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'au')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'ad')}; ` +
-    `DROP TRIGGER IF EXISTS ${triggerName(table, 'ci')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cu')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cd')};`
+    `DROP TRIGGER IF EXISTS ${triggerName(table, 'ci')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cu')}; DROP TRIGGER IF EXISTS ${triggerName(table, 'cd')}; ` +
+    `DROP TRIGGER IF EXISTS ${triggerName(table, 'mb')};`
   );
+}
+
+/**
+ * The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server, the
+ * value it had - the server's - is kept in `g9_merge_base` (one row per key and column, in the edit's own transaction). A later edit of
+ * the same column finds its bit in `dirty_mask` and keeps the first. Rows the server never had (`server_ver` 0) have no base. Null when
+ * the table merges nothing. A push marks the bases it sends with `pushed_batch = -batch`; the first edit while that push is in flight
+ * keeps what it sent (`OLD`) in `pushed` and flips the sign, so only rows edited in flight carry a copy. The C# twin:
+ * `SqliteSql.CreateMergeBaseTrigger`, the same text.
+ */
+export function createMergeBaseTrigger(table: G9SyncClientTable, tid: number, mergeColumns: readonly string[]): string | null {
+  const columns: number[] = [];
+  for (const name of mergeColumns) {
+    const index = table.columns.findIndex((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (index >= 0 && index < 63 && columns.indexOf(index) < 0) columns.push(index);
+  }
+  if (columns.length === 0) return null;
+  const oldKey = keyExpression(table, 'OLD');
+  const tidLiteral = literal(tid);
+  const changed = columns.map((i) => `OLD.${quote(table.columns[i]!.name)} IS NOT NEW.${quote(table.columns[i]!.name)}`).join(' OR ');
+  let body = '';
+  for (const i of columns) {
+    const column = quote(table.columns[i]!.name);
+    body +=
+      `    INSERT OR REPLACE INTO g9_merge_base (tid, pk, col, value) SELECT ${tidLiteral}, r.pk, ${literal(i)}, OLD.${column} FROM g9_rows AS r ` +
+      `WHERE r.tid = ${tidLiteral} AND r.pk = ${oldKey} AND r.server_ver > 0 AND r.dirty <> 2 AND (r.dirty_mask & ${literal(G9Long.ONE.shiftLeft(i))}) = 0 ` +
+      `AND OLD.${column} IS NOT NEW.${column}; ` +
+      `UPDATE g9_merge_base SET pushed = OLD.${column}, pushed_batch = -pushed_batch WHERE tid = ${tidLiteral} AND pk = ${oldKey} AND col = ${literal(i)} ` +
+      `AND pushed_batch < 0 AND OLD.${column} IS NOT NEW.${column}; `;
+  }
+  return `CREATE TRIGGER ${triggerName(table, 'mb')} BEFORE UPDATE ON ${quote(table.localName)} WHEN ${APPLYING} AND (${changed}) BEGIN ${body}END;`;
 }
 
 /** Command-mode triggers (ADR-0025), on every table regardless of direction. */

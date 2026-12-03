@@ -179,7 +179,7 @@ internal static class JsGoldenSamples
         ClientId = ClientId,
         BatchId = 77,
         Subscriptions = [Subscription()],
-        Tables = [new G9DtTableColumns { TableId = 3, Columns = ["Code", "Weight"] }],
+        Tables = [new G9DtTableColumns { TableId = 3, Columns = ["Code", "Weight", "Notes"], MergeColumns = ["Notes"] }],
         Commands =
         [
             new G9DtCommand

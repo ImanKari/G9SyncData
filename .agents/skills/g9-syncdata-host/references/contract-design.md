@@ -40,6 +40,9 @@ real fleet parked uploads or silent drift once. The library side of each mechani
 - Server-computed values the ORM does not map travel as a computed column (read on every pull, never uploaded, in the
   reconcile hash) — e.g. a junction table with a composite key flattened into one id-list column.
 - Text the server reads as JSON gets the server's empty form (NULL), never `""`.
+- A JSON list or array both the office and devices edit (a checklist, assignees, per-user views) declares a merge
+  (`.Property("CheckList", G9CSyncMerge.ListByKey("Id", "Title"))`, `Set()`, `MapByKey(...)`, `Object()`; 1.5.24): give list items a
+  stable id - an item's key must never change. Library side: `g9-syncdata` `server-merge.md`.
 
 ## Subscriptions and parameters
 

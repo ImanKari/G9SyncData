@@ -231,6 +231,28 @@ public sealed class EfCoreModelExtractorTests
     }
 
     [Fact]
+    public void A_merged_array_property_travels_as_text_and_is_cast_back_on_write()
+    {
+        // ADR-0082: an array the column map cannot carry becomes text when it declares a merge, like a spatial column.
+        var model = BuildModel(ef => ef.Entity<Ridge>(e => e.Exclude("InternalNote").Property("Sensors", G9CSyncMerge.Set())));
+        var sensors = model.Tables.Single(t => t.LogicalName == "Operation.Ridge").FindColumn("Sensors");
+
+        Assert.NotNull(sensors);
+        Assert.Equal(G9ESyncColumnType.String, sensors!.Type);
+        Assert.Equal(G9ESyncMergeKind.Set, sensors.Merge!.Kind);
+        Assert.Equal("{row}.\"Sensors\"::text", sensors.ReadSql);
+        Assert.Equal("{value}::integer[]", sensors.WriteSql);
+    }
+
+    [Fact]
+    public void A_merge_declared_on_a_json_property_reaches_the_column()
+    {
+        var model = BuildModel(ef => ef.Entity<Ridge>(e => e.Exclude("Sensors").Property("Title", p => p.Merge(G9CSyncMerge.Object(wholeValue: true)))));
+        var title = model.Tables.Single(t => t.LogicalName == "Operation.Ridge").FindColumn("Title");
+        Assert.Equal(G9ESyncMergeKind.WholeValue, title!.Merge!.Kind);
+    }
+
+    [Fact]
     public void An_explicit_type_override_rescues_an_unmappable_property()
     {
         var model = BuildModel(ef => ef.Entity<Ridge>(e => e

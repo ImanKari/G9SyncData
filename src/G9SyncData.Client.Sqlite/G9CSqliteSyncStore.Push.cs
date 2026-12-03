@@ -94,6 +94,11 @@ public sealed partial class G9CSqliteSyncStore
             var budgetUsed = 0L;
             var truncated = false;
             var tooLarge = new List<(long Tid, string Key, long Bytes)>();
+            // Merge bases (ADR-0082): one prepared read of g9_merge_base, used only for rows that changed a merge column.
+            using var readBases = Command(connection, transaction, "SELECT col, value FROM g9_merge_base WHERE tid = $t AND pk = $pk");
+            readBases.Parameters.Add("$t", SqliteType.Integer);
+            readBases.Parameters.Add("$pk", SqliteType.Text);
+            var pushedBases = new List<(long Tid, string Key, int Local)>();
             var malformed = new List<(long Tid, string Key, string Column, string Problem)>();
             try
             {
@@ -102,7 +107,7 @@ public sealed partial class G9CSqliteSyncStore
                     var (table, negotiated, columns) = uploadable[row.Tid];
                     if (!sections.TryGetValue(row.Tid, out var section))
                     {
-                        section = new PushSection(table, negotiated, columns, new G9CRowBatchWriter(), Command(connection, transaction,
+                        section = new PushSection(table, negotiated, columns, MergeIndexes(negotiated, columns), new G9CRowBatchWriter(), Command(connection, transaction,
                             columns.Count == 0
                                 ? $"SELECT 1 FROM {table.Quoted} WHERE {table.KeyQuoted} = $k"
                                 : $"SELECT {string.Join(", ", columns.Select(c => SqliteSql.Quote(c.Name)))} FROM {table.Quoted} WHERE {table.KeyQuoted} = $k"));
@@ -151,6 +156,8 @@ public sealed partial class G9CSqliteSyncStore
 
                     var rowBytes = RowOverhead + Encoding.UTF8.GetByteCount(row.Key);
                     for (var j = 0; j < columns.Count; j++) rowBytes += EstimateEncodedBytes(reader, j, columns[j].Type);
+                    var baseRow = ReadMergeBases(readBases, section, row.Tid, row.Key, row.Mask);
+                    if (baseRow is not null) rowBytes += RowOverhead + baseRow.Value.Values.Sum(v => 5L + (v is null ? 0 : Encoding.UTF8.GetByteCount(v)));
                     if (rowBytes > maxBytes)
                     {
                         // Can never fit, whatever else the batch carries: reject it here so it does not block every later push.
@@ -174,6 +181,15 @@ public sealed partial class G9CSqliteSyncStore
                     for (var j = 0; j < columns.Count; j++) WriteLocalValue(section.Writer, reader, j, columns[j].Type);
                     section.Writer.EndRow();
                     section.Rows++;
+                    if (baseRow is not null)
+                    {
+                        section.Bases.Add((row.Key, baseRow.Value.Mask, baseRow.Value.Values));
+                        // The bases this push sends, marked once the batch has its id (ADR-0082).
+                        for (var m = 0; m < section.Merges.Count; m++)
+                        {
+                            if ((baseRow.Value.Mask & (1L << m)) != 0) pushedBases.Add((row.Tid, row.Key, section.Merges[m].Local));
+                        }
+                    }
                     (included, includedMaxSequence, budgetUsed) = (included + 1, row.Seq, budgetUsed + rowBytes);
                 }
 
@@ -210,8 +226,25 @@ public sealed partial class G9CSqliteSyncStore
                 foreach (var section in sections.Values.Where(section => section.Rows > 0))
                 {
                     section.Writer.EndSection();
+                    var used = new G9DtTableColumns { TableId = section.Negotiated.TableId, Columns = section.Columns.Select(c => c.Name).ToList() };
+                    if (section.Bases.Count > 0)
+                    {
+                        // The bases ride in an Upsert section of the same frame: key, presence mask (the version field), one String per merge column.
+                        section.Writer.BeginSection(G9ERowBatchOp.Upsert, section.Negotiated.TableId, section.Table.Model.KeyType,
+                            Enumerable.Repeat(G9ESyncColumnType.String, section.Merges.Count).ToArray());
+                        foreach (var (key, mask, values) in section.Bases)
+                        {
+                            section.Writer.BeginRow(key, mask);
+                            foreach (var value in values) section.Writer.WriteString(value);
+                            section.Writer.EndRow();
+                        }
+
+                        section.Writer.EndSection();
+                        used.MergeColumns = section.Merges.Select(m => section.Columns[m.J].Name).ToList();
+                    }
+
                     frames.Add(section.Writer.ToFrame());
-                    usedTables.Add(new G9DtTableColumns { TableId = section.Negotiated.TableId, Columns = section.Columns.Select(c => c.Name).ToList() });
+                    usedTables.Add(used);
                 }
 
                 long batchId;
@@ -233,6 +266,24 @@ public sealed partial class G9CSqliteSyncStore
                 foreach (var item in commands)
                 {
                     Exec(connection, transaction, "UPDATE g9_commands SET batch_id = $b WHERE command_id = $id", ("$b", batchId), ("$id", item.CommandId.ToString("D")));
+                }
+
+                if (pushedBases.Count > 0)
+                {
+                    // One statement marks every base this push sends (pushed_batch = -batch); the merge-base trigger keeps the sent value of a
+                    // row edited while the push is in flight (ADR-0082). The TypeScript twin's text.
+                    var marked = new StringBuilder("[");
+                    foreach (var (tid, key, local) in pushedBases)
+                    {
+                        if (marked.Length > 1) marked.Append(',');
+                        marked.Append('[').Append(tid.ToString(CultureInfo.InvariantCulture)).Append(',').Append(JsonString(key)).Append(',')
+                            .Append(local.ToString(CultureInfo.InvariantCulture)).Append(']');
+                    }
+
+                    Exec(connection, transaction,
+                        "UPDATE g9_merge_base SET pushed = NULL, pushed_batch = -$b WHERE (tid, pk, col) IN " +
+                        "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each($rows))",
+                        ("$b", batchId), ("$rows", marked.Append(']').ToString()));
                 }
 
                 transaction.Commit();
@@ -529,8 +580,105 @@ public sealed partial class G9CSqliteSyncStore
         _ => null
     };
 
+    /// <summary>
+    ///     The merge bases after an answer (ADR-0082). A row the server ACCEPTED but the device edited again meanwhile keeps a base - the
+    ///     value this push sent, since its next edit was made on that - and every base whose column is no longer pending goes. Two
+    ///     statements and a small read; nothing else touches the table.
+    /// </summary>
+    private void SettleMergeBases(SqliteConnection connection, SqliteTransaction transaction, G9CPushBatch batch, G9DtPushResult result)
+    {
+        var sent = new List<(long Tid, string Key)>();
+        if (batch.Tables.Any(t => t.MergeColumns.Count > 0))
+        using (var command = Command(connection, transaction, "SELECT DISTINCT tid, pk FROM g9_merge_base WHERE pushed_batch = $b"))
+        {
+            command.Parameters.AddWithValue("$b", batch.BatchId);
+            using var reader = command.ExecuteReader();
+            while (reader.Read()) sent.Add((reader.GetInt64(0), reader.GetString(1)));
+        }
+
+        if (sent.Count > 0)
+        {
+            var accepted = new HashSet<(long, string)>();
+            foreach (var rows in result.Accepted)
+            {
+                if (!_byServerId.TryGetValue(rows.TableId, out var table)) continue;
+                foreach (var key in rows.Keys) accepted.Add((table.Tid, key));
+            }
+
+            foreach (var refused in result.Rejections.Select(r => (r.TableId, r.Key)).Concat(result.Conflicts.Select(c => (c.TableId, c.Key))))
+            {
+                if (_byServerId.TryGetValue(refused.TableId, out var table)) accepted.Remove((table.Tid, refused.Key));
+            }
+
+            var keep = sent.Where(accepted.Contains).ToList();
+            if (keep.Count > 0)
+            {
+                // One statement for every accepted row (the TypeScript twin's text): the keys as a JSON array of [tid, pk].
+                var rows = new StringBuilder("[");
+                foreach (var (tid, key) in keep)
+                {
+                    if (rows.Length > 1) rows.Append(',');
+                    rows.Append('[').Append(tid.ToString(CultureInfo.InvariantCulture)).Append(',').Append(JsonString(key)).Append(']');
+                }
+
+                Exec(connection, transaction,
+                    "UPDATE g9_merge_base SET value = pushed WHERE pushed_batch = $b AND (tid, pk) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each($rows))",
+                    ("$b", batch.BatchId), ("$rows", rows.Append(']').ToString()));
+            }
+        }
+
+        Exec(connection, transaction,
+            "DELETE FROM g9_merge_base WHERE NOT EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_merge_base.tid AND r.pk = g9_merge_base.pk " +
+            "AND r.dirty = 1 AND ((r.dirty_mask >> g9_merge_base.col) & 1) = 1); " +
+            "UPDATE g9_merge_base SET pushed = NULL, pushed_batch = NULL WHERE pushed_batch IS NOT NULL");
+    }
+
+    /// <summary>A JSON string literal (quoted, escaped) for a key in a <c>json_each</c> argument.</summary>
+    private static string JsonString(string value) => "\"" + System.Text.Json.JsonEncodedText.Encode(value).Value + "\"";
+
     /// <summary>A conflict the device lost, with its row as it was sent.</summary>
     private sealed record LostConflict(LocalTable Table, string Key, string Code, long Dirty, long LostMask, long Subs, long Version, Dictionary<string, object?> Values);
+
+    /// <summary>The pushed columns the server merges (ADR-0082), String columns only: index in the push columns and local model index.</summary>
+    private static List<(int J, int Local)> MergeIndexes(G9DtNegotiatedTable negotiated, List<(string Name, G9ESyncColumnType Type, int Local)> columns)
+    {
+        var merges = new List<(int J, int Local)>();
+        if (negotiated.MergeColumns.Count == 0) return merges;
+        for (var j = 0; j < columns.Count && merges.Count < 62; j++)
+        {
+            if (columns[j].Type == G9ESyncColumnType.String && columns[j].Local < 63 &&
+                negotiated.MergeColumns.Contains(columns[j].Name, StringComparer.OrdinalIgnoreCase))
+            {
+                merges.Add((j, columns[j].Local));
+            }
+        }
+
+        return merges;
+    }
+
+    /// <summary>
+    ///     The bases this row uploads (ADR-0082): for every merge column it changed and has a base of, the value it had from the server.
+    ///     Null when there are none - the common case, which reads nothing.
+    /// </summary>
+    private static (long Mask, string?[] Values)? ReadMergeBases(SqliteCommand readBases, PushSection section, long tid, string key, long dirtyMask)
+    {
+        if (section.Merges.Count == 0 || !section.Merges.Any(m => (dirtyMask & (1L << m.Local)) != 0)) return null;
+        readBases.Parameters["$t"].Value = tid;
+        readBases.Parameters["$pk"].Value = key;
+        var mask = 0L;
+        var values = new string?[section.Merges.Count];
+        using var reader = readBases.ExecuteReader();
+        while (reader.Read())
+        {
+            var local = (int)reader.GetInt64(0);
+            var index = section.Merges.FindIndex(m => m.Local == local);
+            if (index < 0 || (dirtyMask & (1L << local)) == 0) continue;
+            mask |= 1L << index;
+            values[index] = reader.IsDBNull(1) ? null : reader.GetValue(1)?.ToString();
+        }
+
+        return mask == 0 ? null : (mask, values);
+    }
 
     /// <summary>A conservative upper bound of one value's encoded size in a push frame (before compression).</summary>
     private static long EstimateEncodedBytes(SqliteDataReader reader, int ordinal, G9ESyncColumnType type)
@@ -547,9 +695,15 @@ public sealed partial class G9CSqliteSyncStore
 
     /// <summary>One table's part of a push batch being built.</summary>
     private sealed class PushSection(LocalTable table, G9DtNegotiatedTable negotiated, List<(string Name, G9ESyncColumnType Type, int Local)> columns,
-        G9CRowBatchWriter writer, SqliteCommand select) : IDisposable
+        List<(int J, int Local)> merges, G9CRowBatchWriter writer, SqliteCommand select) : IDisposable
     {
         public LocalTable Table { get; } = table;
+
+        /// <summary>The pushed merge columns (ADR-0082): index in <see cref="Columns" /> and local model index, in base-section order.</summary>
+        public List<(int J, int Local)> Merges { get; } = merges;
+
+        /// <summary>The base rows of this section: key, presence mask, one value per merge column.</summary>
+        public List<(string Key, long Mask, string?[] Values)> Bases { get; } = [];
         public G9DtNegotiatedTable Negotiated { get; } = negotiated;
         public List<(string Name, G9ESyncColumnType Type, int Local)> Columns { get; } = columns;
         public G9CRowBatchWriter Writer { get; } = writer;
@@ -636,6 +790,7 @@ public sealed partial class G9CSqliteSyncStore
             context.Report.Conflicts = result.Conflicts.Count;
             foreach (var frame in result.CanonicalFrames) ApplyFrame(context, frame, subscriptionKey: null);
             KeepLostConflicts(context, lost);
+            SettleMergeBases(connection, transaction, batch, result);
 
             EndApply(context);
             Exec(connection, transaction, "DELETE FROM g9_meta WHERE key IN ('inflight_batch_id', 'inflight_max_seq')");

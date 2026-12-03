@@ -8,6 +8,13 @@ public sealed class G9DtTableColumns
 {
     public int TableId { get; set; }
     public List<string> Columns { get; set; } = [];
+
+    /// <summary>
+    ///     Push only (ADR-0082): the merge columns whose BASE values ride in this table's <c>Upsert</c> sections of the push frames, in that
+    ///     section's column order. Each base row is the device's key, a presence mask in the version field (bit i = a base for
+    ///     <c>MergeColumns[i]</c>) and the values. Empty from older clients and for tables without declared merges.
+    /// </summary>
+    public List<string> MergeColumns { get; set; } = [];
 }
 
 public sealed class G9DtPushRequest

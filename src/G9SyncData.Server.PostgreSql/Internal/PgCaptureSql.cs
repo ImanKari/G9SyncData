@@ -89,6 +89,75 @@ internal static class PgCaptureSql
                         ELSE coalesce(bit_or(CASE WHEN old[i] IS DISTINCT FROM new[i] THEN (1::bigint << (i - 1)) ELSE 0::bigint END), 0::bigint) END
             FROM generate_series(1, coalesce(array_length(new, 1), 0)) AS i
             $g9$;
+        CREATE OR REPLACE FUNCTION {{schema}}.merge_entry(sv jsonb, cv jsonb, client_newer boolean, mins text[], maxs text[])
+            RETURNS jsonb LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $g9$
+            SELECT CASE WHEN jsonb_typeof(sv) = 'object' AND jsonb_typeof(cv) = 'object' THEN
+                        (CASE WHEN client_newer THEN sv || cv ELSE cv || sv END)
+                        || coalesce((SELECT jsonb_object_agg(m.f, m.x) FROM (SELECT f, least(nullif(sv -> f, 'null'::jsonb), nullif(cv -> f, 'null'::jsonb)) AS x
+                                                                           FROM unnest(mins) AS f) m WHERE m.x IS NOT NULL), '{}'::jsonb)
+                        || coalesce((SELECT jsonb_object_agg(m.f, m.x) FROM (SELECT f, greatest(nullif(sv -> f, 'null'::jsonb), nullif(cv -> f, 'null'::jsonb)) AS x
+                                                                           FROM unnest(maxs) AS f) m WHERE m.x IS NOT NULL), '{}'::jsonb)
+                   WHEN client_newer THEN cv ELSE sv END
+            $g9$;
+        CREATE OR REPLACE FUNCTION {{schema}}.merge_list(b jsonb, s jsonb, c jsonb, mode smallint, key_path text[], fallback text[],
+                                                     client_newer boolean, mins text[], maxs text[])
+            RETURNS jsonb LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $g9$
+            WITH e AS MATERIALIZED (
+                     SELECT x.side, x.v, x.o, CASE WHEN mode = 1 THEN x.kb ELSE x.kb || '#' || x.n END AS k
+                       FROM (SELECT y.*, row_number() OVER (PARTITION BY y.side, y.kb ORDER BY y.o) AS n
+                               FROM (SELECT a.side, el.v, el.o,
+                                            (CASE WHEN mode = 1 THEN el.v::text
+                                                  ELSE coalesce('k' || CASE WHEN jsonb_typeof(el.v) = 'object' THEN el.v #>> key_path END,
+                                                                'f' || CASE WHEN jsonb_typeof(el.v) = 'object' THEN el.v #>> fallback END,
+                                                                'c' || el.v::text) END) COLLATE "C" AS kb
+                                       FROM (VALUES (0, b), (1, s), (2, c)) AS a(side, arr)
+                                      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.arr) = 'array' THEN a.arr ELSE '[]'::jsonb END)
+                                            WITH ORDINALITY AS el(v, o)) AS y) AS x
+                      WHERE mode <> 1 OR x.n = 1),
+                 m AS MATERIALIZED (
+                     SELECT bo, so, co, CASE WHEN cv IS NOT DISTINCT FROM bv THEN sv
+                                             WHEN sv IS NOT DISTINCT FROM bv THEN cv
+                                             WHEN cv IS NOT DISTINCT FROM sv THEN sv
+                                             WHEN cv IS NOT NULL AND sv IS NOT NULL AND (mins IS NOT NULL OR maxs IS NOT NULL)
+                                                 THEN {{schema}}.merge_entry(sv, cv, client_newer, mins, maxs)
+                                             WHEN client_newer THEN cv ELSE sv END AS v
+                       FROM (SELECT k, v AS bv, o AS bo FROM e WHERE side = 0) AS bi
+                       FULL JOIN (SELECT k, v AS sv, o AS so FROM e WHERE side = 1) AS si USING (k)
+                       FULL JOIN (SELECT k, v AS cv, o AS co FROM e WHERE side = 2) AS ci USING (k)),
+                 d AS MATERIALIZED (SELECT coalesce(bool_and(so IS NOT DISTINCT FROM bo), true) AS client_order FROM m)
+            SELECT CASE WHEN coalesce(jsonb_typeof(b), 'null') NOT IN ('array', 'null') OR coalesce(jsonb_typeof(s), 'null') NOT IN ('array', 'null')
+                          OR coalesce(jsonb_typeof(c), 'null') NOT IN ('array', 'null') THEN NULL
+                        ELSE coalesce((SELECT jsonb_agg(m.v ORDER BY CASE WHEN d.client_order THEN coalesce(m.co, 1000000000 + m.so) ELSE coalesce(m.so, 1000000000 + m.co) END)
+                                         FROM m CROSS JOIN d WHERE m.v IS NOT NULL),
+                                      CASE WHEN coalesce(jsonb_typeof(CASE WHEN s IS NOT DISTINCT FROM b THEN c ELSE s END), 'null') = 'null' THEN 'null'::jsonb ELSE '[]'::jsonb END) END
+            $g9$;
+        CREATE OR REPLACE FUNCTION {{schema}}.merge_object(b jsonb, s jsonb, c jsonb, whole boolean, client_newer boolean)
+            RETURNS jsonb LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $g9$
+            SELECT CASE
+                WHEN whole THEN CASE WHEN c IS NOT DISTINCT FROM b OR c IS NOT DISTINCT FROM s THEN coalesce(s, 'null'::jsonb)
+                                     WHEN s IS NOT DISTINCT FROM b THEN coalesce(c, 'null'::jsonb)
+                                     WHEN client_newer THEN coalesce(c, 'null'::jsonb) ELSE coalesce(s, 'null'::jsonb) END
+                WHEN coalesce(jsonb_typeof(b), 'null') NOT IN ('object', 'null') OR coalesce(jsonb_typeof(s), 'null') NOT IN ('object', 'null')
+                  OR coalesce(jsonb_typeof(c), 'null') NOT IN ('object', 'null') THEN NULL
+                ELSE coalesce((SELECT jsonb_object_agg(p.k, p.v)
+                                 FROM (SELECT q.k, CASE WHEN c -> q.k IS NOT DISTINCT FROM b -> q.k THEN s -> q.k
+                                                        WHEN s -> q.k IS NOT DISTINCT FROM b -> q.k THEN c -> q.k
+                                                        WHEN client_newer THEN c -> q.k ELSE s -> q.k END AS v
+                                         FROM (SELECT jsonb_object_keys(CASE WHEN jsonb_typeof(x.x) = 'object' THEN x.x ELSE '{}'::jsonb END) AS k
+                                                 FROM (VALUES (b), (s), (c)) AS x(x) GROUP BY 1) AS q) AS p
+                                WHERE p.v IS NOT NULL),
+                              CASE WHEN coalesce(jsonb_typeof(CASE WHEN s IS NOT DISTINCT FROM b THEN c ELSE s END), 'null') = 'null' THEN 'null'::jsonb ELSE '{}'::jsonb END) END
+            $g9$;
+        CREATE OR REPLACE FUNCTION {{schema}}.merge_castable(value text, type_name text)
+            RETURNS boolean LANGUAGE plpgsql STABLE AS $g9$
+            BEGIN
+                IF value IS NULL THEN RETURN true; END IF;
+                EXECUTE format('SELECT %L::%s', value, type_name);
+                RETURN true;
+            EXCEPTION WHEN others THEN
+                RETURN false;
+            END
+            $g9$;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_slot text NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_rescan_pending boolean NOT NULL DEFAULT false;
         ALTER TABLE {{schema}}.tables ADD COLUMN IF NOT EXISTS wal_seeded boolean NOT NULL DEFAULT false;

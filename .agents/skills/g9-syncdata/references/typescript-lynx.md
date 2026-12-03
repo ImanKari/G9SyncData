@@ -111,6 +111,9 @@ are skipped, not failed, without it; they create `g9t_js_<random>` databases and
 2. If the wire, a hash, a storage form or the schema changed: extend `JsGoldenVectorsTests` (and `JsGoldenSamples`),
    regenerate with `G9_UPDATE_GOLDEN=1`.
 3. Make the TypeScript twin do the same; extend `test/*.test.ts` and, for behaviour, the interop scenario.
+   ⛔ A new DTO member also needs a line in `src/protocol/wire.ts` (`read*` maps members one by one and drops the rest) and a
+   value in the shared sample (`JsGoldenSamples` / `test/golden/samples.ts`); otherwise only the interop database-parity test
+   notices (1.5.24: `mergeColumns` missing from the stored `tables_json`).
 4. Update `PARITY.md`, this chapter if a concern changed, and run `npm run verify` and `npm run test:interop` in `js/`.
 
 ## Releasing

@@ -30,9 +30,42 @@ interface PushSection {
   writer: G9RowBatchWriter;
   select: string;
   rows: number;
+  /** The pushed merge columns (ADR-0082): index in `columns` and local model index, in base-section order. */
+  merges: { j: number; local: number }[];
+  /** The base rows of this section: key, presence mask, one value per merge column. */
+  bases: { key: string; mask: G9Long; values: (string | null)[] }[];
+}
+
+/** The pushed columns the server merges (ADR-0082), String columns only. Twin of .NET `MergeIndexes`. */
+function mergeIndexes(negotiated: G9DtNegotiatedTable, columns: readonly PushColumn[]): { j: number; local: number }[] {
+  const merges: { j: number; local: number }[] = [];
+  const names = (negotiated.mergeColumns ?? []).map((n) => n.toLowerCase());
+  if (names.length === 0) return merges;
+  for (let j = 0; j < columns.length && merges.length < 62; j++) {
+    const column = columns[j] as PushColumn;
+    if (column.type === G9ESyncColumnType.String && column.local < 63 && names.indexOf(column.name.toLowerCase()) >= 0) merges.push({ j, local: column.local });
+  }
+  return merges;
 }
 
 const ROW_OVERHEAD = 48;
+
+/**
+ * The bases this row uploads (ADR-0082): for every merge column it changed and has a base of, the value it had from the server. Null when
+ * there are none - the common case. Twin of .NET `ReadMergeBases`.
+ */
+function mergeBasesOf(section: PushSection, bases: readonly { col: number; value: string | null }[] | undefined, dirtyMask: G9Long): { mask: G9Long; values: (string | null)[] } | null {
+  if (!bases || section.merges.length === 0) return null;
+  let mask = G9Long.ZERO;
+  const values: (string | null)[] = section.merges.map(() => null);
+  for (const base of bases) {
+    const index = section.merges.findIndex((m) => m.local === base.col);
+    if (index < 0 || !dirtyMask.testBit(base.col)) continue;
+    mask = mask.or(G9Long.ONE.shiftLeft(index));
+    values[index] = base.value;
+  }
+  return mask.isZero() ? null : { mask, values };
+}
 
 /** Returned by `buildPushBatchOnce` when it forgot an emptied in-flight batch: build again (1.5.23, the .NET twin). */
 const FORGOT_INFLIGHT = Symbol('forgot-inflight');
@@ -121,6 +154,22 @@ async function buildPushBatchOnce(
       let truncated = false;
       const tooLarge: { tid: number; key: string; bytes: number }[] = [];
       const malformed: { tid: number; key: string; column: string; problem: string }[] = [];
+      // Merge bases (ADR-0082): the table holds only the merge columns edited since the last push, so it is read whole, in one call,
+      // and only when a table merges at all.
+      const basesByRow = new Map<string, { col: number; value: string | null }[]>();
+      let merging = false;
+      uploadable.forEach((entry) => {
+        if ((entry.negotiated.mergeColumns ?? []).length > 0) merging = true;
+      });
+      if (merging && rows.length > 0) {
+        for (const r of await connection.query('SELECT tid, pk, col, value FROM g9_merge_base')) {
+          const id = asNumber(r[0]) + ':' + asString(r[1]);
+          const list = basesByRow.get(id) ?? [];
+          list.push({ col: asNumber(r[2]), value: r[3] === null || r[3] === undefined ? null : String(r[3]) });
+          basesByRow.set(id, list);
+        }
+      }
+      const pushedBases: [number, string, number][] = [];
       for (const row of rows) {
         const entry = uploadable.get(row.tid);
         if (!entry) continue;
@@ -137,7 +186,7 @@ async function buildPushBatchOnce(
             entry.table.model.keyType,
             entry.columns.map((c) => c.type),
           );
-          section = { table: entry.table, negotiated: entry.negotiated, columns: entry.columns, writer, select, rows: 0 };
+          section = { table: entry.table, negotiated: entry.negotiated, columns: entry.columns, writer, select, rows: 0, merges: mergeIndexes(entry.negotiated, entry.columns), bases: [] };
           sections.set(row.tid, section);
         }
 
@@ -180,6 +229,11 @@ async function buildPushBatchOnce(
 
         let rowBytes = ROW_OVERHEAD + keyBytes;
         for (let j = 0; j < section.columns.length; j++) rowBytes += estimateEncodedBytes(values[j] as G9SqlValue, (section.columns[j] as PushColumn).type);
+        const baseRow = mergeBasesOf(section, basesByRow.get(row.tid + ':' + row.key), row.mask);
+        if (baseRow !== null) {
+          rowBytes += ROW_OVERHEAD;
+          for (const value of baseRow.values) rowBytes += 5 + (value === null ? 0 : utf8Encode(value).length);
+        }
         if (rowBytes > maxBytes) {
           // Can never fit, whatever else the batch carries: reject it here so it does not block every later push.
           tooLarge.push({ tid: row.tid, key: row.key, bytes: rowBytes });
@@ -198,6 +252,13 @@ async function buildPushBatchOnce(
         for (let j = 0; j < section.columns.length; j++) writeLocalValue(section.writer, values[j] as G9SqlValue, (section.columns[j] as PushColumn).type, store.options);
         section.writer.endRow();
         section.rows++;
+        if (baseRow !== null) {
+          section.bases.push({ key: row.key, mask: baseRow.mask, values: baseRow.values });
+          // The bases this push sends, marked once the batch has its id (ADR-0082).
+          for (let m = 0; m < section.merges.length; m++) {
+            if (baseRow.mask.testBit(m)) pushedBases.push([row.tid, row.key, section.merges[m]!.local]);
+          }
+        }
         included++;
         includedMaxSequence = row.seq;
         budgetUsed += rowBytes;
@@ -245,8 +306,25 @@ async function buildPushBatchOnce(
       sections.forEach((section) => {
         if (section.rows === 0) return;
         section.writer.endSection();
+        const used: G9DtTableColumns = { tableId: section.negotiated.tableId, columns: section.columns.map((c) => c.name) };
+        if (section.bases.length > 0) {
+          // The bases ride in an Upsert section of the same frame: key, presence mask (the version field), one String per merge column.
+          section.writer.beginSection(
+            G9ERowBatchOp.Upsert,
+            section.negotiated.tableId,
+            section.table.model.keyType,
+            section.merges.map(() => G9ESyncColumnType.String),
+          );
+          for (const base of section.bases) {
+            section.writer.beginRow(base.key, base.mask);
+            for (const value of base.values) section.writer.writeString(value);
+            section.writer.endRow();
+          }
+          section.writer.endSection();
+          used.mergeColumns = section.merges.map((m) => (section.columns[m.j] as PushColumn).name);
+        }
         frames.push(section.writer.toFrame({ compressor: store.options.frameCompressor }));
-        usedTables.push({ tableId: section.negotiated.tableId, columns: section.columns.map((c) => c.name) });
+        usedTables.push(used);
       });
 
       let batchId: number;
@@ -263,6 +341,15 @@ async function buildPushBatchOnce(
       }
       for (const item of commands) {
         await connection.exec('UPDATE g9_commands SET batch_id = $b WHERE command_id = $id', { $b: batchId, $id: item.commandId });
+      }
+      if (pushedBases.length > 0) {
+        // One statement marks every base this push sends (pushed_batch = -batch); the merge-base trigger keeps the sent value of a row
+        // edited while the push is in flight (ADR-0082). The .NET twin's text.
+        await connection.exec(
+          'UPDATE g9_merge_base SET pushed = NULL, pushed_batch = -$b WHERE (tid, pk, col) IN ' +
+            "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each($rows))",
+          { $b: batchId, $rows: JSON.stringify(pushedBases) },
+        );
       }
       return { batchId, maxSequence, frames, tables: usedTables, rowCount: included, truncated, rejectedLocally: refusedHere, commands };
     }),
@@ -354,11 +441,47 @@ export async function applyPushResult(store: StoreInternals, batch: G9PushBatch,
       for (const frame of result.canonicalFrames) await applyFrame(store, context, frame, null);
       await context.flush();
       await keepLostConflicts(store, context, lost);
+      await settleMergeBases(store, context, batch, result);
 
       await endApply(context);
       await connection.exec("DELETE FROM g9_meta WHERE key IN ('inflight_batch_id', 'inflight_max_seq')");
       return context.report;
     }),
+  );
+}
+
+/**
+ * The merge bases after an answer (ADR-0082). A row the server ACCEPTED but the device edited again meanwhile keeps a base - the value
+ * this push sent, since its next edit was made on that - and every base whose column is no longer pending goes. Queued with the apply's
+ * own statements; one read only when the batch carried bases. Twin of .NET `SettleMergeBases`.
+ */
+async function settleMergeBases(store: StoreInternals, context: Awaited<ReturnType<typeof beginApply>>, batch: G9PushBatch, result: G9DtPushResult): Promise<void> {
+  if (batch.tables.some((t) => (t.mergeColumns ?? []).length > 0)) {
+    await context.flush();
+    const sent = await context.connection.query('SELECT DISTINCT tid, pk FROM g9_merge_base WHERE pushed_batch = $b', { $b: batch.batchId });
+    if (sent.length > 0) {
+      const accepted = new Set<string>();
+      for (const rows of result.accepted) {
+        const table = store.byServerId.get(rows.tableId);
+        if (table) for (const key of rows.keys) accepted.add(table.tid + ':' + key);
+      }
+      for (const refused of [...result.rejections, ...result.conflicts]) {
+        const table = store.byServerId.get(refused.tableId);
+        if (table) accepted.delete(table.tid + ':' + refused.key);
+      }
+      const keep = sent.map((r) => [asNumber(r[0]), asString(r[1])] as [number, string]).filter(([tid, key]) => accepted.has(tid + ':' + key));
+      if (keep.length > 0) {
+        await context.queue(
+          "UPDATE g9_merge_base SET value = pushed WHERE pushed_batch = $b AND (tid, pk) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each($rows))",
+          { $b: batch.batchId, $rows: JSON.stringify(keep) },
+        );
+      }
+    }
+  }
+  await context.queue(
+    'DELETE FROM g9_merge_base WHERE NOT EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_merge_base.tid AND r.pk = g9_merge_base.pk ' +
+      'AND r.dirty = 1 AND ((r.dirty_mask >> g9_merge_base.col) & 1) = 1); ' +
+      'UPDATE g9_merge_base SET pushed = NULL, pushed_batch = NULL WHERE pushed_batch IS NOT NULL',
   );
 }
 
