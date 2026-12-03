@@ -2,7 +2,7 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
-## Unreleased
+## 1.5.24
 
 - **Declared merges of JSON and array columns** (ADR-0082, `server-merge.md`). A column declares `G9CSyncMerge.Set()`,
   `ListByKey(key, fallbackKey)`, `MapByKey(key, min, max)` or `Object()`; when the office and a device change the same column of the

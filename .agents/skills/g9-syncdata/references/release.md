@@ -64,7 +64,8 @@ earlier release may be protected from deletion; clone into a new short path inst
 
 1. Bump `G9SyncDataVersion` **and** the npm packages (`js/packages/*/package.json`, their `@g9tm/syncdata` dependency, the
    lockfile, the Lynx module's version constants: `src/index.ts`, `lynxtron/index.ts`, `G9SyncDataLynxModule.kt` / `.m`,
-   the podspec, `ios/Tests/linux/main.m`) — `npm run verify` checks they agree. Update `README.md` "What's new".
+   the podspec, `ios/Tests/linux/main.m`) — `npm run verify` checks they agree. Retitle `CHANGELOG.md`'s `Unreleased` to the
+   version (the version check reads it); `README.md` has no "What's new" any more, only a guarantee row for a new capability.
 2. Unit tests + `npm run verify` green; commit on `main`, tag `v<version>`, push both to `origin`.
 3. A CLEAN clone of the tag in a SHORT path (`D:\g9r-sd`), `CI=true`, a `github` remote
    (`https://github.com/ImanKari/G9SyncData.git`) for SourceLink, `dotnet build G9SyncData.slnx -c Release`, then
