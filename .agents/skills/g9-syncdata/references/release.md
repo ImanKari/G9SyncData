@@ -83,7 +83,7 @@ earlier release may be protected from deletion; clone into a new short path inst
    the built `dist/` only, so they are the same bytes. Fix the lockfile in the SAME change (1.5.24 pinned `url-parse` 1.5.10,
    the registry's latest; the withdrawn 1.5.11 had the same integrity). ⛔ A failed `npm ci` has already deleted `node_modules`.
    ⛔ npm answers a publish `202` and processes it ASYNCHRONOUSLY (1.5.24: `@g9tm/syncdata`, 650 kB, appeared after ~3.5 min;
-   the Lynx package at once). Publishing again meanwhile is `409 Cannot publish over previously staged version` and
+   the Lynx package at once; 1.5.26: both ~3-4 min, nuget.org 12/12 after ~6 min). Publishing again meanwhile is `409 Cannot publish over previously staged version` and
    `npm view` says 404: poll `https://registry.npmjs.org/@g9tm%2fsyncdata` until `versions` has it, never republish.
    Keys through `g9deck secret run`: run a script file with Git Bash's full path (`cygpath -w "$(which bash)"`) - a bare
    `bash` is WSL's, which sees no `D:` paths, and an inline `bash -c` with pipes is refused.
