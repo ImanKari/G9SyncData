@@ -82,8 +82,15 @@ earlier release may be protected from deletion; clone into a new short path inst
    the working copy where `npm run verify` just passed, with `git status` clean at the release commit - the tarballs hold
    the built `dist/` only, so they are the same bytes. Fix the lockfile in the SAME change (1.5.24 pinned `url-parse` 1.5.10,
    the registry's latest; the withdrawn 1.5.11 had the same integrity). ⛔ A failed `npm ci` has already deleted `node_modules`.
-7. A consumer behind a private feed (a Nexus group proxying nuget.org): push the signed copies nuget.org serves to the
-   feed's HOSTED repository, then pin. A hosted package is listed at once; through the nuget.org proxy it took hours (the
+   ⛔ npm answers a publish `202` and processes it ASYNCHRONOUSLY (1.5.24: `@g9tm/syncdata`, 650 kB, appeared after ~3.5 min;
+   the Lynx package at once). Publishing again meanwhile is `409 Cannot publish over previously staged version` and
+   `npm view` says 404: poll `https://registry.npmjs.org/@g9tm%2fsyncdata` until `versions` has it, never republish.
+   Keys through `g9deck secret run`: run a script file with Git Bash's full path (`cygpath -w "$(which bash)"`) - a bare
+   `bash` is WSL's, which sees no `D:` paths, and an inline `bash -c` with pipes is refused.
+7. A consumer behind a private feed (a Nexus group proxying nuget.org): push the signed copies nuget.org serves
+   (`v3-flatcontainer/<id>/<v>/<id>.<v>.nupkg`, once all 12 answer 200) to the feed's HOSTED repository with the reference
+   app's Nexus publish script (Publish-NuGetToNexus, in its own repository), then pin. Check the group's v3 `v3/content/<id>/index.json`: its v2
+   `FindPackagesById()` answered 502 for every package on 2026-12-03. A hosted package is listed at once; through the nuget.org proxy it took hours (the
    proxy caches the version list).
 
 ### Verifying a version locally before publishing
