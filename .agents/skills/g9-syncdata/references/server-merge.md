@@ -39,7 +39,8 @@ ef.Entity<Task>(e => e.Property("CheckList", G9CSyncMerge.ListByKey("Id", "Title
 Only a writable, physical String column of a table that is not DownloadOnly (the builder refuses the rest); at start the store
 requires `json`/`jsonb`/`text`/`varchar` - or a PostgreSQL array with `Set`. An EF array property the column map cannot carry becomes
 String with `ReadAs("{row}.\"c\"::text")` / `WriteAs("{value}::<type>")` when it declares a merge. A merge tracks column versions
-(`TracksColumnVersions`) under any policy. The declaration's `Fingerprint` is in the definition hash.
+(`TracksColumnVersions`) under any policy; the capture triggers are rebuilt at start, so versions fill from the next change. A
+declaration is in NO definition hash (devices hold the same rows): nothing re-downloads; devices take it at the next Hello.
 
 ## The kinds
 
