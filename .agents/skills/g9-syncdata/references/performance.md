@@ -53,6 +53,12 @@ Needs a disposable PostgreSQL (`G9SYNC_BENCH_PG`, default `localhost:15433`); it
 to the console and `benchmarks/results/latest.md`. The data set is one site with every row in scope: a 12-column pot table
 (GUID key, text, integers, numeric, doubles, timestamp, nullable note).
 
+A large reconciliation (ADR-0083): `-- --reconcile --label <name>` (.NET, `benchmarks/results/reconcile-<name>.md`) and
+`G9SYNC_RECONCILE_BENCH=1 npx vitest run --config vitest.interop.config.ts test/interop/reconcileBench.test.ts` (TS). Before/after:
+a `git worktree` of the old commit with the two benchmark files copied in; ⛔ its `node_modules` junctions point INTO this
+checkout - `rmdir` them (removes the link only) before deleting the worktree. Vacuum after a bulk version change, or the
+server's first read pays 300k dead tuples; on a shared machine run each side more than once (2-3× spread seen).
+
 ## Results — 2026-09-16
 
 Environment: Intel Core (family 6 model 183), 24 logical cores, Windows 11 26200, .NET 10.0.12, PostgreSQL 18.4 on the same
