@@ -16,6 +16,28 @@ public enum G9ESyncPhase : byte
     Failed = 10
 }
 
+/// <summary>What a reconciliation is doing, inside <see cref="G9ESyncPhase.Reconciling" /> (ADR-0083).</summary>
+public enum G9EReconcileStep : byte
+{
+    /// <summary>Not reconciling.</summary>
+    None = 0,
+
+    /// <summary>Hashing the device's rows: RowsDone / RowsTotal = tables digested / tables.</summary>
+    Digesting = 1,
+
+    /// <summary>Receiving the server's keys of the buckets that differ: RowsDone = keys listed (RowsTotal 0, not known ahead).</summary>
+    Listing = 2,
+
+    /// <summary>Fetching the rows that differ: RowsDone / RowsTotal = rows fetched / rows to fetch of <c>Table</c>.</summary>
+    Fetching = 3,
+
+    /// <summary>Applying fetched rows: RowsDone / RowsTotal = rows applied / rows to fetch of <c>Table</c>.</summary>
+    Applying = 4,
+
+    /// <summary>The server judged the difference a download: RowsDone / RowsTotal = rows estimated to differ / rows; the pull follows.</summary>
+    HandedOver = 5
+}
+
 /// <summary>
 ///     One progress sample. <see cref="Overall" /> is guaranteed monotonic within a run and reaches 1.0 only when the run
 ///     completed. The library emits numbers and phases; localising them is the app's job.
@@ -50,4 +72,8 @@ public sealed record G9DtSyncProgress(
     TimeSpan? Eta,
     int QueuedBehind,
     string? PostStepName,
-    bool CancelPending);
+    bool CancelPending)
+{
+    /// <summary>The reconciliation's step while <see cref="Phase" /> is <see cref="G9ESyncPhase.Reconciling" />; otherwise None (ADR-0083).</summary>
+    public G9EReconcileStep ReconcileStep { get; init; }
+}

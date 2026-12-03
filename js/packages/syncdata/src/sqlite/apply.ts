@@ -390,8 +390,9 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     NEXT_SEQ +
     ', ?4, 0, 0, 0, 0) ' +
     'ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, ' +
-    'dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 ' +
-    'WHERE changes() > 0 OR server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0';
+    'unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 ' +
+    'WHERE changes() > 0 OR server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0 ' +
+    'OR (unconfirmed & excluded.subs) <> 0';
   const dirtyTable = context.hasDirty(table.tid);
   const localName = table.model.localName;
   // Decoding a frame and building its statements is JavaScript work between two native flushes: give the event loop a turn
@@ -567,7 +568,7 @@ export async function moveOutMany(
 
 /** `AddMembership`. */
 export async function addMembership(context: ApplyContext, table: LocalTable, key: string, slot: number, ephemeralKey: string | null): Promise<void> {
-  context.batch.add('UPDATE g9_rows SET subs = subs | $b WHERE tid = $t AND pk = $pk AND deleted = 0', { $b: bit(slot), $t: table.tid, $pk: key });
+  context.batch.add('UPDATE g9_rows SET subs = subs | $b, unconfirmed = unconfirmed & ~$b WHERE tid = $t AND pk = $pk AND deleted = 0', { $b: bit(slot), $t: table.tid, $pk: key });
   if (ephemeralKey !== null) context.batch.add('INSERT OR IGNORE INTO g9_ephemeral_rows (sub_key, tid, pk) VALUES ($k, $t, $pk)', { $k: ephemeralKey, $t: table.tid, $pk: key });
 }
 
@@ -675,6 +676,12 @@ export async function applyStagedPull(
             // Cursors move only here, and only when still the one the plan started from (ADR-0060; IS, a first pull plans from NULL).
             // A subscription that came as a file counts its next safety reconciliation from the file's snapshot (ADR-0072).
             const reconciledAt = fileSnapshotTimes(staged.plan);
+            // A subscription downloaded from no cursor is complete now: what it held unconfirmed left its scope (ADR-0083).
+            for (const cursor of staged.plan.cursors) {
+              if (Object.prototype.hasOwnProperty.call(staged.plannedFromCursors, cursor.key) && (staged.plannedFromCursors[cursor.key] ?? null) === null) {
+                await sweepUnconfirmed(store, context, cursor.key);
+              }
+            }
             for (const cursor of staged.plan.cursors) {
               const at = reconciledAt[cursor.key];
               const update =
@@ -803,6 +810,58 @@ export async function applyReconcile(
       if (restore) await restore();
     }
   });
+}
+
+/**
+ * A reconciliation handed over to a snapshot (ADR-0083): every member row of the subscription's tables is marked UNCONFIRMED and
+ * the cursor cleared, in one transaction. The snapshot confirms each row it delivers; the sweep after its last slice moves out the
+ * rest, under the subscription's policy - pending changes included, exactly like a reconciliation's move-outs (ADR-0026).
+ */
+export async function markForSnapshot(store: StoreInternals, subscriptionKey: string, tables: readonly G9DtNegotiatedTable[]): Promise<number> {
+  store.ensureInitialized();
+  return store.writeLock.run(async () => {
+    const connection = store.writer();
+    return connection.transaction('immediate', async () => {
+      const record = (await readSubscriptions(connection, subscriptionKey))[0];
+      if (!record || record.ephemeral) return 0;
+      let marked = 0;
+      for (const table of tables) {
+        const local = findByServerName(store, table.name);
+        if (!local) continue;
+        marked += await connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed | $b WHERE tid = $t AND (subs & $b) <> 0 AND deleted = 0', {
+          $b: bit(record.slot),
+          $t: local.tid,
+        });
+      }
+      // With the marks: a cleared cursor without them would let the snapshot leave rows that left the scope.
+      await connection.exec('UPDATE g9_subscriptions SET cursor = NULL WHERE key = $k', { $k: subscriptionKey });
+      return marked;
+    });
+  });
+}
+
+/** After a staged pull that downloaded a subscription from no cursor: its member rows the snapshot did not confirm left the scope. */
+async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, subscriptionKey: string): Promise<void> {
+  const subscription = context.subscriptions.get(subscriptionKey);
+  if (!subscription || subscription.ephemeral) return;
+  await context.flush();
+  const b = bit(subscription.slot);
+  const rows = await context.connection.query('SELECT tid, pk FROM g9_rows WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0 ORDER BY tid, pk', { $b: b });
+  const byTid = new Map<number, string[]>();
+  for (const r of rows) {
+    const tid = asNumber(r[0]);
+    const keys = byTid.get(tid) ?? [];
+    keys.push(asString(r[1]));
+    byTid.set(tid, keys);
+  }
+  const policy = context.policies.get(subscriptionKey) ?? G9EMoveOutPolicy.Delete;
+  for (const table of store.byLocal.values()) {
+    const keys = byTid.get(table.tid);
+    if (keys) await moveOutMany(store, context, table, keys, subscriptionKey, subscription.slot, false, policy);
+  }
+  await context.flush();
+  await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0', { $b: b });
+  if (rows.length > 0) store.log('information', 20123, `The snapshot of ${subscriptionKey} did not deliver ${rows.length} row(s) it held before a reconciliation handed over: moved out`);
 }
 
 /** For callers that need a G9Long bit as a bind value. */

@@ -160,7 +160,7 @@ public sealed partial class G9CSyncServerEngine
             // A push frame carries one table and the device fills it up to this budget: never past what one decoded frame may be, or the
             // push could never be read (a merged column's bases double its bytes, ADR-0082).
             Epoch = _store.Epoch, ServerTimeUtc = DateTime.UtcNow, MaxPushRows = _options.MaxPushRows,
-            MaxPushBytes = Math.Min((long)_options.MaxPushBytes, _options.MaxDecodedFrameBytes)
+            MaxPushBytes = Math.Min((long)_options.MaxPushBytes, _options.MaxDecodedFrameBytes), MaxFetchKeys = _options.MaxFetchKeys
         };
         if (request.ProtocolVersion != G9SyncProtocol.Version)
         {
@@ -625,11 +625,20 @@ public sealed partial class G9CSyncServerEngine
 
     // ================================================================ Reconcile / FetchRows
 
-    public async IAsyncEnumerable<G9DtSyncChunk> ReconcileAsync(G9CSyncCaller caller, G9DtReconcileRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    /// <summary>
+    ///     Reconciliation (D-07). While a query runs the stream carries a heartbeat chunk (no payload) every
+    ///     <see cref="G9CSyncServerOptions.StreamHeartbeatInterval" />, so a client's idle watchdog fires only on a dead server (ADR-0083).
+    /// </summary>
+    public IAsyncEnumerable<G9DtSyncChunk> ReconcileAsync(G9CSyncCaller caller, G9DtReconcileRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(caller);
         ArgumentNullException.ThrowIfNull(request);
+        return G9CStreamHeartbeats.With(ct => ReconcileCoreAsync(caller, request, ct), _options.StreamHeartbeatInterval, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<G9DtSyncChunk> ReconcileCoreAsync(G9CSyncCaller caller, G9DtReconcileRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         var auth = await _authProvider.ResolveAsync(caller, cancellationToken).ConfigureAwait(false);
         if (!G9CSubscriptionResolver.TryResolve(_model, request.Subscription, auth, out var resolved, out var failure))
@@ -653,12 +662,25 @@ public sealed partial class G9CSyncServerEngine
             tables.Add(new G9CStoreReconcileTable(table, include, digest, computed));
         }
 
+        // A cursor the server cannot continue (another epoch, unreadable, beyond the tombstone horizon) waives the share rule (ADR-0083).
+        var resync = request.HandOver && await CursorNeedsResyncAsync(request.Subscription.Cursor, resolved, cancellationToken).ConfigureAwait(false);
+        List<G9DtTableDifference> differences = [];
+        Func<IReadOnlyList<G9CStoreTableDigest>, bool>? handOver = request.HandOver
+            ? server =>
+            {
+                var decision = G9CReconcileEstimate.Decide(tables.Select(t => t.Digest).ToList(), server, resync, _options);
+                differences = decision.Differences;
+                if (decision.HandOver) LogHandedOver(_logger, resolved.Key, decision.Differing, decision.Rows, decision.Differences.Count, resync);
+                return decision.HandOver;
+            }
+            : null;
+
         var sequence = 0;
         var mismatchedBuckets = 0;
         await foreach (var item in _store.ReconcileAsync(new G9CStoreReconcileRequest
                            {
                                Subscription = resolved, Tables = tables, PageRows = Math.Max(_options.PageRows, 5000),
-                               FrameVersion = G9SyncProtocol.NegotiateFrameVersion(request.FrameVersion)
+                               FrameVersion = G9SyncProtocol.NegotiateFrameVersion(request.FrameVersion), HandOver = handOver
                            }, cancellationToken).ConfigureAwait(false))
         {
             if (!item.IsFinal)
@@ -680,7 +702,9 @@ public sealed partial class G9CSyncServerEngine
                     Cursor = G9CSyncCursor.Format(_store.Epoch, item.Snapshot ?? throw new InvalidOperationException("Store returned no snapshot.")),
                     DefinitionHash = resolved.Definition.DefinitionHash,
                     AuthHash = resolved.AuthHash,
-                    Mismatched = item.Mismatched.ToList()
+                    Mismatched = item.Mismatched.ToList(),
+                    HandOver = item.HandedOver,
+                    Differences = differences
                 }
             };
         }
@@ -688,11 +712,30 @@ public sealed partial class G9CSyncServerEngine
         LogReconciled(_logger, resolved.Key, tables.Count, mismatchedBuckets);
     }
 
-    public async IAsyncEnumerable<G9DtSyncChunk> FetchRowsAsync(G9CSyncCaller caller, G9DtFetchRowsRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    /// <summary>Whether a device's cursor is one the server would answer <see cref="G9ESubscriptionAction.ResyncRequired" /> for.</summary>
+    private async Task<bool> CursorNeedsResyncAsync(string? cursor, G9CResolvedSubscription resolved, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(cursor)) return false;
+        if (!G9CSyncCursor.TryParse(cursor, out var epoch, out var snapshot) || epoch != _store.Epoch) return true;
+        var verdicts = await _store.CheckCursorsAsync([new G9CStoreCursorCheck(snapshot, resolved.Definition.Tables.Select(t => t.Table).ToArray())],
+            cancellationToken).ConfigureAwait(false);
+        return verdicts.Count > 0 && verdicts[0] is G9EStoreCursorVerdict.Ahead or G9EStoreCursorVerdict.BeyondHorizon;
+    }
+
+    /// <summary>
+    ///     Rows by key for a reconciliation's repair. Each page leaves as soon as it is read, and a heartbeat chunk keeps the stream alive
+    ///     while a query runs (ADR-0083).
+    /// </summary>
+    public IAsyncEnumerable<G9DtSyncChunk> FetchRowsAsync(G9CSyncCaller caller, G9DtFetchRowsRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(caller);
         ArgumentNullException.ThrowIfNull(request);
+        return G9CStreamHeartbeats.With(ct => FetchRowsCoreAsync(caller, request, ct), _options.StreamHeartbeatInterval, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<G9DtSyncChunk> FetchRowsCoreAsync(G9CSyncCaller caller, G9DtFetchRowsRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         var auth = await _authProvider.ResolveAsync(caller, cancellationToken).ConfigureAwait(false);
         if (!G9CSubscriptionResolver.TryResolve(_model, request.Subscription, auth, out var resolved, out var failure))
@@ -1306,6 +1349,10 @@ public sealed partial class G9CSyncServerEngine
 
     [LoggerMessage(EventId = 21004, Level = LogLevel.Information, Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets")]
     private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets);
+
+    [LoggerMessage(EventId = 21030, Level = LogLevel.Information,
+        Message = "Reconcile of {Subscription} handed over to a snapshot pull: ~{Differing} of {Rows} rows differ in {Tables} table(s) (cursor needs a resync: {Resync})")]
+    private static partial void LogHandedOver(ILogger logger, string subscription, long differing, long rows, int tables, bool resync);
 
     [LoggerMessage(EventId = 21005, Level = LogLevel.Error, Message = "Post-commit handler {Handler} failed for {Table}, client {ClientId} batch {BatchId}")]
     private static partial void LogPostCommitFailed(ILogger logger, Exception exception, string handler, string table, Guid clientId, long batchId);

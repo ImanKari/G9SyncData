@@ -478,17 +478,17 @@ public sealed partial class G9CSqliteSyncStore
             $"SELECT $t, v.pk, v.ver, $base + row_number() OVER (ORDER BY v.r), $bit, 0, 0, 0, 0 FROM {versions} AS v " +
             "WHERE v.pk IN (SELECT pk FROM temp.g9_file_changed) " +
             "ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, " +
-            "dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0",
+            "unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0",
             ("$t", table.Tid), ("$base", context.Clock), ("$bit", bit));
         context.Clock += numbered;
 
         Exec(connection, transaction,
             $"UPDATE g9_rows SET server_ver = (SELECT v.ver FROM {versions} AS v WHERE v.pk = g9_rows.pk), subs = subs | $bit, " +
-            "dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 " +
+            "unconfirmed = unconfirmed & ~$bit, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 " +
             $"WHERE tid = $t AND pk IN (SELECT pk FROM {versions}) " +
             "AND pk NOT IN (SELECT pk FROM temp.g9_file_changed) AND pk NOT IN (SELECT pk FROM temp.g9_file_protect) " +
             $"AND (server_ver IS NOT (SELECT v.ver FROM {versions} AS v WHERE v.pk = g9_rows.pk) OR (subs | $bit) <> subs " +
-            "OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0)",
+            "OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0 OR (unconfirmed & $bit) <> 0)",
             ("$t", table.Tid), ("$bit", bit));
 
         // Protected rows keep their local state; they still belong to this subscription.
@@ -500,7 +500,7 @@ public sealed partial class G9CSqliteSyncStore
             if (bit != 0)
             {
                 Exec(connection, transaction,
-                    $"UPDATE g9_rows SET subs = subs | $bit WHERE tid = $t AND deleted = 0 AND pk IN (SELECT p.pk FROM temp.g9_file_protect AS p WHERE p.pk IN (SELECT pk FROM {versions}))",
+                    $"UPDATE g9_rows SET subs = subs | $bit, unconfirmed = unconfirmed & ~$bit WHERE tid = $t AND deleted = 0 AND pk IN (SELECT p.pk FROM temp.g9_file_protect AS p WHERE p.pk IN (SELECT pk FROM {versions}))",
                     ("$t", table.Tid), ("$bit", bit));
             }
         }
@@ -527,7 +527,7 @@ public sealed partial class G9CSqliteSyncStore
             "INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) " +
             $"SELECT $t, v.pk, v.ver, $base + row_number() OVER (ORDER BY v.r), $bit, 0, 0, 0, 0 FROM {pairs} AS v WHERE true " +
             "ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, " +
-            "dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0",
+            "unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0",
             ("$t", table.Tid), ("$base", context.Clock), ("$bit", bit));
         context.Clock += numbered;
     }

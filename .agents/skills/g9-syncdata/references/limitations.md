@@ -134,7 +134,7 @@ Read before promising a feature. Remove an entry only in the change that lifts i
 |---|---|---|
 | DateTime text storage only in the default format `yyyy-MM-dd'T'HH:mm:ss.fffffff` | the .NET store accepts any format string; the twin implements the default one | keep the default, or `dateTimeStorage: Ticks` |
 | Small applies (< `skipTriggersMinRows` staged rows) evaluate the capture triggers | no `SQLITE_DBCONFIG_ENABLE_TRIGGER` through a driver; dropping and re-creating triggers is not worth it for a delta | — |
-| Reconciliation hashes rows in JavaScript (MD5 per key and per row) | no `md5` in SQLite, no WebCrypto MD5 | measured on Node only; a device measurement of a large reconcile is pending (`typescript-lynx.md`) |
+| Reconciliation hashes a row in JavaScript once per version (MD5 of key and version), cached in `g9_rows.rh` (ADR-0083) | no `md5` in SQLite, no WebCrypto MD5 | the FIRST digest after an upgrade fills the cache (~300k rows: a few seconds on Node); later digests are one SQL aggregate. Tables with computed columns in the digest still hash every row |
 | Push frames are uncompressed on Lynx | no Brotli encoder on the background thread | none needed: a push is small; every server reads both |
 | `Guid.Parse`'s "X" form is not accepted | not used by G9SyncData data | — |
 | No in-process server for tests (`G9CInMemorySyncTransport`) | no JavaScript server engine | `G9FaultInjectingTransport` over the SignalR transport against the sample server |

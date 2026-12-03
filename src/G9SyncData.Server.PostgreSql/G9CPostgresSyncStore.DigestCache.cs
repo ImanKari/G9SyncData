@@ -184,17 +184,6 @@ public sealed partial class G9CPostgresSyncStore
         return entry;
     }
 
-    private static List<int> MismatchedBuckets(G9CDigestCacheEntry entry, G9SyncData.Protocol.G9DtTableDigest digest)
-    {
-        var mismatched = new List<int>();
-        for (var bucket = 0; bucket < G9CSyncDigest.BucketCount; bucket++)
-        {
-            if (entry.Counts[bucket] != digest.Counts[bucket] || entry.Digests[bucket] != digest.Digests[bucket]) mismatched.Add(bucket);
-        }
-
-        return mismatched;
-    }
-
     /// <summary>KeyVersions pages for the mismatched buckets, straight from an exact entry.</summary>
     private static IEnumerable<(byte[] Frame, int Rows)> KeyVersionPagesFromEntry(PgTable table, G9CDigestCacheEntry entry, List<int> buckets, int pageRows, int frameVersion)
     {

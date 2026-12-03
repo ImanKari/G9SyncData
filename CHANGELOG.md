@@ -2,6 +2,31 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.25
+
+- **A large reconciliation is fast, observable and resumable** (ADR-0083, `client-engine.md`, `server-push.md`).
+  - **The server decides the hand-over.** The device adds 256 cells of two sampled buckets to its digest (tables of 1,000+
+    rows); the server estimates the rows that really differ and, at `ReconcileHandOverRatio` (30 %) of the rows or
+    `ReconcileHandOverRows`, or when the cursor needs a resync - and at least `ReconcileHandOverMinRows` (2,000) - lists no key and
+    answers `HandOver` (event 21030). The device marks its member rows `unconfirmed` (new `g9_rows` column), clears the cursor and the
+    run's staged pull downloads the subscription (snapshot files when large); every delivered row is confirmed, the rest moved out
+    under the subscription's policy after the last slice (events 20027, 20123). Pending changes are pushed first, refusals stay parked.
+    The client's `ReconcileSnapshotThreshold` (100,000) stays as the fallback for an older server.
+  - **Heartbeats**: Reconcile and FetchRows send a chunk with sequence -1 and no payload every `StreamHeartbeatInterval` (15 s)
+    while the next is not ready, so a long server query no longer trips the device's idle watchdog. Every client version skips them.
+  - **Progress**: `G9DtSyncProgress.ReconcileStep` (`G9EReconcileStep`: Digesting, Listing, Fetching, Applying, HandedOver; TS
+    `reconcileStep`) with real counts and a fraction that moves per subscription.
+  - **Resumable**: a repair goes by whole buckets in bucket order, each group in its own transaction; a run cut short keeps the
+    buckets it repaired and the next digest skips them.
+  - **FetchRows**: one query per request with the scope as a plain predicate (ADR-0030 shape), each page sent as soon as it is full;
+    Hello announces `MaxFetchKeys` and `FetchKeysPerRequest` defaults to 10,000 (capped at it; 2,000 against an older server).
+  - **TypeScript store**: each row's bucket/cell, hash and hashed version are cached in `g9_rows` (`bkt`, `rh`, `rh_ver`), so a
+    digest is ONE SQL aggregate instead of every member row crossing the bridge and being hashed again. The first digest after
+    the upgrade fills the cache.
+  - New wire members, optional both ways: `G9DtTableDigest.SampleBuckets/SampleDigests/SampleCounts`, `G9DtReconcileRequest.HandOver`,
+    `G9DtReconcileSummary.HandOver/Differences` (`G9DtTableDifference`), `G9DtHelloResult.MaxFetchKeys`. A device store adds the
+    `g9_rows` columns on open. Both clients.
+
 ## 1.5.24
 
 - **Declared merges of JSON and array columns** (ADR-0082, `server-merge.md`). A column declares `G9CSyncMerge.Set()`,

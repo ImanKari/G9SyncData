@@ -302,6 +302,7 @@ export interface G9SyncEngineOptions {
   pullOnChangesAvailable?: boolean;
   changesDebounceMs?: number;
   progressMaxHz?: number;
+  /** Keys per FetchRows request of a reconciliation, within what the server announces at Hello (ADR-0083; an older server: 2,000). Default 10,000. */
   fetchKeysPerRequest?: number;
   /** Rows a reconciliation fetches before it applies them (ADR-0066). */
   reconcileApplyRows?: number;
@@ -345,7 +346,7 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     pullOnChangesAvailable: options?.pullOnChangesAvailable ?? true,
     changesDebounceMs: options?.changesDebounceMs ?? 2000,
     progressMaxHz: options?.progressMaxHz ?? 10,
-    fetchKeysPerRequest: options?.fetchKeysPerRequest ?? 2000,
+    fetchKeysPerRequest: options?.fetchKeysPerRequest ?? 10000,
     reconcileApplyRows: options?.reconcileApplyRows ?? 20000,
     reconcileSnapshotThreshold: options?.reconcileSnapshotThreshold ?? 100000,
     maxDecodedFrameBytes: options?.maxDecodedFrameBytes ?? 64 * 1024 * 1024,

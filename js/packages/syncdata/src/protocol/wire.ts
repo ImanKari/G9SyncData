@@ -29,6 +29,7 @@ import type {
   G9DtSyncChunk,
   G9DtSyncError,
   G9DtTableBuckets,
+  G9DtTableDifference,
 } from './dtos.js';
 
 /** Which SignalR hub protocol a value came from or goes to. */
@@ -256,6 +257,7 @@ export function readHelloResult(value: unknown): G9DtHelloResult {
     subscriptions: arr(v.subscriptions).map(readSubscriptionState),
     maxPushRows: num(v.maxPushRows),
     maxPushBytes: num(v.maxPushBytes),
+    maxFetchKeys: num(v.maxFetchKeys),
     error: readSyncError(v.error),
     modelHash: optStr(v.modelHash),
     modelRequired: bool(v.modelRequired),
@@ -405,6 +407,11 @@ function readBuckets(value: unknown): G9DtTableBuckets {
   return { tableId: num(v.tableId), buckets: arr(v.buckets).map(num) };
 }
 
+function readDifference(value: unknown): G9DtTableDifference {
+  const v = obj(value);
+  return { tableId: num(v.tableId), rows: num(v.rows), differing: num(v.differing), buckets: num(v.buckets) };
+}
+
 export function readReconcileSummary(value: unknown): G9DtReconcileSummary | null {
   if (!isPlainObject(value)) return null;
   return {
@@ -412,6 +419,8 @@ export function readReconcileSummary(value: unknown): G9DtReconcileSummary | nul
     definitionHash: str(value.definitionHash),
     authHash: str(value.authHash),
     mismatched: arr(value.mismatched).map(readBuckets),
+    handOver: bool(value.handOver),
+    differences: arr(value.differences).map(readDifference),
   };
 }
 

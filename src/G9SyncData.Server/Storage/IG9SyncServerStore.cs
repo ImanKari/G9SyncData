@@ -342,6 +342,26 @@ public sealed class G9CStoreReconcileRequest
 
     /// <summary>G9RowBatch body layout of the frames this request produces (<see cref="G9SyncData.Protocol.G9SyncProtocol.NegotiateFrameVersion" />).</summary>
     public int FrameVersion { get; init; } = 1;
+
+    /// <summary>
+    ///     Asked ONCE, after every table's digest and before any key is listed, with the server's own digests of the tables that
+    ///     differ (ADR-0083). True = the difference goes to a snapshot pull: no key is listed and the final item says
+    ///     <see cref="G9CStoreReconcileItem.HandedOver" />. Null = never (an older client).
+    /// </summary>
+    public Func<IReadOnlyList<G9CStoreTableDigest>, bool>? HandOver { get; init; }
+}
+
+/// <summary>
+///     The server's own digest of one table at the reconciliation's snapshot (ADR-0083): 256 bucket counts and digests, and the cells
+///     of the buckets the device sampled (<see cref="G9DtTableDigest.SampleBuckets" />, 256 per bucket, in that order).
+/// </summary>
+public sealed class G9CStoreTableDigest
+{
+    public required int TableId { get; init; }
+    public required int[] Counts { get; init; }
+    public required long[] Digests { get; init; }
+    public int[] SampleCounts { get; init; } = [];
+    public long[] SampleDigests { get; init; } = [];
 }
 
 /// <summary>Either a key/version page or the final item carrying the snapshot and the mismatched buckets.</summary>
@@ -352,6 +372,9 @@ public sealed class G9CStoreReconcileItem
     public bool IsFinal { get; init; }
     public string? Snapshot { get; init; }
     public IReadOnlyList<G9DtTableBuckets> Mismatched { get; init; } = [];
+
+    /// <summary>The request's <see cref="G9CStoreReconcileRequest.HandOver" /> answered true: no key was listed.</summary>
+    public bool HandedOver { get; init; }
 }
 
 /// <summary>An effect recorded by a committed push and not yet delivered (ADR-0052).</summary>

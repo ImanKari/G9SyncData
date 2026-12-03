@@ -203,15 +203,15 @@ describe('provisioning in one bulk read and one batch', () => {
   it('a fresh database: same objects, tids and counter as the per-table path', async () => {
     const { batched, reference, calls } = await both([{ model: v1 }]);
     expect(batched).toEqual(reference);
-    // Fixed overhead (connections, PRAGMAs, metadata, the store's own column checks) + 1 bulk read + 1 batch — not
+    // Fixed overhead (connections, PRAGMAs, metadata, the store's own column checks, the 1.5.25 unconfirmed index) + 1 bulk read + 1 batch — not
     // ~11 calls per table (534 for the reference app's 47 tables before this change).
-    expect(calls[0]).toBeLessThanOrEqual(18);
+    expect(calls[0]).toBeLessThanOrEqual(19);
   });
 
   it('reopening with the same model: no change, and a handful of round trips', async () => {
     const { batched, reference, calls } = await both([{ model: v1 }, { model: v1 }]);
     expect(batched).toEqual(reference);
-    expect(calls[1]).toBeLessThanOrEqual(15);
+    expect(calls[1]).toBeLessThanOrEqual(16);
   });
 
   it('an evolved model: added column (ALTER + dirty masks reset), new index, appended table', async () => {

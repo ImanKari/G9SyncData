@@ -126,13 +126,22 @@ throws for any other direction.
 
 ## Reconciliation (`G9CSyncEngine.Reconcile.cs`, D-07)
 
-1. The client computes 256 bucket digests per table from its member rows (`protocol.md` for the hash).
-2. The server compares with its own, streams key/version/hash listings only for mismatched buckets, and ends with a
-   summary carrying the new cursor.
-3. Per mismatched bucket the client compares: rows missing or different locally are **fetched**; rows present and equal
-   gain **membership**; member rows the server no longer lists are **moved out**.
-4. Everything applies in one transaction; the cursor is stored. Only the difference moves, which replaces every
-   "reinitialize" and re-download workaround.
+1. The client computes 256 bucket digests per table from its member rows (`protocol.md` for the hash), plus 256 cells of
+   the sampled buckets 0 and 128 for a table of 1,000+ rows (`G9CSyncDigest.SampleBuckets`, ADR-0083).
+2. The server compares with its own and **decides** (ADR-0083): when the estimated differing rows reach
+   `ReconcileHandOverMinRows` and a share (`ReconcileHandOverRatio`, 30 %) or a count (`ReconcileHandOverRows`), or the cursor
+   needs a resync, the summary says `HandOver` and no key is listed. Otherwise it streams key/version/hash listings only for
+   mismatched buckets and ends with a summary carrying the new cursor. Both streams send heartbeats (sequence -1, no payload).
+3. **Hand-over:** `MarkForSnapshotAsync` marks every member row `unconfirmed` and clears the cursor in one transaction; the
+   staged pull of the same run downloads the subscription (snapshot files when large) and confirms each row it delivers; after its
+   last slice the rows still unconfirmed are moved out under the subscription's policy (event 20123; 20027 on the engine).
+   Ephemeral subscriptions and a store without `SupportsSnapshotHandOver` are never handed over.
+4. **Repair:** per mismatched bucket the client compares: rows missing or different locally are **fetched**; rows present and
+   equal gain **membership**; member rows the server no longer lists are **moved out**. Work is grouped by WHOLE buckets in bucket
+   order (`ReconcileApplyRows`), one FetchRows per `FetchKeysPerRequest` keys (capped at Hello's `MaxFetchKeys`); each group
+   applies in its own transaction, so a run cut short keeps the repaired buckets and the next digest skips them. Past
+   `ReconcileSnapshotThreshold` rows the client still hands over itself (the fallback for an older server).
+5. Progress reports `ReconcileStep` (Digesting, Listing, Fetching, Applying, HandedOver) with real row counts (`progress.md`).
 
 ## Subscriptions on the device
 
@@ -155,7 +164,7 @@ include those tables, debounced by `ChangesDebounce`. A poke is only a hint; cur
 | `MaxRetries` / `RetryBaseDelay` | 5 / 1 s |
 | `PullOnChangesAvailable` / `ChangesDebounce` | true / 2 s |
 | `ProgressMaxHz` | 10 |
-| `FetchKeysPerRequest` | 2000 |
+| `FetchKeysPerRequest` | 10,000, capped at the server's Hello `MaxFetchKeys` (2,000 for a server older than 1.5.25) |
 | `MaxFrameVersion` | 2 — the G9RowBatch layout asked for (ADR-0040); 1 = row-wise frames |
 | `StagedPullMaxAge` | 90 min (tokens live 2 h) |
 | `KeepDeletedFeedEntries` / `KeepRunReports` | 50 000 / 50 |
@@ -172,7 +181,7 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 |---|---|---|
 | `FailOnTypeMismatch` | false | fail the run with `G9S-MODEL-TYPE-MISMATCH` when the server dropped a column for its type (ADR-0061). Turn on in Debug builds |
 | `ReconcileApplyRows` | 20,000 | a reconcile fetches and applies in groups of this size (ADR-0066) |
-| `ReconcileSnapshotThreshold` | 100,000 | a difference this large hands over to a snapshot pull; 0 = never (ADR-0066) |
+| `ReconcileSnapshotThreshold` | 100,000 | the client-side fallback: a difference this large hands over to a snapshot pull; 0 = never (ADR-0066). The server decides first (ADR-0083) |
 | `StagedPullsMaxBytes` | 64 MiB | total size of kept stages before the oldest are pruned (ADR-0060) |
 | `MaxDecodedFrameBytes` | 64 MiB | decode budget per frame, on the pull and the reconcile path |
 
@@ -192,6 +201,6 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 - **Local store failures (ADR-0068)** are normalised from `IG9SyncLocalStoreFailure`: `G9S-LOCAL-CORRUPT` and
   `G9S-LOCAL-DISK-FULL` end the run; `G9S-LOCAL-BUSY` and `G9S-SRV-BUSY` are transient.
 - Event ids: 20019 push failure (was sharing 20013 with transient retry), 20021 stages pruned, 20022 model problems, 20023 push
-  split, 20024 reconcile handed over to snapshot, 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
+  split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
   is replanned as rows (ADR-0072), 20030 the split of the Connecting phase (TypeScript engine; transport, ephemeral sweep,
   subscriptions, hello, save — a field report). 20017 is retired.

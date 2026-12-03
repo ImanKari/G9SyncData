@@ -16,6 +16,21 @@ export const G9SyncDigest = {
   /** Number of first-level buckets. */
   BucketCount: 256,
 
+  /**
+   * The buckets whose second-level cells a client samples for the server's estimate of a difference (ADR-0083): a cell is the
+   * second byte of md5(key), 256 per sampled bucket.
+   */
+  SampleBuckets: [0, 128] as readonly number[],
+
+  /** A table with fewer member rows than this sends no sample. */
+  SampleMinRows: 1000,
+
+  /** The first two bytes of md5(key) as one number: bucket × 256 + cell (ADR-0083). */
+  getBucketAndCell(canonicalKey: string): number {
+    md5(utf8Encode(canonicalKey), HASH);
+    return ((HASH[0] as number) << 8) | (HASH[1] as number);
+  },
+
   /** Bucket of a canonical key. */
   getBucket(canonicalKey: string): number {
     md5(utf8Encode(canonicalKey), HASH);

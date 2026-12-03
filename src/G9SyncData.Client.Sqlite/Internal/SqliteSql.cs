@@ -38,6 +38,10 @@ internal static class SqliteSql
             subs INTEGER NOT NULL DEFAULT 0,
             rejected INTEGER NOT NULL DEFAULT 0,
             deleted INTEGER NOT NULL DEFAULT 0,
+            unconfirmed INTEGER NOT NULL DEFAULT 0,
+            bkt INTEGER NULL,
+            rh INTEGER NULL,
+            rh_ver INTEGER NULL,
             PRIMARY KEY (tid, pk)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS g9_rows_dirty ON g9_rows (local_seq) WHERE dirty <> 0;
         CREATE INDEX IF NOT EXISTS g9_rows_feed ON g9_rows (tid, local_seq);
@@ -98,6 +102,12 @@ internal static class SqliteSql
             tid INTEGER NOT NULL, pk TEXT NOT NULL, disposition INTEGER NOT NULL, reason INTEGER NOT NULL, rule TEXT NULL, at_utc INTEGER NOT NULL,
             PRIMARY KEY (tid, pk)) WITHOUT ROWID;
         """;
+
+    /// <summary>
+    ///     The rows whose membership waits for a snapshot's confirmation (ADR-0083): empty except between a reconciliation's hand-over and
+    ///     the end of the snapshot pull, so the sweep after a pull reads nothing when nothing was handed over.
+    /// </summary>
+    public const string UnconfirmedIndex = "CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0";
 
     /// <summary>Command mode (ADR-0025): local effects of a command being recorded.</summary>
     public const string CommandMode = "(SELECT applying FROM g9_ctx WHERE id = 1) = 2";

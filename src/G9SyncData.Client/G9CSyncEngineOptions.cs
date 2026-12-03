@@ -26,7 +26,11 @@ public sealed class G9CSyncEngineOptions
 
     public double ProgressMaxHz { get; set; } = 10;
 
-    public int FetchKeysPerRequest { get; set; } = 2000;
+    /// <summary>
+    ///     Keys per FetchRows request of a reconciliation, within the most the server announces at Hello (ADR-0083; an older server
+    ///     announces nothing and gets 2,000). Default 10,000.
+    /// </summary>
+    public int FetchKeysPerRequest { get; set; } = 10_000;
 
     /// <summary>
     ///     Rows a reconciliation fetches before it applies them and lets them go (ADR-0066); rounded up to whole fetch requests. The

@@ -70,6 +70,7 @@ import {
   EPHEMERAL_SLOT,
   keyExpression,
   METADATA,
+  UNCONFIRMED_INDEX,
   modelHash,
   quote,
 } from './sql.js';
@@ -176,6 +177,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         if (asNumber(await connection.scalar("SELECT count(*) FROM pragma_table_info('g9_subscriptions') WHERE name = 'move_out_policy'")) === 0) {
           await connection.exec('ALTER TABLE g9_subscriptions ADD COLUMN move_out_policy INTEGER NULL');
         }
+        if (asNumber(await connection.scalar("SELECT count(*) FROM pragma_table_info('g9_rows') WHERE name = 'unconfirmed'")) === 0) {
+          // Stores created before 1.5.25 (ADR-0083): memberships awaiting a snapshot's confirmation, and the cached bucket and row hash.
+          await connection.exec(
+            'ALTER TABLE g9_rows ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0; ALTER TABLE g9_rows ADD COLUMN bkt INTEGER NULL; ' +
+              'ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL',
+          );
+        }
+        await connection.exec(UNCONFIRMED_INDEX);
         if ((await meta(connection, 'client_id')) === null) await setMeta(connection, 'client_id', newGuid());
         if ((await meta(connection, 'next_batch_id')) === null) await setMeta(connection, 'next_batch_id', '1');
         await this._verifyIncarnation(connection);
@@ -679,6 +688,13 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
   }
 
   // ================================================================ reconcile
+
+  /** ADR-0083: this store confirms a snapshot's rows and sweeps the rest, so the server may hand a large reconciliation over. */
+  readonly supportsSnapshotHandOver = true;
+
+  markForSnapshot(subscriptionKey: string, tables: readonly G9DtNegotiatedTable[]): Promise<number> {
+    return apply.markForSnapshot(this, subscriptionKey, tables);
+  }
 
   computeDigest(subscriptionKey: string, table: G9DtNegotiatedTable): Promise<G9DtTableDigest> {
     return query.computeDigest(this, subscriptionKey, table);

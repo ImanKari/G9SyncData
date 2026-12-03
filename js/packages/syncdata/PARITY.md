@@ -75,6 +75,12 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   keys) goes the same way (`moveOutMany`): every membership update queued and flushed once, then the released rows
   disposed in bulk — same database as `moveOut` row by row (`test/moveout.test.ts`); row by row for an ephemeral
   subscription, a Keep policy, duplicate keys or a foreign trigger.
+- **Reconcile digest (ADR-0083).** The .NET store streams member rows through native MD5; the TypeScript store caches each
+  row's bucket/cell (`bkt`), hash (`rh`) and hashed version (`rh_ver`) in `g9_rows`, fills the stale ones in batches of 10,000 (one
+  upsert each), and computes the 256 digests and the sampled cells in ONE aggregate (XOR from bit sums, three lanes of 21 bits). Same
+  digests (`test/reconcileHandOver.test.ts` against the uncached computation); a table with computed digest columns is hashed as before.
+  Hand-over (`markForSnapshot`, the unconfirmed sweep after the last slice), heartbeats skipped, `maxFetchKeys` cap and
+  `reconcileStep` progress are the same on both.
 - **Provisioning.** `initialize` reads everything its decisions need (g9_tables, the tables and their columns, the
   triggers, the AUTOINCREMENT counter) in ONE driver call and runs the resulting statements in ONE batch, in the order
   the .NET store's per-table `ProvisionTable` runs them; a new table gets its tid explicitly (the value AUTOINCREMENT

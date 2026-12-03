@@ -93,6 +93,11 @@ The second half of the requirement map (the first: `testing-proofs.md`).
 | `A_snapshot_page_deep_in_a_large_part_reads_only_about_its_own_rows_of_the_tracking_table` | EXPLAIN ANALYZE of the real page at 15,000 of 20,000 rows: ≤ 3 × page per relation (15,621 without the bound) |
 | `A_delta_page_deep_in_a_large_part_reads_only_about_its_own_rows_of_the_base_table` | same for a delta page (25,000 pots without the bound) |
 | `A_large_key_set_refreshes_its_tables_statistics_so_a_deep_page_is_read_in_key_order_without_a_sort` | `ANALYZE` after a large build; no Sort / Bitmap Heap Scan; the part still delivers every row once, in order |
+| **Recovery/ReconcileHandOverTests** (ADR-0083) | |
+| `A_large_difference_is_handed_over_to_a_snapshot_and_rows_the_server_lacks_are_swept` | no FetchRows; rows the server never had swept; no `unconfirmed` left; a pending change pushed and kept; cursor set; settled |
+| `A_small_difference_is_still_repaired_key_by_key` | below the ratio the repair path runs |
+| `A_repair_cut_short_keeps_the_groups_it_applied` | a FetchRows stream broken after the first group: that group stays applied, the next run completes |
+| Unit `Server/ReconcileHandOverTests`; TS `test/reconcileHandOver.test.ts` | the estimate within 40 % at 0.1-100 %, the decision under the options, heartbeats and their cancellation; TS cached digest = row-by-row digest, `markForSnapshot`, `reconcileStep` |
 
 `SyncClient.SyncUntilSettledAsync` tolerates the conservative `ResyncRequired` a freshly purged tombstone can report under parallel load (LES-0029).
 

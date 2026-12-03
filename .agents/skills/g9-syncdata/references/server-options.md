@@ -38,7 +38,11 @@ scope that reads other tables inside a **function** must be listed in `G9CPostgr
 | `PageRows` | 2000 | rows per pull chunk |
 | `MaxPushRows` / `MaxPushBytes` | 50 000 / 128 MiB | per push; announced in Hello, devices batch to them and reject a single row larger than the byte limit locally (`G9S-REJ-TOO-LARGE`, ADR-0037) |
 | `MaxRejectionsPerPush` | 50 | above it the push fails as a whole (`G9S-REJ-TOO-MANY`) |
-| `MaxFetchKeys` | 10 000 | per reconcile fetch |
+| `MaxFetchKeys` | 10 000 | per reconcile fetch; announced in Hello (`MaxFetchKeys`), devices cap `FetchKeysPerRequest` to it |
+| `ReconcileHandOverRatio` | 0.3 | a reconcile whose estimated differing rows reach this share of the rows is handed over to a snapshot; 0 = off (ADR-0083) |
+| `ReconcileHandOverRows` | 0 (off) | ... or reach this many rows |
+| `ReconcileHandOverMinRows` | 2 000 | never hand over fewer differing rows (a key repair is cheaper) - a resync too |
+| `StreamHeartbeatInterval` | 15 s | heartbeat chunks on Reconcile and FetchRows while the next is not ready; zero = off |
 | `TombstoneRetention` | 30 days | clients offline longer reconcile |
 | `CleanupInterval` | 6 h | tombstone purge timer |
 | `EnableChangeNotifications` | true | LISTEN for committed changes (drives pokes) |

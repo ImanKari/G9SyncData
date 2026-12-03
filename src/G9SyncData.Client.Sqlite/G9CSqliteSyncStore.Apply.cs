@@ -159,6 +159,13 @@ public sealed partial class G9CSqliteSyncStore
                         .Where(part => part is { Kind: G9EPullPartKind.SnapshotFile, File: not null })
                         .GroupBy(part => part.SubscriptionKey, StringComparer.Ordinal)
                         .ToDictionary(group => group.Key, group => ToUnixMs(group.Min(part => part.File!.SnapshotUtc)), StringComparer.Ordinal);
+
+                    // A subscription downloaded from no cursor is complete now: what it held unconfirmed left its scope (ADR-0083).
+                    foreach (var cursor in staged.Plan.Cursors)
+                    {
+                        if (staged.PlannedFromCursors.TryGetValue(cursor.Key, out var from) && from is null) SweepUnconfirmed(context, cursor.Key);
+                    }
+
                     foreach (var cursor in staged.Plan.Cursors)
                     {
                         var update = "UPDATE g9_subscriptions SET cursor = $c, definition_hash = $d, auth_hash = $a, state = 0, error_code = NULL, " +
@@ -661,7 +668,7 @@ public sealed partial class G9CSqliteSyncStore
         var rowMeta = context.GetRowStatement("rowmeta",
             () => "INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0) " +
                   "ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, " +
-                  "dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0");
+                  "unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0");
 
         // For a row whose values did not change: its metadata is written only when the metadata itself differs - a new version, a new
         // membership bit, a flag to clear. local_seq then stays where it was, so the change feed does not announce a row that did not
@@ -669,8 +676,9 @@ public sealed partial class G9CSqliteSyncStore
         var rowMetaUnchanged = context.GetRowStatement("rowmeta-unchanged",
             () => "INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0) " +
                   "ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, " +
-                  "dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 " +
-                  "WHERE server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0");
+                  "unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 " +
+                  "WHERE server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0 " +
+                  "OR (unconfirmed & excluded.subs) <> 0");
         var dirtyTable = context.HasDirty(table.Tid);
         Span<byte> keyBuffer = stackalloc byte[40];
 
@@ -845,7 +853,7 @@ public sealed partial class G9CSqliteSyncStore
     {
         var command = context.GetCommand("member", () =>
         {
-            var created = Command(context.Connection, context.Transaction, "UPDATE g9_rows SET subs = subs | $b WHERE tid = $t AND pk = $pk AND deleted = 0");
+            var created = Command(context.Connection, context.Transaction, "UPDATE g9_rows SET subs = subs | $b, unconfirmed = unconfirmed & ~$b WHERE tid = $t AND pk = $pk AND deleted = 0");
             created.Parameters.Add("$b", SqliteType.Integer);
             created.Parameters.Add("$t", SqliteType.Integer);
             created.Parameters.Add("$pk", SqliteType.Text);

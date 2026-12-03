@@ -98,7 +98,29 @@ public sealed class G9CSyncServerOptions
     /// <summary>A push with more rejected rows than this fails as a whole (<c>G9S-REJ-TOO-MANY</c>): it signals a systematic bug, not bad rows.</summary>
     public int MaxRejectionsPerPush { get; set; } = 50;
 
+    /// <summary>The most keys one FetchRows request may name; announced to clients at Hello (ADR-0083).</summary>
     public int MaxFetchKeys { get; set; } = 10_000;
+
+    /// <summary>
+    ///     A reconciliation whose estimated difference is at least this share of the subscription's rows is handed over to a staged
+    ///     snapshot pull instead of being repaired key by key (ADR-0083). 0 = never by share. Default 0.3.
+    /// </summary>
+    public double ReconcileHandOverRatio { get; set; } = 0.3;
+
+    /// <summary>
+    ///     A difference of at least this many rows is handed over whatever its share (ADR-0083). 0 = off (default): the snapshot downloads
+    ///     every table of the subscription, so the share is the better rule.
+    /// </summary>
+    public long ReconcileHandOverRows { get; set; }
+
+    /// <summary>A difference below this many rows is always repaired key by key, whatever its share (ADR-0083). Default 2,000.</summary>
+    public long ReconcileHandOverMinRows { get; set; } = 2_000;
+
+    /// <summary>
+    ///     How often a Reconcile or FetchRows stream sends a heartbeat chunk (no payload) while nothing else is ready, so a client's idle
+    ///     watchdog (120 s by default) fires only on a dead server (ADR-0083). Zero = no heartbeats. Default 15 s.
+    /// </summary>
+    public TimeSpan StreamHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
     /// <summary>How long delete tombstones are kept. A client offline longer than this reconciles instead of pulling a delta.</summary>
     public TimeSpan TombstoneRetention { get; set; } = TimeSpan.FromDays(30);

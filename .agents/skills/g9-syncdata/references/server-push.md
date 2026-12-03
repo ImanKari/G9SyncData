@@ -96,7 +96,8 @@ One `REPEATABLE READ` transaction, so digests, listings and the returned snapsho
 
 1. `pg_current_snapshot()` becomes the cursor returned in the summary.
 2. Per table: `SELECT bucket, count(*), bit_xor(row_hash) … WHERE scope AND when GROUP BY bucket` (hash SQL in
-   `protocol.md`), compared with the client's 256 counts and digests. For scopes that use key tables the predicate is
+   `protocol.md`; when the device sent a sample, `GROUP BY bucket, cell` for the sampled buckets in the same query), compared with
+   the client's 256 counts and digests. ALL tables are digested before any key is listed. For scopes that use key tables the predicate is
    emitted bare (no `coalesce`), so an `EXISTS` can become a join.
 2b. **With the digest cache** (`UseDigestCache`, ADR-0024 amendment, `G9CPostgresSyncStore.DigestCache.cs`): before step 2 the
    store checks the view's entry OUT and proves it exact at this snapshot — same epoch; `max_removed_xid` of the view's tables
@@ -109,7 +110,19 @@ One `REPEATABLE READ` transaction, so digests, listings and the returned snapsho
    only when some bucket differs, the scope's keys are first materialised into `g9_rk_<n>` (a temp table, `ON COMMIT DROP`, in
    the same REPEATABLE READ transaction, so exactly its snapshot); pages then choose their keys from it first
    (`bucket = ANY(@buckets) AND key > @after ORDER BY key LIMIT @page`) and join, as key-set pages do.
-4. The final item carries the snapshot and the mismatched buckets.
+   **Hand-over (ADR-0083):** between the digests and step 3 the engine's `HandOver` callback gets every table's digest;
+   `G9CReconcileEstimate` estimates the differing rows (per-row probability p from Σ(1-(1-p)^n) = mismatched observations over
+   buckets and sampled cells, by bisection; never fewer than the mismatched buckets) and answers true when they reach
+   `ReconcileHandOverMinRows` and `ReconcileHandOverRatio` × rows or `ReconcileHandOverRows`, or the cursor needs a resync (epoch,
+   unreadable, ahead, past the horizon). Then no key is listed and the final item has `HandedOver` (event 21030). A request
+   without `HandOver = true` (an older client, an ephemeral subscription) is never handed over.
+4. The final item carries the snapshot and the mismatched buckets; the summary also carries `Differences` (per table: rows,
+   estimated differing, mismatched buckets).
+5. **Heartbeats:** Reconcile and FetchRows are wrapped in `G9CStreamHeartbeats`: while the next item is not ready, a chunk
+   with sequence -1 and no payload leaves every `StreamHeartbeatInterval` (15 s), so the device's idle watchdog fires only when
+   the server is gone. Every client since 0.1 skips a chunk without a payload.
+6. **FetchRows** (`G9CPostgresSyncStore.Read.cs`): ONE query per request - `key = ANY(@keys)` with the scope as a plain
+   `(scope) AND (when)` predicate for key-table scopes (ADR-0030 shape) - and each page leaves as soon as it is full.
 
 ## Notifications
 

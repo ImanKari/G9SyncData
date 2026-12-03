@@ -678,6 +678,13 @@ export interface G9SyncClientStore {
   discardStagedPull(runId: string, signal?: AbortSignal): Promise<void>;
 
   computeDigest(subscriptionKey: string, table: G9DtNegotiatedTable, signal?: AbortSignal): Promise<G9DtTableDigest>;
+  /**
+   * ADR-0083: the store marks a subscription's rows unconfirmed ({@link markForSnapshot}) and, after a staged pull from no cursor,
+   * moves out what that pull did not confirm. A store without it is never handed over: the server lists keys as before.
+   */
+  readonly supportsSnapshotHandOver?: boolean;
+  /** Marks every member row of the subscription's tables unconfirmed and clears its cursor, in one transaction; returns the rows marked. */
+  markForSnapshot?(subscriptionKey: string, tables: readonly G9DtNegotiatedTable[], signal?: AbortSignal): Promise<number>;
   readLocalEntries(
     subscriptionKey: string,
     table: G9DtNegotiatedTable,

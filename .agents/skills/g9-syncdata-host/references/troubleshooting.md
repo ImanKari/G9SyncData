@@ -21,6 +21,7 @@ guess. Codes: `.agents/skills/g9-syncdata/references/error-codes.md`.
 |---|---|---|
 | One column always stale on devices | the column's declared type differs from the server's: dropped from negotiation both ways | declare the database type; `FailOnTypeMismatch` in Debug (`contract-design.md`) |
 | `NOT NULL constraint failed: T.C` after an upgrade, the whole pull rolled back | an undeclared NOT NULL column created by an older engine | declare it on the mirror entity |
+| A forced or scheduled reconciliation of a large subscription takes minutes, the bar stuck in Reconciling | below 1.5.25: a difference under 100k rows was repaired key by key (per-row statements over the bridge), and a long server query could trip the idle watchdog | 1.5.25 on BOTH sides: the server hands a large difference over to a snapshot (`ReconcileHandOverRatio`), heartbeats keep the stream alive; show `ReconcileStep` as the sub-label |
 | A slow first download on some devices only | a trigger the library does not own turned the fast path off | `G9CApplyReport.Diagnostics.ForeignTriggers` names it; retire it (`device-health.md`) |
 | Rows the user should no longer see stay | a permission read only inside a scope query (no auth-hash change), or adopted rows nobody claims | a server parameter (permission stamp); `ReleaseUnclaimedRowsAsync` |
 | A When filter never moves rows out | it reads a column that is not synced | sync the column or change the filter (refused at start since 1.5.19) |

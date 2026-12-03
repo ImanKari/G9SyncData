@@ -26,8 +26,11 @@ public sealed partial class G9CPostgresSyncStore
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken).ConfigureAwait(false);
         var snapshot = await ScalarAsync<string>(connection, transaction, "SELECT pg_current_snapshot()::text", cancellationToken).ConfigureAwait(false);
 
+        // Phase 1: every table's digest, so a hand-over is decided on the whole subscription before a single key is listed (ADR-0083).
         var mismatched = new List<G9DtTableBuckets>();
         var exactEntries = new List<G9SyncData.Server.Caching.G9CDigestCacheEntry>();
+        var differing = new List<(int Index, PgTable Table, PgScope Scope, G9SyncData.Server.Caching.G9CDigestCacheEntry? Entry, List<int> Buckets)>();
+        var serverDigests = new List<G9CStoreTableDigest>();
         for (var index = 0; index < request.Tables.Count; index++)
         {
             var item = request.Tables[index];
@@ -37,12 +40,23 @@ public sealed partial class G9CPostgresSyncStore
             // The digest cache (ADR-0024) answers only with an entry proven exact at this snapshot; otherwise the database does.
             var entry = await GetExactDigestEntryAsync(connection, transaction, table, request, item, scope, snapshot, cancellationToken).ConfigureAwait(false);
             if (entry is not null) exactEntries.Add(entry);
-            var buckets = entry is not null
-                ? MismatchedBuckets(entry, item.Digest)
-                : await FindMismatchedBucketsAsync(connection, transaction, table, request.Subscription, item, scope, cancellationToken).ConfigureAwait(false);
+            var digest = entry is not null
+                ? DigestFromEntry(entry, item.Digest)
+                : await ReadServerDigestAsync(connection, transaction, table, request.Subscription, item, scope, cancellationToken).ConfigureAwait(false);
+            var buckets = MismatchedBuckets(digest, item.Digest);
             if (buckets.Count == 0) continue;
             mismatched.Add(new G9DtTableBuckets { TableId = table.TableId, Buckets = buckets });
+            differing.Add((index, table, scope, entry, buckets));
+            serverDigests.Add(digest);
+        }
 
+        var handedOver = differing.Count > 0 && request.HandOver?.Invoke(serverDigests) == true;
+
+        // Phase 2: the keys of the mismatched buckets - none when the difference went to a snapshot.
+        foreach (var (index, table, scope, entry, buckets) in differing)
+        {
+            if (handedOver) break;
+            var item = request.Tables[index];
             if (entry is not null)
             {
                 foreach (var (frame, rows) in KeyVersionPagesFromEntry(table, entry, buckets, request.PageRows, request.FrameVersion))
@@ -74,7 +88,7 @@ public sealed partial class G9CPostgresSyncStore
 
         // Only after commit: an entry is exact at a snapshot this transaction really read.
         foreach (var entry in exactEntries) DigestCache.CheckIn(entry);
-        yield return new G9CStoreReconcileItem { IsFinal = true, Snapshot = snapshot, Mismatched = mismatched };
+        yield return new G9CStoreReconcileItem { IsFinal = true, Snapshot = snapshot, Mismatched = mismatched, HandedOver = handedOver };
     }
 
     /// <summary>
@@ -99,14 +113,77 @@ public sealed partial class G9CPostgresSyncStore
         return name;
     }
 
-    private async Task<List<int>> FindMismatchedBucketsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table,
+    private static List<int> MismatchedBuckets(G9CStoreTableDigest server, G9DtTableDigest device)
+    {
+        var mismatched = new List<int>();
+        for (var bucket = 0; bucket < G9CSyncDigest.BucketCount; bucket++)
+        {
+            if (server.Counts[bucket] != device.Counts[bucket] || server.Digests[bucket] != device.Digests[bucket]) mismatched.Add(bucket);
+        }
+
+        return mismatched;
+    }
+
+    /// <summary>The buckets the device sampled, when it sent a well-formed sample (256 cells each); otherwise none (ADR-0083).</summary>
+    private static int[] SampleOf(G9DtTableDigest device)
+    {
+        var buckets = device.SampleBuckets;
+        if (buckets is not { Count: > 0 } || buckets.Count > 16 || buckets.Any(b => b is < 0 or >= G9CSyncDigest.BucketCount)) return [];
+        if (buckets.Distinct().Count() != buckets.Count) return [];
+        var cells = buckets.Count * G9CSyncDigest.BucketCount;
+        return device.SampleCounts?.Length == cells && device.SampleDigests?.Length == cells ? buckets.ToArray() : [];
+    }
+
+    /// <summary>The server's digest from an exact cache entry; the sampled cells are hashed from its keys (ADR-0083).</summary>
+    private static G9CStoreTableDigest DigestFromEntry(G9SyncData.Server.Caching.G9CDigestCacheEntry entry, G9DtTableDigest device)
+    {
+        var sample = SampleOf(device);
+        var counts = new int[sample.Length * G9CSyncDigest.BucketCount];
+        var digests = new long[counts.Length];
+        if (sample.Length > 0)
+        {
+            var position = SamplePositions(sample);
+            foreach (var (key, version) in entry.Keys.Enumerate())
+            {
+                var both = G9CSyncDigest.GetBucketAndCell(key);
+                var at = position[both >> 8];
+                if (at < 0) continue;
+                var cell = at * G9CSyncDigest.BucketCount + (both & 0xFF);
+                counts[cell]++;
+                digests[cell] ^= G9CSyncDigest.GetRowHash(key, version);
+            }
+        }
+
+        return new G9CStoreTableDigest
+        {
+            TableId = device.TableId, Counts = entry.Counts.ToArray(), Digests = entry.Digests.ToArray(), SampleCounts = counts, SampleDigests = digests
+        };
+    }
+
+    private static int[] SamplePositions(int[] sample)
+    {
+        var position = new int[G9CSyncDigest.BucketCount];
+        Array.Fill(position, -1);
+        for (var i = 0; i < sample.Length; i++) position[sample[i]] = i;
+        return position;
+    }
+
+    /// <summary>
+    ///     The server's bucket digests of one table - and the cells of the buckets the device sampled - in ONE pass over the scope
+    ///     (ADR-0083).
+    /// </summary>
+    private async Task<G9CStoreTableDigest> ReadServerDigestAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table,
         G9CResolvedSubscription subscription, G9CStoreReconcileTable item, PgScope scope, CancellationToken ct)
     {
         var definition = subscription.Definition;
         var keyText = PgTypes.KeyText(table.Model.KeyType, "t." + table.Key.Quoted);
         var when = item.Include.WhenSql is null ? "true" : Bind(item.Include.WhenSql, "t", definition);
-        var serverCounts = new int[G9CSyncDigest.BucketCount];
-        var serverDigests = new long[G9CSyncDigest.BucketCount];
+        var sample = SampleOf(item.Digest);
+        var position = SamplePositions(sample);
+        var counts = new int[G9CSyncDigest.BucketCount];
+        var digests = new long[G9CSyncDigest.BucketCount];
+        var sampleCounts = new int[sample.Length * G9CSyncDigest.BucketCount];
+        var sampleDigests = new long[sampleCounts.Length];
 
         // One pass over the scope, so the planner should see the scope as a plain condition: in a WHERE clause NULL already
         // rejects a row, and coalesce would hide an EXISTS from the join planner (ADR-0030). The v1 shape is kept for scopes
@@ -115,28 +192,36 @@ public sealed partial class G9CPostgresSyncStore
             ? $"({BindScope(scope, "t", definition, "p_")}) AND ({when})"
             : $"coalesce(({BindScope(scope, "t", definition, "p_")}), false) AND coalesce(({when}), false)";
         var source = $"FROM {table.BaseName} AS t LEFT JOIN {table.TrackingName} AS k ON k.{table.Key.Quoted} = t.{table.Key.Quoted} WHERE {predicate}";
-        await using (var command = Command(connection, transaction,
-                         $"SELECT get_byte(decode(md5({keyText}), 'hex'), 0) AS bucket, count(*)::int, bit_xor({RowHashSql(table, item.ComputedColumns)}) " +
-                         source + " GROUP BY 1"))
+        var sql = sample.Length == 0
+            ? $"SELECT get_byte(decode(md5({keyText}), 'hex'), 0) AS bucket, -1, count(*)::int, bit_xor({RowHashSql(table, item.ComputedColumns)}) " +
+              source + " GROUP BY 1"
+            : "SELECT get_byte(g9m, 0), CASE WHEN get_byte(g9m, 0) = ANY(@g9_sample) THEN get_byte(g9m, 1) ELSE -1 END, count(*)::int, bit_xor(g9h) " +
+              $"FROM (SELECT decode(md5({keyText}), 'hex') AS g9m, {RowHashSql(table, item.ComputedColumns)} AS g9h {source}) AS g9d GROUP BY 1, 2";
+        await using (var command = Command(connection, transaction, sql))
         {
             BindSubscription(command.Parameters, subscription, "p_");
             BindScopeParameters(command.Parameters, scope, "p_");
+            if (sample.Length > 0) command.Parameters.Add(P("g9_sample", NpgsqlDbType.Array | NpgsqlDbType.Integer, sample));
             await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
                 var bucket = reader.GetInt32(0);
-                serverCounts[bucket] = reader.GetInt32(1);
-                serverDigests[bucket] = reader.GetInt64(2);
+                var cell = reader.GetInt32(1);
+                var count = reader.GetInt32(2);
+                var digest = reader.GetInt64(3);
+                counts[bucket] += count;
+                digests[bucket] ^= digest;
+                if (cell < 0 || position[bucket] < 0) continue;
+                var at = position[bucket] * G9CSyncDigest.BucketCount + cell;
+                sampleCounts[at] = count;
+                sampleDigests[at] = digest;
             }
         }
 
-        var mismatched = new List<int>();
-        for (var bucket = 0; bucket < G9CSyncDigest.BucketCount; bucket++)
+        return new G9CStoreTableDigest
         {
-            if (serverCounts[bucket] != item.Digest.Counts[bucket] || serverDigests[bucket] != item.Digest.Digests[bucket]) mismatched.Add(bucket);
-        }
-
-        return mismatched;
+            TableId = table.TableId, Counts = counts, Digests = digests, SampleCounts = sampleCounts, SampleDigests = sampleDigests
+        };
     }
 
     private async Task<(byte[]? Frame, int Rows, int KeysRead, string? LastKey)> ReadKeyVersionsPageAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,

@@ -185,6 +185,8 @@ export interface G9DtHelloResult {
   subscriptions: G9DtSubscriptionState[];
   maxPushRows: number;
   maxPushBytes: number;
+  /** The most keys the server accepts in one FetchRows request (ADR-0083); 0 from an older server, whose default was 10,000. */
+  maxFetchKeys?: number;
   error?: G9DtSyncError | null;
   /** The server's id of the client model this Hello was negotiated from (1.5.21); null from an older server. */
   modelHash?: string | null;
@@ -409,6 +411,15 @@ export interface G9DtTableDigest {
   digests: G9Long[];
   /** 256 bucket row counts. */
   counts: number[];
+  /**
+   * The sampled buckets (ADR-0083, `G9SyncDigest.SampleBuckets`) whose 256 second-level cells follow in sampleDigests /
+   * sampleCounts, bucket by bucket - the server's estimate of how many rows really differ. Empty for a small table.
+   */
+  sampleBuckets?: number[];
+  /** 256 cell digests per sampled bucket. */
+  sampleDigests?: G9Long[];
+  /** 256 cell row counts per sampled bucket. */
+  sampleCounts?: number[];
 }
 
 export interface G9DtReconcileRequest {
@@ -416,6 +427,19 @@ export interface G9DtReconcileRequest {
   subscription: G9DtSubscriptionRef;
   tables: G9DtTableDigest[];
   frameVersion: number;
+  /** The client takes a hand-over to a snapshot pull (ADR-0083); false from older clients. */
+  handOver?: boolean;
+}
+
+/** The server's view of one table's difference (ADR-0083). */
+export interface G9DtTableDifference {
+  tableId: number;
+  /** Rows of the table in the subscription: the larger of the server's and the device's count. */
+  rows: number;
+  /** Estimated rows that differ. */
+  differing: number;
+  /** Buckets that differ. */
+  buckets: number;
 }
 
 export interface G9DtTableBuckets {
@@ -428,6 +452,10 @@ export interface G9DtReconcileSummary {
   definitionHash: string;
   authHash: string;
   mismatched: G9DtTableBuckets[];
+  /** The server judged the difference a download (ADR-0083): it listed no keys; the client clears the cursor. */
+  handOver: boolean;
+  /** The server's estimate per table that differs (ADR-0083); empty from older servers. */
+  differences: G9DtTableDifference[];
 }
 
 export interface G9DtFetchRowsRequest {

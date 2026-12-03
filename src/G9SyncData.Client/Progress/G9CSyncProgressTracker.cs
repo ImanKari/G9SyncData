@@ -46,6 +46,7 @@ internal sealed class G9CSyncProgressTracker : IDisposable
     private long _bytesTotal;
     private long _lastPublish;
     private bool _realSignal;
+    private G9EReconcileStep _reconcileStep;
     private bool _terminal;
     private bool _cancelPending;
     private bool _disposed;
@@ -126,6 +127,7 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             _bytesTotal = Math.Max(0, bytesTotal);
             _fraction = 0;
             _realSignal = false;
+            _reconcileStep = G9EReconcileStep.None;
             _phaseExpectedMs = expected;
             _phaseClock.Restart();
             _timer.Change(200, 200);
@@ -152,6 +154,29 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             _realSignal = _rowsTotal > 0 || _bytesTotal > 0;
             AdvanceLocked(fraction);
             sample = SampleLocked(force: false);
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>
+    ///     Reports a reconciliation's step (ADR-0083): real counts for the app to show, and the 0..1 fraction of the phase they amount to.
+    /// </summary>
+    public void ReportReconcile(G9EReconcileStep step, long rowsDone, long rowsTotal, double fraction, string? table, string? subscriptionKey)
+    {
+        G9DtSyncProgress? sample;
+        lock (_lock)
+        {
+            if (_terminal || _disposed || _phase != G9ESyncPhase.Reconciling) return;
+            var changed = step != _reconcileStep;
+            _reconcileStep = step;
+            _rowsDone = Math.Max(0, rowsDone);
+            _rowsTotal = Math.Max(0, rowsTotal);
+            _table = table;
+            if (subscriptionKey is not null) _subscription = subscriptionKey;
+            _realSignal = true;
+            AdvanceLocked(fraction);
+            sample = SampleLocked(force: changed);
         }
 
         Emit(sample);
@@ -267,7 +292,10 @@ internal sealed class G9CSyncProgressTracker : IDisposable
         }
 
         return new G9DtSyncProgress(_runId, _phase, _overall, _fraction, _rowsDone, _rowsTotal, _bytesDone, _bytesTotal, _subscription, _table,
-            rowsPerSecond, eta, SafeQueued(), _postStep, _cancelPending);
+            rowsPerSecond, eta, SafeQueued(), _postStep, _cancelPending)
+        {
+            ReconcileStep = _phase == G9ESyncPhase.Reconciling ? _reconcileStep : G9EReconcileStep.None
+        };
     }
 
     private int SafeQueued()

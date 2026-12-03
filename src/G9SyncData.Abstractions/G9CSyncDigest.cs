@@ -29,6 +29,32 @@ public static class G9CSyncDigest
     /// <summary>Number of first-level buckets.</summary>
     public const int BucketCount = 256;
 
+    /// <summary>
+    ///     The buckets whose second-level cells a client samples for the server's estimate of a difference (ADR-0083): a cell is the
+    ///     second byte of <c>md5(canonicalKey)</c>, so each sampled bucket has 256 cells. SQL: <c>get_byte(decode(md5(key), 'hex'), 1)</c>.
+    /// </summary>
+    public static IReadOnlyList<int> SampleBuckets { get; } = [0, 128];
+
+    /// <summary>A table with fewer member rows than this sends no sample: its difference is cheap to repair whatever it is.</summary>
+    public const int SampleMinRows = 1000;
+
+    /// <summary>The first two bytes of <c>md5(canonicalKey)</c> as one number: bucket × 256 + cell (ADR-0083).</summary>
+    public static int GetBucketAndCell(ReadOnlySpan<byte> canonicalKeyUtf8)
+    {
+        Span<byte> hash = stackalloc byte[16];
+        G9CMd5.HashData(canonicalKeyUtf8, hash);
+        return (hash[0] << 8) | hash[1];
+    }
+
+    /// <summary>The first two bytes of <c>md5(canonicalKey)</c> as one number: bucket × 256 + cell (ADR-0083).</summary>
+    public static int GetBucketAndCell(string canonicalKey)
+    {
+        ArgumentNullException.ThrowIfNull(canonicalKey);
+        Span<byte> hash = stackalloc byte[16];
+        HashUtf8(canonicalKey, hash);
+        return (hash[0] << 8) | hash[1];
+    }
+
     /// <summary>Bucket of a canonical key.</summary>
     public static int GetBucket(string canonicalKey)
     {

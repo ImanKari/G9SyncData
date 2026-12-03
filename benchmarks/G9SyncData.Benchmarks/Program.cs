@@ -51,6 +51,13 @@ if (args.Contains("--merge", StringComparer.Ordinal))
     return;
 }
 
+if (args.Contains("--reconcile", StringComparer.Ordinal))
+{
+    var labelIndex = Array.IndexOf(args, "--label");
+    await ReconcileBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"), labelIndex >= 0 && labelIndex + 1 < args.Length ? args[labelIndex + 1] : "latest");
+    return;
+}
+
 if (args.Contains("--scopes", StringComparer.Ordinal))
 {
     await ScopeBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"));

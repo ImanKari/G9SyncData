@@ -192,7 +192,11 @@ public sealed partial class G9CSyncEngine
                     {
                         try
                         {
-                            var report = await ReconcileSubscriptionAsync(subscription, definitions[subscription.Name], negotiated, ct).ConfigureAwait(false);
+                            // Real counts inside the step (ADR-0083): the bar moves by the subscription's share, the app shows the counts.
+                            var index = done;
+                            var report = await ReconcileSubscriptionAsync(subscription, definitions[subscription.Name], negotiated, hello.MaxFetchKeys,
+                                (step, stepDone, stepTotal, table, fraction) => tracker.ReportReconcile(step, stepDone, stepTotal,
+                                    (index + fraction) / toReconcile.Count, table, subscription.Key), ct).ConfigureAwait(false);
                             changes.Merge(report);
                             reconciled += report.Total;
                             if (report.Total > 0) RaiseRowsApplied(report, G9ESyncPhase.Reconciling);

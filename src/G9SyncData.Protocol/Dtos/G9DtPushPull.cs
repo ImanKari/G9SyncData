@@ -177,6 +177,19 @@ public sealed class G9DtTableDigest
 
     public long[] Digests { get; set; } = new long[G9CSyncDigest.BucketCount];
     public int[] Counts { get; set; } = new int[G9CSyncDigest.BucketCount];
+
+    /// <summary>
+    ///     The sampled buckets (ADR-0083, <see cref="G9CSyncDigest.SampleBuckets" />) whose 256 second-level cells follow in
+    ///     <see cref="SampleDigests" /> / <see cref="SampleCounts" />, bucket by bucket, so the server can estimate how many rows really
+    ///     differ - a bucket of a large table mismatches when any one of its rows does. Empty from older clients and for small tables.
+    /// </summary>
+    public List<int> SampleBuckets { get; set; } = [];
+
+    /// <summary>256 cell digests per sampled bucket (XOR of row hashes), in <see cref="SampleBuckets" /> order.</summary>
+    public long[] SampleDigests { get; set; } = [];
+
+    /// <summary>256 cell row counts per sampled bucket, in <see cref="SampleBuckets" /> order.</summary>
+    public int[] SampleCounts { get; set; } = [];
 }
 
 public sealed class G9DtReconcileRequest
@@ -190,6 +203,27 @@ public sealed class G9DtReconcileRequest
     ///     layout 1. The server answers with at most this.
     /// </summary>
     public int FrameVersion { get; set; }
+
+    /// <summary>
+    ///     The client hands a large difference over to a snapshot pull when the summary says <see cref="G9DtReconcileSummary.HandOver" />,
+    ///     and moves out the member rows that snapshot does not deliver (ADR-0083). False from older clients: the server lists keys as before.
+    /// </summary>
+    public bool HandOver { get; set; }
+}
+
+/// <summary>The server's view of one table's difference (ADR-0083), in the reconcile summary.</summary>
+public sealed class G9DtTableDifference
+{
+    public int TableId { get; set; }
+
+    /// <summary>Rows of the table in the subscription: the larger of the server's and the device's count.</summary>
+    public long Rows { get; set; }
+
+    /// <summary>Estimated rows that differ (missing on either side or another version), from the buckets and the sampled cells.</summary>
+    public long Differing { get; set; }
+
+    /// <summary>Buckets that differ.</summary>
+    public int Buckets { get; set; }
 }
 
 public sealed class G9DtTableBuckets
@@ -205,6 +239,15 @@ public sealed class G9DtReconcileSummary
     public string DefinitionHash { get; set; } = string.Empty;
     public string AuthHash { get; set; } = string.Empty;
     public List<G9DtTableBuckets> Mismatched { get; set; } = [];
+
+    /// <summary>
+    ///     The server judged the difference a download, not a repair (ADR-0083): it listed no keys, and the client clears the cursor so
+    ///     the same run pulls the subscription as a staged snapshot. Only for a request with <see cref="G9DtReconcileRequest.HandOver" />.
+    /// </summary>
+    public bool HandOver { get; set; }
+
+    /// <summary>The server's estimate per table that differs (ADR-0083); empty from older servers.</summary>
+    public List<G9DtTableDifference> Differences { get; set; } = [];
 }
 
 public sealed class G9DtFetchRowsRequest

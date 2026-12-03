@@ -138,6 +138,9 @@ public sealed class G9DtHelloResult
     /// <summary>The most frame bytes the server accepts in one push; the client sizes its batches to it (0 = not announced).</summary>
     public long MaxPushBytes { get; set; }
 
+    /// <summary>The most keys the server accepts in one FetchRows request (ADR-0083); 0 from older servers, whose default was 10,000.</summary>
+    public int MaxFetchKeys { get; set; }
+
     /// <summary>
     ///     The server's id of the client model this Hello was negotiated from (1.5.21, TR-0069): a later Hello on the same connection may
     ///     send it as <see cref="G9DtHelloRequest.ModelHash" /> instead of the tables. Null from an older server.

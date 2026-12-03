@@ -210,20 +210,79 @@ function computedColumns(local: LocalTable, table: G9DtNegotiatedTable): string[
   return table.computedColumns.filter((c) => local.model.indexOf(c) >= 0);
 }
 
-async function memberRows(connection: G9SqliteConnection, local: LocalTable, subscriptionKey: string): Promise<(readonly G9SqlValue[])[] | null> {
-  const records = await readSubscriptions(connection, subscriptionKey);
-  const record = records[0];
-  if (!record) return null;
+/** The member condition of a subscription's rows, on alias `r`: its bit, or the ephemeral membership table. */
+function memberCondition(record: { ephemeral: boolean; slot: number }, subscriptionKey: string): { sql: string; params: { [name: string]: G9SqlValue | G9Long } } {
   return record.ephemeral
-    ? connection.query(
-        'SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 ' +
-          'AND EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $k AND e.tid = r.tid AND e.pk = r.pk)',
-        { $t: local.tid, $k: subscriptionKey },
-      )
-    : connection.query('SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND (r.subs & $b) <> 0', {
-        $t: local.tid,
-        $b: bit(record.slot),
-      });
+    ? { sql: 'EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = r.tid AND e.pk = r.pk)', params: { $sub: subscriptionKey } }
+    : { sql: '(r.subs & $bit) <> 0', params: { $bit: bit(record.slot) } };
+}
+
+/** Rows a fill writes per statement (the JSON of 2,000 keys and hashes is ~150 KB). */
+const FILL_ROWS = 10_000;
+
+/**
+ * Caches the bucket and row hash of every member row whose cache is stale (ADR-0083): `bkt` = the first two bytes of md5(key)
+ * (bucket × 256 + cell), `rh` = the row hash, `rh_ver` = the version it was computed for. Hashing is JavaScript (no md5 in SQLite),
+ * so it happens once per row version instead of twice per reconciliation; a row whose version changed is hashed again at the next
+ * digest. Written in batches under the write lock, each its own short transaction - a cache, so a write that loses a race only
+ * leaves a row to be hashed next time.
+ */
+async function fillRowHashes(store: StoreInternals, local: LocalTable, member: { sql: string; params: { [name: string]: G9SqlValue | G9Long } }): Promise<void> {
+  const stale = await store
+    .reader()
+    .query(`SELECT r.pk, r.server_ver FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} AND (r.bkt IS NULL OR r.rh_ver IS NOT r.server_ver)`, {
+      $t: local.tid,
+      ...member.params,
+    });
+  if (stale.length === 0) return;
+  const slice = createSlicer();
+  for (let i = 0; i < stale.length; i += FILL_ROWS) {
+    let json = '[';
+    const end = Math.min(stale.length, i + FILL_ROWS);
+    for (let j = i; j < end; j++) {
+      const pause = slice();
+      if (pause) await pause;
+      const r = stale[j] as readonly G9SqlValue[];
+      const key = asString(r[0]);
+      const version = asLong(r[1]);
+      // Numbers as JSON number literals: SQLite reads an integer literal that fits int64 exactly.
+      json += (j > i ? ',' : '') + '[' + JSON.stringify(key) + ',' + G9SyncDigest.getBucketAndCell(key) + ',' + G9SyncDigest.getRowHash(key, version).toString() + ',' + version.toString() + ']';
+    }
+    json += ']';
+    await store.writeLock.run(() =>
+      store.writer().runAtomic(
+        statementsOf(
+          // An upsert on rows that exist: one keyed write per row, no temp table, no correlated subquery (SQLite 3.24+, as the row
+          // metadata upserts). The EXISTS keeps a row disposed since the read from coming back as bare metadata (and resolves the
+          // parser's ON CONFLICT ambiguity after a SELECT); a version changed since is caught by rh_ver.
+          "INSERT INTO g9_rows (tid, pk, bkt, rh, rh_ver) SELECT $t, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), " +
+            "json_extract(value, '$[3]') FROM json_each($j) WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = json_extract(value, '$[0]')) " +
+            'ON CONFLICT (tid, pk) DO UPDATE SET bkt = excluded.bkt, rh = excluded.rh, rh_ver = excluded.rh_ver',
+          { $t: local.tid, $j: json },
+        ),
+      ),
+    );
+  }
+}
+
+/** XOR of a group's cached row hashes in SQL (SQLite has no XOR aggregate): bit k's parity from sums of the bits, three lanes at a time. */
+const LANE_MASK = '4398048608257'; // bits 0, 21 and 42
+function xorSql(): { inner: string; lo: string; hi: string } {
+  const sums: string[] = [];
+  for (let i = 0; i < 21; i++) sums.push(`sum((r.rh >> ${i}) & ${LANE_MASK}) AS x${i}`);
+  sums.push('sum(r.rh < 0) AS x63');
+  const bitOf = (k: number): string => (k === 63 ? '(x63 & 1)' : `((x${k % 21} >> ${21 * Math.floor(k / 21)}) & 1)`);
+  const lo: string[] = [];
+  const hi: string[] = [];
+  for (let k = 0; k < 32; k++) lo.push(`(${bitOf(k)} << ${k})`);
+  for (let k = 32; k < 64; k++) hi.push(`(${bitOf(k)} << ${k - 32})`);
+  return { inner: sums.join(', '), lo: lo.join(' | '), hi: hi.join(' | ') };
+}
+const XOR_SQL = xorSql();
+
+/** A 32-bit pair from SQL as a G9Long. */
+function longOf(hi: G9SqlValue | undefined, lo: G9SqlValue | undefined): G9Long {
+  return G9Long.fromBits(asNumber(hi) | 0, asNumber(lo) >>> 0);
 }
 
 export async function computeDigest(store: StoreInternals, subscriptionKey: string, table: G9DtNegotiatedTable): Promise<G9DtTableDigest> {
@@ -237,26 +296,91 @@ export async function computeDigest(store: StoreInternals, subscriptionKey: stri
     digests.push(G9Long.ZERO);
     counts.push(0);
   }
+  const sample = new DigestSample();
   const connection = store.reader();
   const slice = createSlicer();
+  const record = (await readSubscriptions(connection, subscriptionKey))[0];
+  if (!record) return { tableId: table.tableId, computedColumns: computed, digests, counts };
+  const member = memberCondition(record, subscriptionKey);
   if (computed.length === 0) {
-    for (const r of (await memberRows(connection, local, subscriptionKey)) ?? []) {
+    // ONE aggregate over the cached hashes (ADR-0083): the rows never cross the bridge and nothing is hashed twice.
+    await fillRowHashes(store, local, member);
+    const rows = await connection.query(
+      `SELECT b, c, n, ${XOR_SQL.lo}, ${XOR_SQL.hi} FROM (` +
+        `SELECT (r.bkt >> 8) AS b, CASE WHEN (r.bkt >> 8) IN (${G9SyncDigest.SampleBuckets.join(', ')}) THEN (r.bkt & 255) ELSE -1 END AS c, count(*) AS n, ${XOR_SQL.inner} ` +
+        `FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} AND r.bkt IS NOT NULL AND r.rh_ver IS r.server_ver GROUP BY 1, 2)`,
+      { $t: local.tid, ...member.params },
+    );
+    for (const r of rows) {
+      const bucket = asNumber(r[0]);
+      const cell = asNumber(r[1]);
+      const n = asNumber(r[2]);
+      const hash = longOf(r[4], r[3]);
+      counts[bucket] = (counts[bucket] as number) + n;
+      digests[bucket] = (digests[bucket] as G9Long).xor(hash);
+      if (cell >= 0) sample.addCell((bucket << 8) | cell, n, hash);
+    }
+    // A row whose version changed after the fill (another writer): hashed here, exactly as before.
+    for (const r of await connection.query(
+      `SELECT r.pk, r.server_ver FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} AND (r.bkt IS NULL OR r.rh_ver IS NOT r.server_ver)`,
+      { $t: local.tid, ...member.params },
+    )) {
       const key = asString(r[0]);
-      const bucket = G9SyncDigest.getBucket(key);
-      counts[bucket] = (counts[bucket] as number) + 1;
-      digests[bucket] = (digests[bucket] as G9Long).xor(G9SyncDigest.getRowHash(key, asLong(r[1])));
-      const pause = slice();
-      if (pause) await pause;
+      const both = G9SyncDigest.getBucketAndCell(key);
+      const hash = G9SyncDigest.getRowHash(key, asLong(r[1]));
+      counts[both >> 8] = (counts[both >> 8] as number) + 1;
+      digests[both >> 8] = (digests[both >> 8] as G9Long).xor(hash);
+      sample.addCell(both, 1, hash);
     }
   } else {
     for (const entry of await readMemberEntries(connection, local, subscriptionKey, computed)) {
       counts[entry.bucket] = (counts[entry.bucket] as number) + 1;
       digests[entry.bucket] = (digests[entry.bucket] as G9Long).xor(entry.hash);
+      if (sample.samples(entry.bucket)) sample.addCell(G9SyncDigest.getBucketAndCell(entry.key), 1, entry.hash);
       const pause = slice();
       if (pause) await pause;
     }
   }
-  return { tableId: table.tableId, computedColumns: computed, digests, counts };
+  const digest: G9DtTableDigest = { tableId: table.tableId, computedColumns: computed, digests, counts };
+  sample.attachTo(digest);
+  return digest;
+}
+
+/** The second-level cells of `G9SyncDigest.SampleBuckets` (ADR-0083), attached only to a table large enough to need them. */
+class DigestSample {
+  private readonly _position: number[] = [];
+  private readonly _counts: number[] = [];
+  private readonly _digests: G9Long[] = [];
+
+  constructor() {
+    for (let i = 0; i < 256; i++) this._position.push(-1);
+    G9SyncDigest.SampleBuckets.forEach((bucket, i) => (this._position[bucket] = i));
+    for (let i = 0; i < G9SyncDigest.SampleBuckets.length * 256; i++) {
+      this._counts.push(0);
+      this._digests.push(G9Long.ZERO);
+    }
+  }
+
+  samples(bucket: number): boolean {
+    return (this._position[bucket] as number) >= 0;
+  }
+
+  addCell(bucketAndCell: number, rows: number, hash: G9Long): void {
+    const at = this._position[bucketAndCell >> 8] as number;
+    if (at < 0) return;
+    const cell = at * 256 + (bucketAndCell & 255);
+    this._counts[cell] = (this._counts[cell] as number) + rows;
+    this._digests[cell] = (this._digests[cell] as G9Long).xor(hash);
+  }
+
+  attachTo(digest: G9DtTableDigest): void {
+    let rows = 0;
+    for (const count of digest.counts) rows += count;
+    if (rows < G9SyncDigest.SampleMinRows) return;
+    digest.sampleBuckets = G9SyncDigest.SampleBuckets.slice();
+    digest.sampleCounts = this._counts;
+    digest.sampleDigests = this._digests;
+  }
 }
 
 export async function readLocalEntries(
@@ -273,17 +397,29 @@ export async function readLocalEntries(
   const entries = new Map<string, G9LocalRowEntry>();
   const connection = store.reader();
   const slice = createSlicer();
-  if (computed.length === 0) {
-    for (const r of (await memberRows(connection, local, subscriptionKey)) ?? []) {
+  const record = (await readSubscriptions(connection, subscriptionKey))[0];
+  if (record && computed.length === 0) {
+    // Only the mismatched buckets' rows, their hashes from the cache the digest just filled (ADR-0083); a row without a usable cache
+    // entry is hashed here.
+    const member = memberCondition(record, subscriptionKey);
+    const rows = await connection.query(
+      'SELECT r.pk, r.server_ver, r.dirty, r.bkt, (r.rh >> 32) & 4294967295, r.rh & 4294967295, (r.bkt IS NOT NULL AND r.rh_ver IS r.server_ver) ' +
+        `FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} ` +
+        'AND (r.bkt IS NULL OR r.rh_ver IS NOT r.server_ver OR (r.bkt >> 8) IN (SELECT value FROM json_each($b)))',
+      { $t: local.tid, $b: JSON.stringify(Array.from(buckets)), ...member.params },
+    );
+    for (const r of rows) {
       const pause = slice();
       if (pause) await pause;
       const key = asString(r[0]);
-      const bucket = G9SyncDigest.getBucket(key);
-      if (!buckets.has(bucket)) continue;
       const version = asLong(r[1]);
-      entries.set(key, { key, bucket, version: version.toNumber(), hash: G9SyncDigest.getRowHash(key, version), member: true, dirty: asNumber(r[2]) !== 0 });
+      const cached = asNumber(r[6]) !== 0;
+      const bucket = cached ? asNumber(r[3]) >> 8 : G9SyncDigest.getBucket(key);
+      if (!buckets.has(bucket)) continue;
+      const hash = cached ? longOf(r[4], r[5]) : G9SyncDigest.getRowHash(key, version);
+      entries.set(key, { key, bucket, version: version.toNumber(), hash, member: true, dirty: asNumber(r[2]) !== 0 });
     }
-  } else {
+  } else if (record) {
     for (const entry of await readMemberEntries(connection, local, subscriptionKey, computed)) {
       if (buckets.has(entry.bucket)) entries.set(entry.key, entry);
     }

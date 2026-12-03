@@ -212,52 +212,47 @@ public sealed partial class G9CPostgresSyncStore
         var scope = await ResolveScopeAsync(request.Include, request.Subscription, cancellationToken).ConfigureAwait(false);
         var key = table.Key.Quoted;
         var when = request.Include.WhenSql is null ? "true" : Bind(request.Include.WhenSql, "t", definition);
+
+        // The keys drive the plan (ADR-0083): a key-table scope is a plain condition, so the planner joins the provider's keys ONCE
+        // (a semi-join) instead of evaluating an EXISTS hidden in coalesce for every row - the shape the reconcile's digests use
+        // (ADR-0030). Other scopes keep the v1 shape.
+        var predicate = UsesKeyTable(scope)
+            ? $"({BindScope(scope, "t", definition, "p_")}) AND ({when})"
+            : $"coalesce(({BindScope(scope, "t", definition, "p_")}), false) AND coalesce(({when}), false)";
         var sql = $"SELECT t.{key}, coalesce(k.ver, 0){string.Concat(request.Columns.Select(c => ", " + ReadExpression(table, c, "t")))} " +
                   $"FROM {table.BaseName} AS t LEFT JOIN {table.TrackingName} AS k ON k.{key} = t.{key} " +
-                  $"WHERE t.{key} = ANY(@g9_keys) AND coalesce(({BindScope(scope, "t", definition, "p_")}), false) AND coalesce(({when}), false) " +
-                  $"ORDER BY t.{key}";
+                  $"WHERE t.{key} = ANY(@g9_keys) AND {predicate} ORDER BY t.{key}";
         var types = request.Columns.Select(c => c.Type).ToArray();
 
-        foreach (var keys in request.Keys.Chunk(Math.Max(1, request.PageRows)))
+        // ONE query for all the keys; its rows leave in as many frames as PageRows and the byte bound ask for (ADR-0073), each as soon as
+        // it is full - never collected first. A fetch has no resume point, so the framing changes only how large each message is.
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = Command(connection, null, sql);
+        BindSubscription(command.Parameters, request.Subscription, "p_");
+        BindScopeParameters(command.Parameters, scope, "p_");
+        command.Parameters.Add(KeyArrayParameter("g9_keys", table, request.Keys));
+        using var writer = new G9CRowBatchWriter();
+        var pageRows = Math.Max(1, request.PageRows);
+        var rows = 0;
+        string? lastKey = null;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            // One query per key chunk; its rows leave in as many frames as the byte bound asks for (ADR-0073). A fetch has no resume
-            // point, so splitting its frames changes only how large each message is, never what the device receives.
-            var pages = new List<G9CStorePage>(1);
-            await using (var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
-            await using (var command = Command(connection, null, sql))
-            {
-                BindSubscription(command.Parameters, request.Subscription, "p_");
-                BindScopeParameters(command.Parameters, scope, "p_");
-                command.Parameters.Add(KeyArrayParameter("g9_keys", table, keys));
-                using var writer = new G9CRowBatchWriter();
-                var rows = 0;
-                string? lastKey = null;
-                await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                    {
-                        if (rows++ == 0) writer.BeginSection(G9ERowBatchOp.Upsert, table.TableId, table.Model.KeyType, types);
-                        lastKey = BeginRow(writer, reader, table, reader.GetInt64(1));
-                        for (var i = 0; i < types.Length; i++) WriteValue(writer, reader, 2 + i, types[i]);
-                        writer.EndRow();
-                        if (PageFull(request.MaxPageBytes, writer))
-                        {
-                            writer.EndSection();
-                            pages.Add(new G9CStorePage(writer.ToFrame(version: request.FrameVersion), rows, lastKey, IsLast: false));
-                            writer.Reset();
-                            rows = 0;
-                        }
-                    }
-                }
+            if (rows++ == 0) writer.BeginSection(G9ERowBatchOp.Upsert, table.TableId, table.Model.KeyType, types);
+            lastKey = BeginRow(writer, reader, table, reader.GetInt64(1));
+            for (var i = 0; i < types.Length; i++) WriteValue(writer, reader, 2 + i, types[i]);
+            writer.EndRow();
+            if (rows < pageRows && !PageFull(request.MaxPageBytes, writer)) continue;
+            writer.EndSection();
+            yield return new G9CStorePage(writer.ToFrame(version: request.FrameVersion), rows, lastKey, IsLast: false);
+            writer.Reset();
+            rows = 0;
+        }
 
-                if (rows > 0)
-                {
-                    writer.EndSection();
-                    pages.Add(new G9CStorePage(writer.ToFrame(version: request.FrameVersion), rows, lastKey, IsLast: false));
-                }
-            }
-
-            foreach (var page in pages) yield return page;
+        if (rows > 0)
+        {
+            writer.EndSection();
+            yield return new G9CStorePage(writer.ToFrame(version: request.FrameVersion), rows, lastKey, IsLast: false);
         }
     }
 

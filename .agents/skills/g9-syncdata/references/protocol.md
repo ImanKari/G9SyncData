@@ -18,11 +18,11 @@ omitted); row data travels as binary **G9RowBatch** frames inside `G9DtSyncChunk
 |---|---|---|
 | **Frame layout** | every frame-producing request carries `FrameVersion` (ADR-0040) | see "Body layouts" below |
 | **Push: `HeldTables`** | the columns the device holds for each table, in its order: sent for every PUSHED table (and every table when the push carries commands). Canonical rows come back in exactly these columns — including read-only and computed ones a push never carries (LES-0035) |
-| **Hello** | `G9DtHelloRequest { ClientId, AppVersion, ProtocolVersion, Tables (client model), Subscriptions (name, parameters, cursor, hashes) }` → `G9DtHelloResult { Epoch, ServerTimeUtc, Tables (negotiated), UnknownTables, Definitions, Subscriptions (decision per key), MaxPushRows, MaxPushBytes, Error }` — the device sizes push batches to the announced limits (0 = not announced; ADR-0037; `MaxPushBytes` ≤ `MaxDecodedFrameBytes` since 1.5.24); a negotiated table names its `MergeColumns` (ADR-0082) | column negotiation: server model order, filtered to columns the client has with the same type |
+| **Hello** | `G9DtHelloRequest { ClientId, AppVersion, ProtocolVersion, Tables (client model), Subscriptions (name, parameters, cursor, hashes) }` → `G9DtHelloResult { Epoch, ServerTimeUtc, Tables (negotiated), UnknownTables, Definitions, Subscriptions (decision per key), MaxPushRows, MaxPushBytes, MaxFetchKeys, Error }` — the device sizes push batches to the announced limits (0 = not announced; ADR-0037; `MaxPushBytes` ≤ `MaxDecodedFrameBytes` since 1.5.24); a negotiated table names its `MergeColumns` (ADR-0082) | column negotiation: server model order, filtered to columns the client has with the same type |
 | **Push** | `G9DtPushRequest { ClientId, BatchId, Subscriptions, Tables (column order per table), Commands, HeldTables }` + stream of chunks with `Push` sections (and, after a table's rows, an `Upsert` section of merge bases named by `Tables[].MergeColumns`, ADR-0082) → `G9DtPushResult { BatchId, AlreadyApplied, Accepted, Rejections, Conflicts, CanonicalFrames, CommandResults, Error }` | idempotent by `BatchId` |
 | **PlanPull** | `G9DtPullRequest { ClientId, Subscriptions, Tables, Backfills, FrameVersion, SnapshotFiles? }` → `G9DtPullPlan { Token, Parts (key, table, kind, rows, bytes, file?), TotalRows, EstimatedBytes, Cursors, Skipped, Error }` | exact row counts before any data moves; `SnapshotFiles` is the device's offer of files (ADR-0072, below) |
 | **Pull** | `(token, continuation?)` → stream of `G9DtSyncChunk` | resumable anywhere with the same token |
-| **Reconcile** | `G9DtReconcileRequest { ClientId, Subscription, Tables (256 digests + counts each) }` → stream: `KeyVersions` chunks, then a final chunk with `G9DtReconcileSummary { Cursor, DefinitionHash, AuthHash, Mismatched }` | |
+| **Reconcile** | `G9DtReconcileRequest { ClientId, Subscription, Tables (256 digests + counts each; `SampleBuckets`, `SampleDigests`, `SampleCounts` for 1,000+ rows), HandOver }` → stream: `KeyVersions` chunks, then a final chunk with `G9DtReconcileSummary { Cursor, DefinitionHash, AuthHash, Mismatched, HandOver, Differences }` | `HandOver` in the request = the device can take a hand-over; in the summary = no key listed, download the subscription (ADR-0083) |
 | **FetchRows** | `G9DtFetchRowsRequest { ClientId, Subscription, TableId, Keys, Columns }` → stream of `Upsert` chunks, final chunk | rows filtered by the subscription's scope and When |
 | **OnChangesAvailable** (server → client) | `G9DtChangesAvailable { Tables }` | a hint only |
 
@@ -68,7 +68,8 @@ changed or tombstone horizon passed) · `Unknown` · `InvalidParameters` · `For
 
 `G9DtSyncChunk { Sequence, Payload, RowCount, SubscriptionKey, IsFinal, Continuation, ReconcileSummary, File }`. A chunk that
 carries `Continuation { PartIndex, AfterKey, NextSequence }` is a **safe resume point**: everything up to it is complete.
-Pages with no rows are never sent; the last chunk of a stream has `IsFinal = true`.
+Pages with no rows are never sent; the last chunk of a stream has `IsFinal = true`. A **heartbeat** is a chunk with
+`Sequence = -1`, no payload and not final (Reconcile and FetchRows, ADR-0083): skip it, count it as life.
 
 ### Snapshot files (ADR-0072)
 

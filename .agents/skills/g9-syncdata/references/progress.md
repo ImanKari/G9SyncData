@@ -6,7 +6,8 @@ when the run is really done, and moves in proportion to real work.
 ## What the app receives
 
 `G9DtSyncProgress(RunId, Phase, Overall, PhaseFraction, RowsDone, RowsTotal, BytesDone, BytesTotal, SubscriptionKey,
-Table, RowsPerSecond, Eta, QueuedBehind, PostStepName, CancelPending)`
+Table, RowsPerSecond, Eta, QueuedBehind, PostStepName, CancelPending)` and the init property `ReconcileStep`
+(`G9EReconcileStep`; TS `reconcileStep`, ADR-0083).
 
 - `Overall` 0..1, **monotonic within a run**, 1.0 only on completion.
 - Numbers and phases only — localisation is the app's job.
@@ -23,7 +24,10 @@ Phases in order: `Queued, Connecting, Pushing, Reconciling, Planning, Downloadin
 2. Entering a phase allocates it a span of the **remaining** bar proportional to its expected share of the remaining
    work. The bar already covered is frozen — monotonic by construction, even when expectations change mid-run (the pull
    plan reveals exact row counts after `Planning`).
-3. Inside a phase, real counts drive the fraction (rows pushed, bytes downloaded, rows applied).
+3. Inside a phase, real counts drive the fraction (rows pushed, bytes downloaded, rows applied). In `Reconciling`,
+   `ReportReconcile(step, done, total, fraction, table, subscription)`: `Digesting` tables digested / tables, `Listing` keys listed
+   (no total), `Fetching` / `Applying` rows of `Table` / rows to fetch, `HandedOver` estimated differing / rows (the pull follows).
+   The fraction is (subscription index + its share) / subscriptions to reconcile. `ReconcileStep` is `None` outside the phase.
 4. A phase with no signal yet (connect, plan) **creeps** toward 90% of its span on an exponential curve scaled by its
    expected duration, so the bar never freezes.
 5. A phase never reports its span complete until the next phase starts.
@@ -47,5 +51,6 @@ measured history, then the learned duration. The step reports 0..1 through `cont
 
 ## UI guidance
 
-- Show `Phase` as the label and `Overall` as the bar; show `RowsDone/RowsTotal` only in `Downloading`/`Applying`.
+- Show `Phase` as the label and `Overall` as the bar; show `RowsDone/RowsTotal` in `Downloading`/`Applying`, and in
+  `Reconciling` with `ReconcileStep` as the sub-label ("Checking 3/9 tables", "Fetching 12,000 / 40,000").
 - `QueuedBehind > 0` → "queued" badge; `CancelPending` → "finishing…" (an apply is atomic and completes first).

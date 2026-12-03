@@ -82,6 +82,18 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                     Exec(connection, transaction, "ALTER TABLE g9_subscriptions ADD COLUMN move_out_policy INTEGER NULL");
                 }
 
+                if (Convert.ToInt64(Scalar(connection, transaction, "SELECT count(*) FROM pragma_table_info('g9_rows') WHERE name = 'unconfirmed'"),
+                        CultureInfo.InvariantCulture) == 0)
+                {
+                    // Stores created before 1.5.25 (ADR-0083): memberships awaiting a snapshot's confirmation, and the TypeScript store's
+                    // cached bucket and row hash. Adding a column with a constant default rewrites nothing.
+                    Exec(connection, transaction,
+                        "ALTER TABLE g9_rows ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0; ALTER TABLE g9_rows ADD COLUMN bkt INTEGER NULL; " +
+                        "ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL");
+                }
+
+                Exec(connection, transaction, SqliteSql.UnconfirmedIndex);
+
                 if (Meta(connection, transaction, "client_id") is null) SetMeta(connection, transaction, "client_id", Guid.NewGuid().ToString("D"));
                 if (Meta(connection, transaction, "next_batch_id") is null) SetMeta(connection, transaction, "next_batch_id", "1");
                 VerifyIncarnation(connection, transaction);

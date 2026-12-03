@@ -28,6 +28,22 @@ export function phaseName(phase: number): string {
  * One progress sample. `overall` is monotonic within a run and reaches 1 only when the run completed. The library emits
  * numbers and phases; localising them is the app's job.
  */
+/** What a reconciliation is doing, inside `Reconciling` (ADR-0083; .NET `G9EReconcileStep`). */
+export enum G9EReconcileStep {
+  /** Not reconciling. */
+  None = 0,
+  /** Hashing the device's rows: rowsDone / rowsTotal = tables digested / tables. */
+  Digesting = 1,
+  /** Receiving the server's keys of the buckets that differ: rowsDone = keys listed (rowsTotal 0). */
+  Listing = 2,
+  /** Fetching the rows that differ: rowsDone / rowsTotal = rows fetched / rows to fetch of `table`. */
+  Fetching = 3,
+  /** Applying fetched rows: rowsDone / rowsTotal = rows applied / rows to fetch of `table`. */
+  Applying = 4,
+  /** The server judged the difference a download: rowsDone / rowsTotal = rows estimated to differ / rows; the pull follows. */
+  HandedOver = 5,
+}
+
 export interface G9DtSyncProgress {
   runId: string;
   phase: G9ESyncPhase;
@@ -47,6 +63,8 @@ export interface G9DtSyncProgress {
   queuedBehind: number;
   postStepName: string | null;
   cancelPending: boolean;
+  /** The reconciliation's step while `phase` is Reconciling; otherwise None (ADR-0083). */
+  reconcileStep: G9EReconcileStep;
 }
 
 interface PlanEntry {
@@ -86,6 +104,7 @@ export class G9SyncProgressTracker {
   private _bytesTotal = 0;
   private _lastPublish = 0;
   private _realSignal = false;
+  private _reconcileStep: G9EReconcileStep = G9EReconcileStep.None;
   private _terminal = false;
   private _cancelPending = false;
   private _disposed = false;
@@ -153,6 +172,7 @@ export class G9SyncProgressTracker {
     this._bytesTotal = Math.max(0, bytesTotal);
     this._fraction = 0;
     this._realSignal = false;
+    this._reconcileStep = G9EReconcileStep.None;
     this._phaseExpectedMs = expected;
     this._phaseStart = Date.now();
     if (this._timer === null) this._timer = setInterval(() => this._creep(), 200);
@@ -170,6 +190,20 @@ export class G9SyncProgressTracker {
     this._realSignal = this._rowsTotal > 0 || this._bytesTotal > 0;
     this._advance(fraction);
     this._emit(this._sample(false));
+  }
+
+  /** Reports a reconciliation's step (ADR-0083): real counts for the app, and the 0..1 fraction of the phase they amount to. */
+  reportReconcile(step: G9EReconcileStep, rowsDone: number, rowsTotal: number, fraction: number, table: string | null, subscriptionKey: string | null): void {
+    if (this._terminal || this._disposed || this._phase !== G9ESyncPhase.Reconciling) return;
+    const changed = step !== this._reconcileStep;
+    this._reconcileStep = step;
+    this._rowsDone = Math.max(0, rowsDone);
+    this._rowsTotal = Math.max(0, rowsTotal);
+    this._table = table;
+    if (subscriptionKey !== null) this._subscription = subscriptionKey;
+    this._realSignal = true;
+    this._advance(fraction);
+    this._emit(this._sample(changed));
   }
 
   /** Reports a 0..1 fraction of the current phase (post steps). */
@@ -264,6 +298,7 @@ export class G9SyncProgressTracker {
       queuedBehind: queued,
       postStepName: this._postStep,
       cancelPending: this._cancelPending,
+      reconcileStep: this._phase === G9ESyncPhase.Reconciling ? this._reconcileStep : G9EReconcileStep.None,
     };
   }
 

@@ -8,6 +8,7 @@ Dated measurements on emulators and phones. The method: `performance.md`.
 - Snapshot files on the emulator — 2026-10-12 (ADR-0072)
 - Snapshot files on real devices — 2026-10-12 (ADR-0072)
 - SQLite apply experiments — 2026-09-20
+- Large reconciliation — 2026-12-03 (ADR-0083)
 
 ## Client store A/B: Microsoft.Data.Sqlite (0.1.0) vs SQLitePCL.raw (v2) — 2026-09-16
 
@@ -181,3 +182,18 @@ design can be judged against it). Full tables: `benchmarks/results/sqlite-apply-
 | Integer surrogate keys for `g9_rows` | 1.27x SLOWER | rejected |
 | `WITHOUT ROWID` for `g9_rows` (current) against rowid + index | current is 5% faster | kept |
 | Identical rows re-sent in a delta | a guarded upsert skips the row write, the index writes and the feed entry | shipped (ADR-0058) |
+
+## Large reconciliation — 2026-12-03 (ADR-0083)
+
+300k rows, versions changed on the server with the values unchanged, forced reconcile. Full tables:
+`benchmarks/results/reconcile-before.md` and `benchmarks/results/reconcile-after.md` (.NET, `--reconcile`),
+`benchmarks/results/reconcile-typescript.md` (Node, interop).
+
+- **TypeScript, every version changed:** 1.5.24 repaired three 99k-row subscriptions key by key, 27-34 s, 752 driver calls,
+  741,259 statements; 1.5.25 hands over, 5.6-18.6 s on a shared machine, 298 calls, 347 statements. On a device the statements
+  are the cost: a 449,758-row farm applied in 348.7 s as rows on Lynx against 7.1-7.7 s as a snapshot file (the farm replay above).
+- **.NET in process, every version changed:** 8.4 s before, 8.9 s after - no bridge, so a row path and a download cost the same
+  there; the hand-over is for devices.
+- **1 % changed:** the same path before and after (1 % scattered mismatches every bucket, so every key is listed); the TS
+  digest itself is one aggregate (0.24 s per 300k rows once cached; the first digest after the upgrade fills the cache, ~2.5 s).
+

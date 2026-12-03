@@ -270,6 +270,8 @@ public sealed partial class G9CSqliteSyncStore
         var local = FindByServerName(table.Name) ?? throw new ArgumentException($"'{table.Name}' is not a synced table.", nameof(table));
         var digest = new G9DtTableDigest { TableId = table.TableId, ComputedColumns = ComputedColumns(local, table) };
 
+        // The cells of the sampled buckets ride along, so the server can estimate how many rows really differ (ADR-0083).
+        var sample = new DigestSample();
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         if (digest.ComputedColumns.Count == 0)
         {
@@ -279,11 +281,15 @@ public sealed partial class G9CSqliteSyncStore
             while (members?.Read() == true)
             {
                 var key = members.ColumnBytes(0);
-                var bucket = G9CSyncDigest.GetBucket(key);
+                var both = G9CSyncDigest.GetBucketAndCell(key);
+                var bucket = both >> 8;
+                var hash = G9CSyncDigest.GetRowHash(key, members.ColumnInt64(1));
                 digest.Counts[bucket]++;
-                digest.Digests[bucket] ^= G9CSyncDigest.GetRowHash(key, members.ColumnInt64(1));
+                digest.Digests[bucket] ^= hash;
+                sample.Add(both, hash);
             }
 
+            sample.AttachTo(digest);
             return digest;
         }
 
@@ -291,7 +297,10 @@ public sealed partial class G9CSqliteSyncStore
         {
             digest.Counts[entry.Bucket]++;
             digest.Digests[entry.Bucket] ^= entry.Hash;
+            if (sample.Samples(entry.Bucket)) sample.Add(G9CSyncDigest.GetBucketAndCell(entry.Key), entry.Hash);
         }
+
+        sample.AttachTo(digest);
 
         return digest;
     }
@@ -401,6 +410,41 @@ public sealed partial class G9CSqliteSyncStore
         }
 
         return entries;
+    }
+
+    /// <summary>The second-level cells of <see cref="G9CSyncDigest.SampleBuckets" /> (ADR-0083), attached only to a table large enough to need them.</summary>
+    private sealed class DigestSample
+    {
+        private readonly int[] _position = Positions();
+        private readonly int[] _counts = new int[G9CSyncDigest.SampleBuckets.Count * G9CSyncDigest.BucketCount];
+        private readonly long[] _digests = new long[G9CSyncDigest.SampleBuckets.Count * G9CSyncDigest.BucketCount];
+
+        public bool Samples(int bucket) => _position[bucket] >= 0;
+
+        public void Add(int bucketAndCell, long hash)
+        {
+            var at = _position[bucketAndCell >> 8];
+            if (at < 0) return;
+            var cell = at * G9CSyncDigest.BucketCount + (bucketAndCell & 0xFF);
+            _counts[cell]++;
+            _digests[cell] ^= hash;
+        }
+
+        public void AttachTo(G9DtTableDigest digest)
+        {
+            if (digest.Counts.Sum(c => (long)c) < G9CSyncDigest.SampleMinRows) return;
+            digest.SampleBuckets = [.. G9CSyncDigest.SampleBuckets];
+            digest.SampleCounts = _counts;
+            digest.SampleDigests = _digests;
+        }
+
+        private static int[] Positions()
+        {
+            var position = new int[G9CSyncDigest.BucketCount];
+            Array.Fill(position, -1);
+            for (var i = 0; i < G9CSyncDigest.SampleBuckets.Count; i++) position[G9CSyncDigest.SampleBuckets[i]] = i;
+            return position;
+        }
     }
 
     private static List<string> ComputedColumns(LocalTable local, G9DtNegotiatedTable table) =>

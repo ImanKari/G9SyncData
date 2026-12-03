@@ -40,6 +40,12 @@ export const SEQ = '(SELECT seq FROM g9_clock WHERE id = 1)';
 /** Command mode (ADR-0025): local effects of a command being recorded. */
 export const COMMAND_MODE = '(SELECT applying FROM g9_ctx WHERE id = 1) = 2';
 
+/**
+ * The rows whose membership waits for a snapshot's confirmation (ADR-0083): empty except between a reconciliation's hand-over and the
+ * end of the snapshot pull. Created after the migration that adds the column.
+ */
+export const UNCONFIRMED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0';
+
 export const METADATA = `CREATE TABLE IF NOT EXISTS g9_meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_clock (id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
 INSERT OR IGNORE INTO g9_clock (id, seq) VALUES (1, 0);
@@ -65,6 +71,10 @@ CREATE TABLE IF NOT EXISTS g9_rows (
     subs INTEGER NOT NULL DEFAULT 0,
     rejected INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
+    unconfirmed INTEGER NOT NULL DEFAULT 0,
+    bkt INTEGER NULL,
+    rh INTEGER NULL,
+    rh_ver INTEGER NULL,
     PRIMARY KEY (tid, pk)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS g9_rows_dirty ON g9_rows (local_seq) WHERE dirty <> 0;
 CREATE INDEX IF NOT EXISTS g9_rows_feed ON g9_rows (tid, local_seq);
