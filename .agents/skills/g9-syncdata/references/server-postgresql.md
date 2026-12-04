@@ -5,6 +5,7 @@
 ## Contents
 - Setup
 - Capture objects (ADR-0007)
+- Retiring a table that left the model (ADR-0088)
 - Capture modes: triggers or the write-ahead log (ADR-0021, ADR-0028)
 - Snapshot cursor and reads (ADR-0005)
 
@@ -15,6 +16,7 @@
 | `.Push.cs` | the upload apply |
 | `.Reconcile.cs` | digests and key listings |
 | `.Maintenance.cs` | LISTEN, tombstone cleanup, install script |
+| `.Retirement.cs` | retiring the capture of tables outside the model |
 | `Internal/PgCaptureSql.cs` | all capture DDL |
 | `Internal/PgModel.cs` | bound tables/columns, identifier quoting, type mapping |
 
@@ -44,7 +46,8 @@ Base (`PgCaptureSql.Base`):
 | Object | Purpose |
 |---|---|
 | `g9sync.install(epoch, schema_version, library_version, database_oid, epoch_changed_at, epoch_change_reason, …)` | one row; the epoch identifies this installation IN THIS DATABASE: a different `database_oid` at startup (restored backup, template copy) rotates it, deletes key sets (ADR-0036) and sets every captured `xid` and `max_removed_xid` to the frozen `3` — a dump restored on another cluster carries the source's xids, which the copy's lower counter would treat as not committed yet and skip (1.5.11, LES-0083) |
-| `g9sync.tables(table_id, schema_name, table_name, columns[], capture_hash, max_removed_xid)` | table ids; captured column list (reset of column versions when it changes); tombstone horizon |
+| `g9sync.tables(table_id, schema_name, table_name, columns[], capture_hash, max_removed_xid, seen_at)` | table ids; captured column list (reset of column versions when it changes); tombstone horizon; `seen_at`: a node with it in its model last started or cleaned up (1.5.30) |
+| `g9sync.retired_tables(table_id, schema_name, table_name, base_table_existed, library_version, retired_at)` | one row per retirement; a name found here makes the next registration a NEW table with a horizon (ADR-0088) |
 | `g9sync.clients(client_id, user_id, app_version, last_push_batch, last_push_result, first_seen, last_seen)` | push idempotency and client registry |
 | `g9sync.ver_seq` | global monotonic row version |
 | `g9sync.merge_col_vers(...)`, `g9sync.changed_mask(...)` | per-column versions for ColumnMerge |
@@ -63,6 +66,28 @@ Per synced table (`PgCaptureSql.Capture`):
 - Column versions are maintained only for tables that need them (ColumnMerge).
 
 Removing capture: drop the three triggers per table and the `g9sync` schema.
+
+## Retiring a table that left the model (ADR-0088)
+
+Nothing removes capture by itself: a table taken out of the model keeps its triggers (writers still pay them), functions,
+tracking table and registration. `store.RetireTablesOutsideModelAsync(new G9CPostgresRetirementOptions { … })` does, on
+request; the default is a dry run that reports `WouldRetire` and the exact statements (`result.Describe()`).
+
+- Candidates: registrations whose `schema.table` is not in this store's model (`Tables` narrows them). Per table, ONE
+  transaction with `SET LOCAL lock_timeout` (`LockTimeout`, 2 s): `pg_try_advisory_xact_lock` on the install lock (busy →
+  `SkippedBusy`), the registration `FOR UPDATE`, then the checks, then `DROP TRIGGER` for every trigger whose function is one
+  of its four capture functions (wherever it is; an app trigger or another install's never matches), `DROP FUNCTION` ×4
+  (RESTRICT), `DROP TABLE` tracking and `_keys`, `DELETE` its `key_sets` and registration, `INSERT` into `retired_tables`.
+  The base table and its rows are never touched; a dropped base table is fine (`BaseTableExists = false`).
+- Kept and reported (nothing changed): `SkippedRecentlySeen` (`seen_at` within `QuietPeriod`, 24 h — every 1.5.30 node
+  writes it for its model at startup and on each cleanup, `CleanupInterval` 6 h; nodes ≤ 1.5.29 write nothing: stop or
+  upgrade them first), `SkippedPendingWork` (any `effects` row, failed ones too), `SkippedLockTimeout` (55P03),
+  `SkippedPermission` (42501; the statements are the owner's script), `SkippedNameClash` (another table derives the same
+  object names), `Failed` (e.g. an app view on the tracking table).
+- Re-adding: the registration INSERT (startup and the install script) sets `max_removed_xid = pg_current_xact_id()` when the
+  name is in `retired_tables` — writes made while retired were not captured, so older cursors go to reconcile/resync, cached
+  digests and snapshot files are invalid, and WAL mode seeds it (`wal_seeded` false). Without it a device kept 5 of 7 rows.
+- The publication is left alone (each node's startup sets it to its model). Events 22040 retired, 22041 kept, 22042 dry run.
 
 ## Capture modes: triggers or the write-ahead log (ADR-0021, ADR-0028)
 

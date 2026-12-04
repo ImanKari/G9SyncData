@@ -35,6 +35,9 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
     private Guid _epoch;
     private volatile bool _initialized;
 
+    /// <summary>The install has <c>retired_tables</c> and <c>tables.seen_at</c> (1.5.30, ADR-0088); an older one nobody re-applied has not.</summary>
+    private bool _retirementInstalled;
+
     public G9CPostgresSyncStore(NpgsqlDataSource dataSource, G9CSyncServerModel model, G9CPostgresSyncOptions options, ILogger<G9CPostgresSyncStore> logger,
         IServiceProvider? services = null)
     {
@@ -103,11 +106,18 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
             }
 
             CurrentEpoch = await VerifyDatabaseIdentityAsync(connection, transaction, tables, cancellationToken).ConfigureAwait(false);
+            _retirementInstalled = await ScalarAsync<bool>(connection, transaction,
+                "SELECT to_regclass(@g9_retired) IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns " +
+                "WHERE table_schema = @g9_schema AND table_name = 'tables' AND column_name = 'seen_at')", cancellationToken,
+                P("g9_retired", NpgsqlDbType.Text, _schema + ".retired_tables"), P("g9_schema", NpgsqlDbType.Text, _options.Schema)).ConfigureAwait(false);
 
             foreach (var table in tables)
             {
                 await RegisterTableAsync(connection, transaction, table, cancellationToken).ConfigureAwait(false);
             }
+
+            // This node syncs these tables (ADR-0088): a retirement run elsewhere keeps them while the record is recent.
+            await RecordModelTablesSeenAsync(connection, transaction, tables.Select(t => t.TableId).ToArray(), cancellationToken).ConfigureAwait(false);
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -174,8 +184,11 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         var captureHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(capture)));
         var columns = table.Model.PhysicalColumns.Select(c => c.Name).ToArray();
 
+        // A table retired before comes back as a NEW table: a new id from the serial, and a removal horizon (ADR-0088).
+        var horizon = _retirementInstalled ? PgCaptureSql.ReaddedHorizon(_schema, "@g9_schema", "@g9_table") : "NULL::xid8";
         await ExecuteAsync(connection, transaction,
-            $"INSERT INTO {_schema}.tables (schema_name, table_name) VALUES (@g9_schema, @g9_table) ON CONFLICT (schema_name, table_name) DO NOTHING",
+            $"INSERT INTO {_schema}.tables (schema_name, table_name, max_removed_xid) VALUES (@g9_schema, @g9_table, {horizon}) " +
+            "ON CONFLICT (schema_name, table_name) DO NOTHING",
             cancellationToken, P("g9_schema", NpgsqlDbType.Text, table.Model.Schema), P("g9_table", NpgsqlDbType.Text, table.Model.Name)).ConfigureAwait(false);
 
         string[] existingColumns;

@@ -87,6 +87,11 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   Released rows are disposed in SQL on TypeScript (`temp.g9_dispose`), row by row in-process on .NET - the same database
   (`test/libraryTriggers.test.ts` set vs walk). Both engines group memberships and move-outs up to 200,000 per transaction.
   The step-time lines of 20020 and the store's 20124 are TypeScript's (a phone's interpreter is where they matter).
+  **Retiring outside the model (1.5.30, ADR-0088).** `store.retireOutsideModel({ apply, tables, dropLocalTables,
+  removeUnknownSubscriptions })` = `RetireOutsideModelAsync(G9CSqliteRetirementOptions)`: the same checks, statements, order,
+  outcomes (`G9ESqliteRetirementOutcome`) and events 20125-20128; `TID_TABLES` = `SqliteSql.TidTables`; `describeRetirement`
+  = `Describe()`. TS counts a table's blockers in one statement (one bridge call), .NET in five. `test/retirement.test.ts` =
+  `SqliteRetirementTests`; the fast path is read from `beginApply().hasForeignTriggers` (TS) and event 20110 (.NET).
   **Reconcile retry (1.5.29, ADR-0087).** Both engines retry a subscription's reconciliation on a transient failure (backoff,
   `retrying`, reconnect, the same subscription again, one report across attempts); `test/link.test.ts` and
   `test/interop/reconcileDrop.test.ts` = `LinkStateTests`.

@@ -238,6 +238,12 @@ export function dropTriggers(table: G9SyncClientTable): string {
 }
 
 /**
+ * Every metadata table holding rows per table id (`tid`), besides `g9_tables` itself - the ONE list a retirement (ADR-0088) clears. A test
+ * compares it with every `g9_` table that has a `tid` column, so a new one cannot be missed. The C# twin: `SqliteSql.TidTables`.
+ */
+export const TID_TABLES = ['g9_rows', 'g9_ephemeral_rows', 'g9_rejections', 'g9_command_rows', 'g9_quarantine', 'g9_merge_base', 'g9_revoked'] as const;
+
+/**
  * The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server, the
  * value it had - the server's - is kept in `g9_merge_base` (one row per key and column, in the edit's own transaction). A later edit of
  * the same column finds its bit in `dirty_mask` and keeps the first. Rows the server never had (`server_ver` 0) have no base. Null when

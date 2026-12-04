@@ -164,6 +164,16 @@ internal static class PgCaptureSql
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS database_oid bigint NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS epoch_changed_at timestamptz NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS epoch_change_reason text NULL;
+        ALTER TABLE {{schema}}.tables ADD COLUMN IF NOT EXISTS seen_at timestamptz NOT NULL DEFAULT now();
+        CREATE TABLE IF NOT EXISTS {{schema}}.retired_tables (
+            retired_id bigserial PRIMARY KEY,
+            table_id integer NOT NULL,
+            schema_name text NOT NULL,
+            table_name text NOT NULL,
+            base_table_existed boolean NOT NULL,
+            library_version text NOT NULL,
+            retired_at timestamptz NOT NULL DEFAULT now());
+        CREATE INDEX IF NOT EXISTS retired_tables_name ON {{schema}}.retired_tables (schema_name, table_name);
         CREATE UNLOGGED TABLE IF NOT EXISTS {{schema}}.key_sets (
             set_id bigserial PRIMARY KEY,
             table_id integer NOT NULL,
@@ -446,12 +456,20 @@ internal static class PgCaptureSql
             UPDATE {table.TrackingName} SET col_vers = NULL
                 WHERE col_vers IS NOT NULL
                   AND (SELECT columns FROM {schema}.tables WHERE schema_name = {schemaLiteral} AND table_name = {nameLiteral}) IS DISTINCT FROM {columns};
-            INSERT INTO {schema}.tables (schema_name, table_name, columns, capture_hash)
-                VALUES ({schemaLiteral}, {nameLiteral}, {columns}, {PgNames.Literal(captureHash)})
+            INSERT INTO {schema}.tables (schema_name, table_name, columns, capture_hash, max_removed_xid)
+                VALUES ({schemaLiteral}, {nameLiteral}, {columns}, {PgNames.Literal(captureHash)}, {ReaddedHorizon(schema, schemaLiteral, nameLiteral)})
                 ON CONFLICT (schema_name, table_name) DO UPDATE SET columns = EXCLUDED.columns, capture_hash = EXCLUDED.capture_hash, updated_at = now();
 
             """;
     }
+
+    /// <summary>
+    ///     The removal horizon of a NEW registration (ADR-0088): the registering transaction when a table of that name was retired before,
+    ///     NULL otherwise. Writes made while it was retired were never captured, so every cursor, cached digest and snapshot file older than
+    ///     the re-registration takes the path a purged tombstone takes (reconcile, or resync) instead of a delta that would skip them.
+    /// </summary>
+    public static string ReaddedHorizon(string schema, string schemaSql, string nameSql) =>
+        $"(SELECT pg_current_xact_id() FROM {schema}.retired_tables AS r WHERE r.schema_name = {schemaSql} AND r.table_name = {nameSql} LIMIT 1)";
 
     private static string CompareExpression(G9CSyncServerColumn column, PgBoundColumn bound, string alias)
     {

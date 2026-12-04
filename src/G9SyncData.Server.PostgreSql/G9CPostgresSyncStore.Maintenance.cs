@@ -89,6 +89,8 @@ public sealed partial class G9CPostgresSyncStore
         await SweepKeySetsIfDueAsync(cancellationToken).ConfigureAwait(false);
         await using (var purge = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
         {
+            // Every cleanup pass, on every node: the tables of this model are still synced (ADR-0088).
+            await RecordModelTablesSeenAsync(purge, null, _tables.Values.Select(t => t.TableId).ToArray(), cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(purge, null, $"DELETE FROM {_schema}.commands WHERE executed_at < now() - make_interval(secs => @g9_seconds)", cancellationToken,
                 P("g9_seconds", NpgsqlDbType.Double, _options.CommandLogRetention.TotalSeconds)).ConfigureAwait(false);
         }

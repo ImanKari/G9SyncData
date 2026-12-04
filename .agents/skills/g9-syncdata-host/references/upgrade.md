@@ -19,6 +19,30 @@ its tests run it. The library's side of a release: `.agents/skills/g9-syncdata/r
    needs both sides falls back for an older peer (an older client keeps the old answer, an older server is never sent new
    fields).
 
+## Removing a table or a subscription from the model (1.5.30, ADR-0088)
+
+Taking a table out of the model stops syncing it; it does NOT remove its capture. The server keeps its triggers (every
+write to the table still pays them), functions, tracking table and registration; a device keeps its triggers - which the
+library then counts as foreign, so every download takes the slow path - and a subscription the server dropped fails each
+run with `G9S-SUB-UNKNOWN`. Retire them explicitly, dry run first, and log the report:
+
+```csharp
+// Server, once every node runs the new model (nodes ≤ 1.5.29 are invisible to the check: stop or upgrade them first).
+var plan = await pgStore.RetireTablesOutsideModelAsync();                        // dry run: WouldRetire + statements
+logger.LogInformation("{Report}", plan.Describe());
+var done = await pgStore.RetireTablesOutsideModelAsync(new() { Apply = true });  // QuietPeriod 24 h, LockTimeout 2 s, Tables
+// Device (.NET; TypeScript: store.retireOutsideModel({ apply: true }) and describeRetirement(result)), e.g. at startup:
+var report = await sqliteStore.RetireOutsideModelAsync(new() { Apply = true });  // DropLocalTables false, RemoveUnknownSubscriptions true
+```
+
+- Never automatic; the base table and its rows are never touched, the local table only with `DropLocalTables`.
+- Kept and reported, never forced: a server table a node with it in its model touched within `QuietPeriod`, with queued
+  effects, a lock not granted in `LockTimeout`, or no permission (the statements are the DBA's script); a device table
+  with pending, rejected, command or quarantined rows (export or resolve them, then run again).
+- A table added back later is a NEW table: new id, and every device's older cursor reconciles or resyncs it.
+- Events: server 22040 retired, 22041 kept, 22042 dry run; device 20125 retired, 20126 kept, 20127 subscription removed,
+  20128 dry run.
+
 ## Testing a library change before it is released
 
 Consumers keep a source-mode switch (an MSBuild property that swaps the package references for project references to a

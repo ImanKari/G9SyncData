@@ -2,6 +2,31 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.30
+
+- **Retiring a table or subscription that left the model** (ADR-0088, LES-0098; `upgrade.md` "Removing a table"). Removing a table
+  from the model stopped syncing it but kept its capture: on the server its triggers kept firing for every write, with its functions,
+  tracking table and registration; on a device its triggers - no longer the library's as far as the store could tell - counted as
+  foreign and put every download on the slow path, and a subscription the server dropped failed each run with `G9S-SUB-UNKNOWN`.
+  - **Server:** `G9CPostgresSyncStore.RetireTablesOutsideModelAsync(G9CPostgresRetirementOptions)`. A dry run by default (the
+    outcome, the reason and the exact statements per table; `Describe()`); with `Apply`, one transaction per table under
+    `LockTimeout` (2 s): the triggers whose function is its capture function, the four functions, the tracking and key-set tables,
+    cached key sets and the registration, recorded in `g9sync.retired_tables`. The base table and its rows are never touched. Kept and
+    reported instead: a table a server node with it in its model recorded within `QuietPeriod` (24 h; nodes now record their tables
+    in `g9sync.tables.seen_at` at startup and on each cleanup - nodes of 1.5.29 and older do not: stop or upgrade them first),
+    queued upload effects, a lock not granted, a missing permission, a name clash. Events 22040 retired, 22041 kept, 22042 dry run.
+  - **A table registered again is a new table:** a new id, and a removal horizon (`max_removed_xid`) at its registration - at startup
+    and in the install script - so every older cursor reconciles or resyncs, cached digests and snapshot files are rebuilt, and WAL
+    mode seeds it. Without it a device on an old cursor missed the writes made while the table was retired.
+  - **Devices (.NET and TypeScript):** `G9CSqliteSyncStore.RetireOutsideModelAsync(G9CSqliteRetirementOptions)` /
+    `store.retireOutsideModel({...})`, dry run by default: the table's `g9_{table}_*` triggers, its rows in every metadata table and
+    its registration go; the local table and its rows stay unless `DropLocalTables`. A table with pending, rejected, command or
+    quarantined rows is kept whole. Subscriptions the last Hello did not define AND the server answered `G9S-SUB-UNKNOWN` are removed
+    with their rows kept (`RemoveUnknownSubscriptions`, default on). The report lists the foreign triggers before and after. Events
+    20125 retired, 20126 kept, 20127 subscription removed, 20128 dry run.
+  - Schema: `g9sync.tables.seen_at` and `g9sync.retired_tables` (added at startup with AutoInstall; with AutoInstall off, re-apply the
+    install script - until then retirement refuses and nodes record nothing). Never automatic; no wire or protocol change.
+
 ## 1.5.29
 
 - **A connection lost during a reconciliation is retried** (ADR-0087, `client-engine.md`). The Reconcile and FetchRows streams were

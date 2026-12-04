@@ -190,6 +190,13 @@ internal static class SqliteSql
         string.Join("; ", TriggerKinds.Select(kind => "DROP TRIGGER IF EXISTS " + TriggerName(table, kind))) + ";";
 
     /// <summary>
+    ///     Every metadata table holding rows per table id (<c>tid</c>), besides <c>g9_tables</c> itself - the ONE list a retirement
+    ///     (ADR-0088) clears. A test compares it with every <c>g9_</c> table that has a <c>tid</c> column, so a new one cannot be missed.
+    /// </summary>
+    public static readonly IReadOnlyList<string> TidTables =
+        ["g9_rows", "g9_ephemeral_rows", "g9_rejections", "g9_command_rows", "g9_quarantine", "g9_merge_base", "g9_revoked"];
+
+    /// <summary>
     ///     The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server,
     ///     the value it had - the server's - is kept in <c>g9_merge_base</c> (one row per key and column, in the edit's own transaction).
     ///     A later edit of the same column finds its bit in <c>dirty_mask</c> and keeps the first. Rows the server never had

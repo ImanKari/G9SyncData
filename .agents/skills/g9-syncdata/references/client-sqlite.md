@@ -10,6 +10,7 @@ never captured.
 - Capture triggers
 - Command outbox (`G9CSqliteSyncStore.Commands.cs`, ADR-0025)
 - Revocation (`G9CSqliteSyncStore.Revocation.cs`, ADR-0026)
+- Retiring tables and subscriptions outside the model (ADR-0088)
 
 ## Setup
 
@@ -131,3 +132,17 @@ Local names may not start with `g9_`. The app must never write `g9_*` tables.
   whole transaction (a release is never captured as a delete). Idempotent.
 - Upserts clear a row's revoked mark only when `g9_revoked` is non-empty (checked once per apply), so large pulls pay nothing.
 - `ReevaluateRetainedAsync` (end of every run): clears marks of rows held again, deletes `Retain` rows whose condition released them.
+
+## Retiring tables and subscriptions outside the model (ADR-0088)
+
+`RetireOutsideModelAsync(G9CSqliteRetirementOptions)` / TS `store.retireOutsideModel({...})` (`retirement.ts`), dry run by
+default, `Describe()` / `describeRetirement(result)` for a log. A `g9_tables` row whose `local_name` the model lacks is
+retired in one transaction (immediate when applying, so a write through a leftover trigger cannot slip between count and
+delete): its `g9_{table}_{kind}` triggers (all `TriggerKinds`), its rows in every `TidTables` / `TID_TABLES` table (a test
+compares the list with every `g9_` table holding a `tid` column), its `g9_tables` row; the local table only with
+`DropLocalTables`. Any dirty, rejected, queued-command or quarantined row keeps the whole table (`KeptPendingChanges`,
+event 20126). Why it matters: `IsLibraryTrigger` knows only model tables, so leftover triggers are FOREIGN and every
+download takes the slow path; after the retirement `ForeignTriggersAfter` is empty. Subscriptions whose name the last Hello
+did not define AND whose last error is `G9S-SUB-UNKNOWN` go through `RemoveSubscriptionAsync(key, Keep)` (a forbidden one
+is the revocation path's, ADR-0048). A table the model gains again gets a new `tid` and adopts its rows (event 20103).
+Events 20125 retired, 20126 kept, 20127 subscription removed, 20128 dry run.

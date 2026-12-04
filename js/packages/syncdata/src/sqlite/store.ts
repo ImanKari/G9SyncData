@@ -58,6 +58,7 @@ import { resolveStoreOptions, type G9ResolvedSqliteStoreOptions, type G9SqliteSy
 import * as push from './push.js';
 import * as query from './query.js';
 import * as revocation from './revocation.js';
+import { retireOutsideModel, type G9SqliteRetirementOptions, type G9SqliteRetirementResult } from './retirement.js';
 import { describeSnapshotFiles, sweepOrphanSnapshotFiles } from './snapshotFiles.js';
 import {
   allColumnsMask,
@@ -853,6 +854,17 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
   async getForeignTriggers(): Promise<string[]> {
     this.ensureInitialized();
     return apply.foreignTriggerNames(this, this.reader());
+  }
+
+  /**
+   * Retires the library's records and triggers of tables the store registered that are no longer in its model - their `g9_tables` row,
+   * every metadata row of that table id and every `g9_{table}_{kind}` trigger - and removes subscriptions the server no longer defines
+   * (rows kept). The local table and its rows stay unless `dropLocalTables`. A table with pending local changes, rejections, queued command
+   * rows or quarantined rows is KEPT whole and reported. A dry run unless `apply`; one transaction per table; running it again does
+   * nothing more (ADR-0088). The C# twin: `RetireOutsideModelAsync`.
+   */
+  retireOutsideModel(options: G9SqliteRetirementOptions = {}): Promise<G9SqliteRetirementResult> {
+    return retireOutsideModel(this, options, (key) => this._removeSubscription(key, G9EMoveOutPolicy.Keep, G9ERevocationReason.Unsubscribed, false, null));
   }
 
   // ================================================================ recovery (ADR-0068)

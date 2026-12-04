@@ -10,6 +10,14 @@ export {
 } from './options.js';
 export { G9ESqliteDateTimeStorage, G9ESqliteDecimalStorage, splitSql } from './sql.js';
 export { G9SqliteStoreError } from './connection.js';
+export {
+  describeRetirement,
+  G9ESqliteRetirementOutcome,
+  type G9SqliteRetiredSubscription,
+  type G9SqliteRetiredTable,
+  type G9SqliteRetirementOptions,
+  type G9SqliteRetirementResult,
+} from './retirement.js';
 export { SNAPSHOT_FILE_APPLICATION_ID, SNAPSHOT_FILE_FORMAT_VERSION } from './snapshotFiles.js';
 export { formatTicks, formatDateTimeOffset, parseDateTime, parseDateTimeOffset, ticksOf, ticksToUnixMs } from './values.js';
 export type {

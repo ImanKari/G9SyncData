@@ -26,6 +26,7 @@ Read `AGENTS.md` first, then this router, then **only** the references your task
 | Run the server in production: settings, limits, restores, logs | `hosting.md` |
 | Prepare PostgreSQL, choose a capture mode, WAL operations | `postgresql-setup.md`, `postgresql-operations.md`, `postgresql-environment.md` |
 | Move to a new library version | `upgrade.md` |
+| Take a table or subscription out of the model (retire its capture) | `upgrade.md` "Removing a table" |
 | Leave Dotmim.Sync | `migrate-from-dotmim.md` |
 | Something misbehaves | `troubleshooting.md` |
 
