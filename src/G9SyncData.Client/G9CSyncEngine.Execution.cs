@@ -207,12 +207,30 @@ public sealed partial class G9CSyncEngine
                             var atOnce = epochChanged && _options.ReconcileHandOverOnNewEpoch
                                                       && states.TryGetValue(subscription.Key, out var subscriptionState)
                                                       && subscriptionState.Action == G9ESubscriptionAction.ResyncRequired;
-                            var report = await ReconcileSubscriptionAsync(subscription, definitions[subscription.Name], negotiated, hello.MaxFetchKeys,
-                                (step, stepDone, stepTotal, table, fraction) =>
+                            // A lost connection is retried like a call (1.5.29, ADR-0087): the link says retrying, the backoff counts down, the
+                            // connection is opened again and the subscription reconciled again - its committed groups made their buckets equal,
+                            // so the next digest lists only what is left; the subscriptions done before it in this run are not repeated.
+                            var report = new G9CApplyReport();
+                            for (var failures = 0;; failures++)
+                            {
+                                try
                                 {
-                                    if (step == G9EReconcileStep.HandedOver) handedOver = true;
-                                    tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.Count, table, subscription.Key);
-                                }, ct, atOnce).ConfigureAwait(false);
+                                    await EnsureConnectedAsync(ct).ConfigureAwait(false);
+                                    await ReconcileSubscriptionAsync(subscription, definitions[subscription.Name], negotiated, hello.MaxFetchKeys,
+                                        (step, stepDone, stepTotal, table, fraction) =>
+                                        {
+                                            if (step == G9EReconcileStep.HandedOver) handedOver = true;
+                                            tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.Count, table, subscription.Key);
+                                        }, ct, atOnce, report).ConfigureAwait(false);
+                                    break;
+                                }
+                                catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception) && failures < _options.MaxRetries)
+                                {
+                                    LogRetry(_logger, "reconcile", failures + 1, exception.Message);
+                                    await BackoffAsync(exception, failures, ct).ConfigureAwait(false);
+                                }
+                            }
+
                             changes.Merge(report);
                             reconciled += report.Total;
                             if (report.Total > 0) RaiseRowsApplied(report, G9ESyncPhase.Reconciling);

@@ -785,18 +785,37 @@ export class G9SyncEngine {
                 // Real counts inside the step (ADR-0083): the bar moves by the subscription's share, the app shows the counts.
                 const index = done;
                 const atOnce = epochChanged && this._options.reconcileHandOverOnNewEpoch && states[subscription.key]?.action === G9ESubscriptionAction.ResyncRequired;
-                const report = await this._reconcileSubscription(
-                  subscription,
-                  definitions[subscription.name] as G9DtSubscriptionDefinition,
-                  negotiated,
-                  hello.maxFetchKeys ?? 0,
-                  (step, stepDone, stepTotal, table, fraction) => {
-                    if (step === G9EReconcileStep.HandedOver) handedOver = true;
-                    tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.length, table, subscription.key);
-                  },
-                  ct,
-                  atOnce,
-                );
+                // A lost connection is retried like a call (1.5.29, ADR-0087): the link says retrying, the backoff counts down, the
+                // connection is opened again and the subscription reconciled again - its committed groups made their buckets equal, so
+                // the next digest lists only what is left; the subscriptions done before it in this run are not repeated.
+                // One report across the attempts: the groups an interrupted attempt committed are applied rows too.
+                const report = new G9ApplyReport();
+                for (let failures = 0; ; failures++) {
+                  try {
+                    await this._ensureConnected(ct);
+                    await this._reconcileSubscription(
+                      subscription,
+                      definitions[subscription.name] as G9DtSubscriptionDefinition,
+                      negotiated,
+                      hello.maxFetchKeys ?? 0,
+                      (step, stepDone, stepTotal, table, fraction) => {
+                        if (step === G9EReconcileStep.HandedOver) handedOver = true;
+                        tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.length, table, subscription.key);
+                      },
+                      ct,
+                      atOnce,
+                      report,
+                    );
+                    break;
+                  } catch (exception) {
+                    if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
+                      this._log('warning', 20013, `Transient reconcile failure, retry ${failures + 1}: ${messageOf(exception)}`);
+                      await this._backoffWait(exception, failures, ct);
+                      continue;
+                    }
+                    throw exception;
+                  }
+                }
                 changes.merge(report);
                 reconciled += report.total;
                 if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
@@ -1453,6 +1472,8 @@ export class G9SyncEngine {
     progress: ReconcileProgress | null,
     ct: AbortSignal,
     handOverAtOnce = false,
+    /** Where the applied rows are counted: one report across the attempts of a retried reconciliation (1.5.29). */
+    into: G9ApplyReport = new G9ApplyReport(),
   ): Promise<G9ApplyReport> {
     const tables: G9DtNegotiatedTable[] = [];
     for (const name of definition.tables) {
@@ -1476,7 +1497,7 @@ export class G9SyncEngine {
         `The server's epoch changed: ${subscription.key} handed over to a snapshot pull without a digest; ${marked} held rows wait for the snapshot to confirm them (marked in ${Date.now() - started} ms)`,
       );
       await this._store.updateSubscription(subscription.key, { clearCursor: true, state: G9ESubscriptionState.Active, clearError: true, reconciled: true }, ct);
-      return new G9ApplyReport();
+      return into;
     }
     const request: G9DtReconcileRequest = { clientId: this._clientId, subscription: toSubscriptionRef(subscription), tables: [], frameVersion: this._options.maxFrameVersion, handOver };
     // Where a reconciliation's time goes, logged with its result (event 20020; D0 of the 1.5.28 field report).
@@ -1524,7 +1545,7 @@ export class G9SyncEngine {
     if (!summary) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The reconcile stream ended before its summary.');
     timing.listingMs = lap();
 
-    const report = new G9ApplyReport();
+    const report = into;
     if (summary.handOver && handOver) {
       // The server judged it a download (ADR-0083): it listed nothing, so every member row of the subscription's tables waits for the
       // snapshot that follows in this run to confirm it, and what that snapshot does not deliver is moved out after it.

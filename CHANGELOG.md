@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.29
+
+- **A connection lost during a reconciliation is retried** (ADR-0087, `client-engine.md`). The Reconcile and FetchRows streams were
+  the only server calls of a run outside a retry: a socket that dropped while a subscription was reconciled failed the run at once
+  (`G9S-NET-FAILURE`, "not connected"), with no `retrying` sample. Now, on both clients: backoff with the link `retrying`
+  (connection-lost, attempt n of `MaxRetries`, the countdown), a reconnect, and the same subscription reconciled again - the groups
+  it applied are not fetched again, the subscriptions before it are not repeated, and the run's counts and `RowsApplied` include
+  every attempt. Past `MaxRetries` the run fails as before (`TimedOut` when a time limit was the cause). Hello, PlanPull, Push and
+  Pull were already retried; there is no other call. Client packages only: no server change, no option.
+- Tests: the 1.5.27 countdown tests used a 1.1 s backoff base, which the ±15 % jitter took under the 1 s tick about one run in five;
+  now 2 s.
+
 ## 1.5.28
 
 - **A large reconciliation spends no JavaScript per row it can avoid** (ADR-0086, LES-0097, `performance-device.md`).

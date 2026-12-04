@@ -122,6 +122,10 @@ throws for any other direction.
   result for a repeated id. Rows edited after the batch was built stay dirty.
 - **Pull**: a broken stream resumes from the last staged chunk's continuation with the same signed token; an app restart
   resumes the staged run. Only chunks carrying a continuation are resume points.
+- **Reconcile** (1.5.29, ADR-0087): a lost connection while a subscription is reconciled (listing or fetching) is retried like a
+  call - backoff, `retrying`, reconnect - and the subscription is reconciled again: its committed groups made their buckets equal,
+  so it lists and fetches only what is left; subscriptions done earlier in the run are not repeated; one report counts every
+  attempt's rows. Every server call of a run is now inside a retry: Hello, PlanPull, Push (`WithRetry`), Pull (`Download`), Reconcile.
 - Non-retryable errors end the run with `Outcome = Failed` and the code in `Error`.
 
 ## Reconciliation (`G9CSyncEngine.Reconcile.cs`, D-07)

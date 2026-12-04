@@ -12,7 +12,7 @@ import { G9ESyncPhase, G9SyncProgressTracker, type G9DtSyncLink, type G9DtSyncPr
 import { G9ESyncOutcome, type G9SyncEngineOptions } from '../src/client/runs.js';
 import type { G9SyncTransport } from '../src/client/transport.js';
 import { nodeSqliteDriver } from '../src/node/index.js';
-import type { G9DtHelloResult, G9DtPullPlan, G9DtPushResult, G9DtSyncChunk } from '../src/protocol/dtos.js';
+import { G9ESubscriptionAction, type G9DtHelloResult, type G9DtPullPlan, type G9DtPushResult, type G9DtSyncChunk } from '../src/protocol/dtos.js';
 import { G9SqliteSyncStore } from '../src/sqlite/store.js';
 import { G9ETransportOperation, G9FaultInjectingTransport } from '../src/testing/index.js';
 
@@ -25,6 +25,8 @@ const model = new G9SyncClientModelBuilder().table('farm.Note', 'Note', (t) => t
 class ScriptedServer implements G9SyncTransport {
   isConnected = false;
   heartbeats = 0;
+  /** A subscription the server asks to reconcile at Hello; its reconcile finds nothing different (1.5.29). */
+  reconcileKey: string | null = null;
 
   onChangesAvailable(): () => void {
     return () => undefined;
@@ -69,7 +71,7 @@ class ScriptedServer implements G9SyncTransport {
           definitionHash: 'd1',
         },
       ],
-      subscriptions: [],
+      subscriptions: this.reconcileKey ? [{ key: this.reconcileKey, action: G9ESubscriptionAction.Reconcile }] : [],
       maxPushRows: 0,
       maxPushBytes: 0,
       error: null,
@@ -96,7 +98,15 @@ class ScriptedServer implements G9SyncTransport {
   }
 
   reconcile(): AsyncIterable<G9DtSyncChunk> {
-    throw new Error('not scripted');
+    return (async function* () {
+      yield {
+        sequence: 0,
+        payload: null,
+        rowCount: 0,
+        isFinal: true,
+        reconcileSummary: { cursor: 'c1', definitionHash: 'd1', authHash: 'a1', mismatched: [], handOver: false, differences: [] },
+      };
+    })();
   }
 
   fetchRows(): AsyncIterable<G9DtSyncChunk> {
@@ -125,8 +135,8 @@ async function setup(options: G9SyncEngineOptions) {
     await store.dispose();
     rmSync(dir, { recursive: true, force: true });
   });
-  await engine.subscribe('notes', new G9SyncParameters().setString('Group', 'a'));
-  return { engine, server, transport };
+  const subscription = await engine.subscribe('notes', new G9SyncParameters().setString('Group', 'a'));
+  return { engine, server, transport, subscription };
 }
 
 async function sync(engine: G9SyncEngine) {
@@ -169,7 +179,7 @@ describe('the link in the progress (1.5.27)', () => {
   });
 
   it('a stream broken twice: retrying 1 then 2 (connection lost) with the backoff counting down, then ok, and the run completes', async () => {
-    const { engine, transport } = await setup({ maxRetries: 5, retryBaseDelayMs: 1100 });
+    const { engine, transport } = await setup({ maxRetries: 5, retryBaseDelayMs: 2000 }); // ±15 % jitter: never under the 1 s countdown tick
     transport.faults.breakStreamAfter(G9ETransportOperation.Pull, 0, 2);
     const { result, links } = await sync(engine);
     expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
@@ -218,6 +228,38 @@ describe('the link in the progress (1.5.27)', () => {
     const result = await run.completion;
     expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
     expect(states(samples.map((s) => s.link!))).toEqual(['ok', 'retrying connection-lost 0', 'ok']);
+  });
+
+  it('a connection lost mid-reconcile is retried like a call: retrying 1 then 2, a reconnect, and the run completes (1.5.29)', async () => {
+    const { engine, server, transport, subscription } = await setup({ maxRetries: 5, retryBaseDelayMs: 1 });
+    server.reconcileKey = subscription.key;
+    transport.faults.breakStreamAfter(G9ETransportOperation.Reconcile, 0, 2);
+    const { result, samples, links } = await sync(engine);
+    expect(result.error?.message ?? null).toBeNull();
+    expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(states(links)).toEqual(['ok', 'retrying connection-lost 1', 'retrying connection-lost 2', 'ok']);
+    // The retries happen inside the Reconciling phase, not after the run gave up.
+    expect(samples.some((s) => s.phase === G9ESyncPhase.Reconciling && s.link?.state === 'retrying')).toBe(true);
+    expect(transport.callCount(G9ETransportOperation.Reconcile)).toBe(3);
+  });
+
+  it('a connection lost mid-reconcile past the retries fails the run with the same error as before', async () => {
+    const { engine, server, transport, subscription } = await setup({ maxRetries: 2, retryBaseDelayMs: 1 });
+    server.reconcileKey = subscription.key;
+    transport.faults.breakStreamAfter(G9ETransportOperation.Reconcile, 0, 3);
+    const { result, links } = await sync(engine);
+    expect(result.outcome).toBe(G9ESyncOutcome.Failed);
+    expect(result.error?.code).toBe(G9SyncErrorCodes.NetworkFailure);
+    expect(states(links)).toEqual(['ok', 'retrying connection-lost 1', 'retrying connection-lost 2']);
+    expect(transport.callCount(G9ETransportOperation.Reconcile)).toBe(3);
+  });
+
+  it('a plan call whose connection is lost is retried: retrying, then ok (1.5.29 check of the other phases)', async () => {
+    const { engine, transport } = await setup({ maxRetries: 5, retryBaseDelayMs: 1 });
+    transport.faults.failBefore(G9ETransportOperation.PlanPull, 2);
+    const { result, links } = await sync(engine);
+    expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(states(links)).toEqual(['ok', 'retrying connection-lost 1', 'retrying connection-lost 2', 'ok']);
   });
 
   it('the tracker publishes a link change through the throttle: slow after the threshold, the retry countdown, ok on data', async () => {

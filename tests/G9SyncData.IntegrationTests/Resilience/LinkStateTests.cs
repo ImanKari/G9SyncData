@@ -57,7 +57,7 @@ public sealed class LinkStateTests(ITestOutputHelper output)
         await using var client = await harness.CreateClientAsync(o =>
         {
             o.MaxRetries = 5;
-            o.RetryBaseDelay = TimeSpan.FromMilliseconds(1100);
+            o.RetryBaseDelay = TimeSpan.FromMilliseconds(2000); // ±15 % jitter: never under the 1 s countdown tick (1,100 failed ~1 run in 5)
         });
         await client.Engine.SubscribeAsync("site-pots", TestSchema.SitePots(site));
         client.InMemory.Faults.BreakStreamAfter(G9ETransportOperation.Pull, 0, times: 2);
@@ -113,6 +113,91 @@ public sealed class LinkStateTests(ITestOutputHelper output)
         Assert.Equal(G9ESyncOutcome.Failed, result.Outcome);
         Assert.False(result.Error!.TimedOut);
         Assert.Equal(["Ok", "Retrying ConnectionLost 1", "Retrying ConnectionLost 2"], States(progress.Items));
+    }
+
+    /// <summary>Removes rows behind the library's back: no tombstone, no metadata - the device simply no longer has them.</summary>
+    private const string LoseRows =
+        "UPDATE g9_ctx SET applying = 1; " +
+        "DELETE FROM g9_rows WHERE pk IN (SELECT Id FROM Pot WHERE Code >= $p0); DELETE FROM Pot WHERE Code >= $p0; " +
+        "UPDATE g9_ctx SET applying = 0";
+
+    [PostgresFact]
+    public async Task A_connection_lost_mid_reconcile_is_retrying_then_reconnects_and_the_reconcile_goes_on_from_what_it_applied()
+    {
+        // 1.5.29 (ADR-0087), the field case: the socket drops while a reconciliation fetches, and the next two connects fail. The run
+        // used to fail at once with no Retrying sample; now it retries like a call and fetches only what the applied groups left.
+        await using var harness = await SyncHarness.CreateAsync(output);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 40);
+        void Options(G9SyncData.Client.G9CSyncEngineOptions o)
+        {
+            o.FetchKeysPerRequest = 5;
+            o.ReconcileApplyRows = 5;
+            o.MaxRetries = 5;
+            o.RetryBaseDelay = TimeSpan.FromMilliseconds(1);
+        }
+
+        await using var control = await harness.CreateSubscribedClientAsync(site, Options);
+        await using var client = await harness.CreateSubscribedClientAsync(site, Options);
+        await control.ExecAsync(LoseRows, "P00009");
+        await client.ExecAsync(LoseRows, "P00009");
+        var lost = 40 - await client.CountAsync("Pot");
+        Assert.True(lost >= 25, $"the test needs a real difference, lost {lost}");
+
+        var controlFetches = control.InMemory.CallCount(G9ETransportOperation.FetchRows);
+        var controlReconciles = control.InMemory.CallCount(G9ETransportOperation.Reconcile);
+        await control.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });
+        controlFetches = control.InMemory.CallCount(G9ETransportOperation.FetchRows) - controlFetches;
+        controlReconciles = control.InMemory.CallCount(G9ETransportOperation.Reconcile) - controlReconciles;
+        Assert.True(controlFetches >= 4, $"several groups are needed, saw {controlFetches} fetches");
+
+        var fetches = client.InMemory.CallCount(G9ETransportOperation.FetchRows);
+        var reconciles = client.InMemory.CallCount(G9ETransportOperation.Reconcile);
+        var dropped = false;
+        client.InMemory.CallStarting += (operation, _) =>
+        {
+            if (operation != G9ETransportOperation.FetchRows || dropped || client.InMemory.CallCount(G9ETransportOperation.FetchRows) - fetches < 3) return;
+            dropped = true;
+            client.InMemory.Disconnect();
+            client.InMemory.Faults.FailBefore(G9ETransportOperation.Connect, 2);
+        };
+
+        var progress = new RecordingProgress();
+        var result = await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true, Progress = progress });
+
+        Assert.True(dropped);
+        Assert.Equal(40, await client.CountAsync("Pot"));
+        Assert.Equal(lost, result.Changes.Upserts);
+        Assert.Equal(["Ok", "Retrying ConnectionLost 1", "Retrying ConnectionLost 2", "Retrying ConnectionLost 3", "Ok"], States(progress.Items));
+        Assert.Contains(progress.Items, p => p.Phase == G9ESyncPhase.Reconciling && p.Link!.State == G9ESyncLinkState.Retrying);
+        // The interrupted subscription is reconciled once more; the one reconciled before it in the run is not.
+        Assert.Equal(controlReconciles + 1, client.InMemory.CallCount(G9ETransportOperation.Reconcile) - reconciles);
+        // The groups applied before the drop are not fetched again: the failed fetch and at most one regrouping more than the control.
+        var faultedFetches = client.InMemory.CallCount(G9ETransportOperation.FetchRows) - fetches;
+        Assert.True(faultedFetches <= controlFetches + 2, $"{faultedFetches} fetches with the drop, {controlFetches} without");
+    }
+
+    [PostgresFact]
+    public async Task A_plan_call_whose_connection_is_lost_is_retrying_then_ok()
+    {
+        await using var harness = await SyncHarness.CreateAsync(output);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 50);
+        await using var client = await harness.CreateClientAsync(o =>
+        {
+            o.MaxRetries = 5;
+            o.RetryBaseDelay = TimeSpan.FromMilliseconds(1);
+        });
+        await client.Engine.SubscribeAsync("site-pots", TestSchema.SitePots(site));
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.PlanPull, 2);
+
+        var progress = new RecordingProgress();
+        await client.SyncOkAsync(new G9CSyncRequest { Progress = progress });
+
+        Assert.Equal(50, await client.CountAsync("Pot"));
+        Assert.Equal(["Ok", "Retrying ConnectionLost 1", "Retrying ConnectionLost 2", "Ok"], States(progress.Items));
     }
 
     /// <summary>The link states in order, repeats collapsed.</summary>

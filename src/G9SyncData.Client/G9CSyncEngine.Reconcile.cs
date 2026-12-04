@@ -20,8 +20,11 @@ public sealed partial class G9CSyncEngine
     internal delegate void ReconcileProgress(G9EReconcileStep step, long done, long total, string? table, double fraction);
 
     private async Task<G9CApplyReport> ReconcileSubscriptionAsync(G9CSyncSubscriptionRecord subscription, G9DtSubscriptionDefinition definition,
-        IReadOnlyList<G9DtNegotiatedTable> negotiated, int serverMaxFetchKeys, ReconcileProgress? progress, CancellationToken ct, bool handOverAtOnce = false)
+        IReadOnlyList<G9DtNegotiatedTable> negotiated, int serverMaxFetchKeys, ReconcileProgress? progress, CancellationToken ct, bool handOverAtOnce = false,
+        G9CApplyReport? into = null)
     {
+        // One report across the attempts of a retried reconciliation (1.5.29): the groups an interrupted attempt committed are applied rows too.
+        into ??= new G9CApplyReport();
         var tables = definition.Tables
             .Select(name => negotiated.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
             .OfType<G9DtNegotiatedTable>()
@@ -47,7 +50,7 @@ public sealed partial class G9CSyncEngine
             {
                 ClearCursor = true, State = G9ESubscriptionState.Active, ClearError = true, Reconciled = true
             }, ct).ConfigureAwait(false);
-            return new G9CApplyReport();
+            return into;
         }
 
         for (var i = 0; i < tables.Count; i++)
@@ -86,7 +89,7 @@ public sealed partial class G9CSyncEngine
 
         if (summary is null) throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, "The reconcile stream ended before its summary.");
 
-        var report = new G9CApplyReport();
+        var report = into;
         if (summary.HandOver && request.HandOver)
         {
             // The server judged it a download (ADR-0083): it listed nothing, so every member row of the subscription's tables waits for the
