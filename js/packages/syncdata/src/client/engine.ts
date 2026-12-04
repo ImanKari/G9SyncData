@@ -92,6 +92,9 @@ interface QueuedRun {
   order: number;
 }
 
+/** Memberships and move-outs one reconciliation group carries (1.5.28): a transaction per group, not a fetch. */
+const RECONCILE_MARK_ROWS = 200_000;
+
 /**
  * The client sync engine (`G9CSyncEngine`): one per local database. Owns a prioritised run queue, so status queries
  * never wait for a running sync and background runs yield to user runs.
@@ -1476,11 +1479,21 @@ export class G9SyncEngine {
       return new G9ApplyReport();
     }
     const request: G9DtReconcileRequest = { clientId: this._clientId, subscription: toSubscriptionRef(subscription), tables: [], frameVersion: this._options.maxFrameVersion, handOver };
+    // Where a reconciliation's time goes, logged with its result (event 20020; D0 of the 1.5.28 field report).
+    const timing = { digestMs: 0, listingMs: 0, localMs: 0, localRows: 0, compareMs: 0, fetchMs: 0, applyMs: 0 };
+    let mark = Date.now();
+    const lap = (): number => {
+      const now = Date.now();
+      const ms = now - mark;
+      mark = now;
+      return ms;
+    };
     for (let i = 0; i < tables.length; i++) {
       const table = tables[i] as G9DtNegotiatedTable;
       progress?.(G9EReconcileStep.Digesting, i, tables.length, table.name, (0.1 * i) / Math.max(1, tables.length));
       request.tables.push(await this._store.computeDigest(subscription.key, table, ct));
     }
+    timing.digestMs = lap();
 
     const serverRows: { [tableId: number]: Map<string, { version: number; hash: G9Long }> } = {};
     let summary: G9DtReconcileSummary | null = null;
@@ -1509,6 +1522,7 @@ export class G9SyncEngine {
       progress?.(G9EReconcileStep.Listing, listed, 0, null, 0.1);
     }
     if (!summary) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The reconcile stream ended before its summary.');
+    timing.listingMs = lap();
 
     const report = new G9ApplyReport();
     if (summary.handOver && handOver) {
@@ -1543,9 +1557,14 @@ export class G9SyncEngine {
       const buckets = new Set<number>(mismatch.buckets);
       const serverKeys = new Set<string>();
       server.forEach((_value, key) => serverKeys.add(key));
+      lap();
       const local = await this._store.readLocalEntries(subscription.key, table, buckets, serverKeys, ct);
       const localByKey = new Map<string, G9LocalRowEntry>();
       for (const entry of local) localByKey.set(entry.key, entry);
+      const localMs = lap();
+      timing.localMs += localMs;
+      timing.localRows += local.length;
+      const tableTiming = { localMs, compareMs: 0, fetchMs: 0, applyMs: 0 };
 
       // The work per BUCKET (ADR-0083): a group applies whole buckets, so a reconciliation interrupted after some groups finds those
       // buckets equal at its next digest and lists, compares and fetches only the rest.
@@ -1585,6 +1604,8 @@ export class G9SyncEngine {
         moveOutCount++;
       }
       const ordered = Array.from(work.keys()).sort((x, y) => x - y);
+      tableTiming.compareMs = lap();
+      timing.compareMs += tableTiming.compareMs;
 
       // A difference this large is a download, not a repair (ADR-0066) - the client's own rule, for a server that does not decide it
       // (ADR-0083 makes it the fallback).
@@ -1606,13 +1627,17 @@ export class G9SyncEngine {
         continue;
       }
 
-      // Fetched and applied in groups (ADR-0066) of whole buckets (ADR-0083).
+      // Fetched and applied in groups (ADR-0066) of whole buckets (ADR-0083). Memberships and move-outs fetch nothing and are set
+      // statements: they ride with the fetched rows up to RECONCILE_MARK_ROWS, not groupRows (1.5.28, ADR-0086) - a reconciliation's keys
+      // are spread over every page of the table and g9_rows, so each committed group rewrites most of the database, and 30,000 move-outs
+      // in two groups spent 2.7 s committing on Node.
       const groupRows = Math.max(fetchPerRequest, this._options.reconcileApplyRows);
       const counts = { fetched: 0, applied: 0 };
       const fraction = (done: number): number => tableStart + tableSpan * (fetchCount === 0 ? 1 : Math.min(1, done / (2 * fetchCount)));
       progress?.(G9EReconcileStep.Fetching, 0, fetchCount, table.name, tableStart);
       let pending: BucketWork = { fetch: [], adopt: [], moveOut: [] };
       const repair = async (group: BucketWork): Promise<void> => {
+        let started = Date.now();
         const frames: Uint8Array[] = [];
         const returned = new Set<string>();
         for (const keys of chunked(group.fetch, fetchPerRequest)) {
@@ -1640,7 +1665,10 @@ export class G9SyncEngine {
         for (const key of group.moveOut) moveOut.push(key);
         counts.fetched += group.fetch.length;
         progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
+        tableTiming.fetchMs += Date.now() - started;
+        started = Date.now();
         report.merge(await this._store.applyReconcile(subscription.key, table, frames, group.adopt, moveOut, definition.moveOutPolicy, ct));
+        tableTiming.applyMs += Date.now() - started;
         counts.applied += group.fetch.length;
         progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
       };
@@ -1649,7 +1677,7 @@ export class G9SyncEngine {
         for (const k of w.fetch) pending.fetch.push(k);
         for (const k of w.adopt) pending.adopt.push(k);
         for (const k of w.moveOut) pending.moveOut.push(k);
-        if (pending.fetch.length < groupRows && pending.adopt.length + pending.moveOut.length < groupRows) continue;
+        if (pending.fetch.length < groupRows && pending.adopt.length + pending.moveOut.length < RECONCILE_MARK_ROWS) continue;
         await repair(pending);
         pending = { fetch: [], adopt: [], moveOut: [] };
       }
@@ -1657,10 +1685,20 @@ export class G9SyncEngine {
       this._log(
         'information',
         20020,
-        `Reconciled ${subscription.key} / ${table.name}: ${mismatch.buckets.length} buckets differed, fetched ${fetchCount}, adopted ${adoptCount}, moved out ${moveOutCount}`,
+        `Reconciled ${subscription.key} / ${table.name}: ${mismatch.buckets.length} buckets differed, fetched ${fetchCount}, adopted ${adoptCount}, moved out ${moveOutCount}; ` +
+          `local read ${tableTiming.localMs} ms (${local.length} rows), compare ${tableTiming.compareMs} ms, fetch ${tableTiming.fetchMs} ms, apply ${tableTiming.applyMs} ms`,
       );
+      timing.fetchMs += tableTiming.fetchMs;
+      timing.applyMs += tableTiming.applyMs;
+      lap();
     }
 
+    this._log(
+      'information',
+      20020,
+      `Reconciled ${subscription.key} in steps: digest ${timing.digestMs} ms, listing ${timing.listingMs} ms (${listed} keys), local read ${timing.localMs} ms ` +
+        `(${timing.localRows} rows), compare ${timing.compareMs} ms, fetch ${timing.fetchMs} ms, apply ${timing.applyMs} ms`,
+    );
     await this._store.updateSubscription(
       subscription.key,
       handedToSnapshot

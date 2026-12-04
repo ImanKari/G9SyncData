@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { brotliCompressSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { G9ESyncColumnType } from '../src/abstractions/enums.js';
+import { G9SyncDigest } from '../src/abstractions/digest.js';
+import { G9Long } from '../src/abstractions/long.js';
 import { G9SyncErrorCodes } from '../src/abstractions/errors.js';
 import { G9SyncClientModelBuilder } from '../src/client/model.js';
 import { G9EPullPartKind, type G9DtPullPlan, type G9DtSnapshotFileManifest, type G9DtSyncChunk } from '../src/protocol/dtos.js';
@@ -35,19 +37,21 @@ function guid(i: number): string {
 }
 
 /** A snapshot file of `count` pots, as the server's writer would produce it, cut into segments of `segmentBytes`. */
-function buildFile(dir: string, count: number, segmentBytes: number): { manifest: G9DtSnapshotFileManifest; segments: { raw: Buffer; compressed: Uint8Array }[] } {
+function buildFile(dir: string, count: number, segmentBytes: number, hashed = false): { manifest: G9DtSnapshotFileManifest; segments: { raw: Buffer; compressed: Uint8Array }[] } {
   const path = join(dir, 'server.sqlite');
   const db = new DatabaseSync(path);
   db.exec('PRAGMA page_size = 4096; PRAGMA journal_mode = OFF; PRAGMA application_id = ' + 0x47395346 + '; PRAGMA user_version = 1;');
   db.exec(createTable(potTable, { dateTimeStorage: G9ESqliteDateTimeStorage.Text, dateTimeFormat: "yyyy-MM-dd'T'HH:mm:ss.fffffff", decimalStorage: G9ESqliteDecimalStorage.Real }));
-  db.exec('CREATE TABLE g9snap_ver_3 (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL)');
+  // A 1.5.28 server also writes each row's reconciliation bucket/cell and row hash (ADR-0086).
+  db.exec(`CREATE TABLE g9snap_ver_3 (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL${hashed ? ', bkt INTEGER NOT NULL, rh INTEGER NOT NULL' : ''})`);
   db.exec('BEGIN');
   const pot = db.prepare('INSERT INTO Pot (Id, Code, Status) VALUES (?, ?, ?)');
   // The version of each row by its rowid in the data table, as the server's writer stores it.
-  const ver = db.prepare('INSERT INTO g9snap_ver_3 (rid, ver) VALUES (last_insert_rowid(), ?)');
+  const ver = db.prepare(hashed ? 'INSERT INTO g9snap_ver_3 (rid, ver, bkt, rh) VALUES (last_insert_rowid(), ?, ?, ?)' : 'INSERT INTO g9snap_ver_3 (rid, ver) VALUES (last_insert_rowid(), ?)');
   for (let i = 0; i < count; i++) {
     pot.run(guid(i), 'P' + i, i % 5);
-    ver.run(100 + i);
+    if (hashed) ver.run(100 + i, G9SyncDigest.getBucketAndCell(guid(i)), BigInt(G9SyncDigest.getRowHash(guid(i), G9Long.fromNumber(100 + i)).toString()));
+    else ver.run(100 + i);
   }
   db.exec('COMMIT');
   db.exec('CREATE INDEX IF NOT EXISTS [IX_Pot_Code] ON [Pot] ([Code])');
@@ -192,6 +196,39 @@ describe('snapshot files on the device', () => {
     // The stage and the staged file are gone.
     expect(query('SELECT (SELECT count(*) FROM g9_stage) + (SELECT count(*) FROM g9_stage_files) + (SELECT count(*) FROM g9_stage_runs)')).toEqual([[0]]);
     expect(readdirSync(files)).toEqual([]);
+  });
+
+  it('a file carrying row hashes fills the reconciliation cache, copied or merged, so the first digest hashes nothing (ADR-0086)', async () => {
+    for (const merge of [false, true]) {
+      const { dir, store, query } = await deviceAsync();
+      const file = buildFile(dir, 1000, 4096 * 8, true);
+      if (merge) {
+        const app = nodeSqliteDriver();
+        const session = await app.open({ path: join(dir, 'device.db') });
+        await app.run(session, [{ sql: 'INSERT INTO Pot (Id, Code, Status) VALUES (?, ?, ?)', params: [guid(5), 'MINE', 42] }]);
+        await app.close(session);
+      }
+      await store.beginStagedPull({ runId: 'r1', plan: planOf(file, 1000), createdUtcMs: Date.now(), backfills: [], generation: 'g', plannedFromCursors: {}, stageSequence: 0 });
+      for (const chunk of chunksOf(file, 1000)) await store.stageChunk('r1', chunk);
+      const report = await store.applyStagedPull('r1', null, null);
+      expect(report.diagnostics.fileTables).toEqual({ Pot: merge ? 'merge' : 'copy' });
+      const rows = query('SELECT pk, server_ver, bkt, CAST(rh AS TEXT), rh_ver FROM g9_rows WHERE dirty = 0 ORDER BY pk') as [string, number, number, string, number][];
+      expect(rows.length).toBe(merge ? 999 : 1000);
+      for (const [pk, ver, bkt, rh, rhVer] of rows) {
+        expect(bkt).toBe(G9SyncDigest.getBucketAndCell(pk));
+        expect(String(rh)).toBe(G9SyncDigest.getRowHash(pk, G9Long.fromNumber(ver)).toString());
+        expect(rhVer).toBe(ver);
+      }
+    }
+  });
+
+  it('a file without row hashes (an older server) leaves the cache to the first digest', async () => {
+    const { dir, store, query } = await deviceAsync();
+    const file = buildFile(dir, 300, 4096 * 8);
+    await store.beginStagedPull({ runId: 'r1', plan: planOf(file, 300), createdUtcMs: Date.now(), backfills: [], generation: 'g', plannedFromCursors: {}, stageSequence: 0 });
+    for (const chunk of chunksOf(file, 300)) await store.stageChunk('r1', chunk);
+    await store.applyStagedPull('r1', null, null);
+    expect(query('SELECT count(*), count(rh) FROM g9_rows')).toEqual([[300, 0]]);
   });
 
   it('a segment that fails its hash is refused before it touches the file, as G9S-FILE-CORRUPT', async () => {

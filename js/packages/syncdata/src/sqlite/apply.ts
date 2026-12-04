@@ -584,6 +584,7 @@ export async function moveOutMany(
     subscriptionKey,
     context.report,
     (_tid, key) => context.addChanged(table.model.localName, key),
+    context.maxChangedKeys,
   );
   await context.connection.exec('DELETE FROM temp.g9_moveout');
   if (reported) context.reportStep(G9EApplyStep.MovingOut, keys.length, keys.length, table.model.localName);
@@ -920,6 +921,7 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
             subscriptionKey,
             context.report,
             (_tid, key) => context.addChanged(table.model.localName, key),
+            context.maxChangedKeys,
           );
         }
         done += counts.get(table.tid) ?? 0;

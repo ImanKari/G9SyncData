@@ -13,6 +13,9 @@ namespace G9SyncData.Client;
 /// </summary>
 public sealed partial class G9CSyncEngine
 {
+    /// <summary>Memberships and move-outs one reconciliation group carries (1.5.28): a transaction per group, not a fetch.</summary>
+    private const int ReconcileMarkRows = 200_000;
+
     /// <summary>Reports a reconciliation's step: the step, its counts (done / total, 0 = unknown), the table, and 0..1 of the subscription.</summary>
     internal delegate void ReconcileProgress(G9EReconcileStep step, long done, long total, string? table, double fraction);
 
@@ -172,7 +175,9 @@ public sealed partial class G9CSyncEngine
             }
 
             // Fetched and applied in groups (ADR-0066) of whole buckets (ADR-0083). Each group is a committed transaction of real server
-            // rows; the subscription's cursor only moves when every group of every table is in.
+            // rows; the subscription's cursor only moves when every group of every table is in. Memberships and move-outs fetch nothing
+            // and are set statements: they ride with the fetched rows up to ReconcileMarkRows (1.5.28, ADR-0086) - their keys are spread
+            // over every page, so each committed group rewrites most of the database.
             var groupRows = Math.Max(fetchPerRequest, _options.ReconcileApplyRows);
             long fetchedRows = 0;
             long appliedRows = 0;
@@ -181,7 +186,7 @@ public sealed partial class G9CSyncEngine
             foreach (var (_, bucketWork) in work)
             {
                 pending.Add(bucketWork);
-                if (pending.Fetch.Count < groupRows && pending.Adopt.Count + pending.MoveOut.Count < groupRows) continue;
+                if (pending.Fetch.Count < groupRows && pending.Adopt.Count + pending.MoveOut.Count < ReconcileMarkRows) continue;
                 (fetchedRows, appliedRows) = await RepairGroupAsync(subscription, definition, table, pending, localByKey, fetchPerRequest, report, fetchCount,
                     fetchedRows, appliedRows, progress, tableStart, tableSpan, ct).ConfigureAwait(false);
                 pending = new BucketWork();

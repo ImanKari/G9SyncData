@@ -198,16 +198,18 @@ export async function disposeReleasedRows(
   subscriptionKey: string | null,
   report: G9ApplyReport | null,
   onRemoved?: (tid: number, key: string) => void,
+  removedKeysLimit = Number.POSITIVE_INFINITY,
 ): Promise<number> {
-  const released = (await connection.query(releasedSql, releasedParams)).map((r) => ({ tid: asNumber(r[0]), key: asString(r[1]) }));
-  if (released.length === 0) return 0;
-  const id = (tid: number, key: string): string => tid + '\u001f' + key;
   // The default policy (no rules) decides a clean row without its values: it is deleted. Such rows - most of a released
   // site - are written by a few set statements per table instead of four per row (P2-03: 38,632 rows took 15.2 s, of
   // which ~9.5 s the per-row writes and 2.7 s reading values nobody looked at). A duplicate key keeps the walk.
-  if (store.options.revocation.rules.length === 0 && new Set(released.map((r) => id(r.tid, r.key))).size === released.length) {
-    return disposeReleasedRowsBySet(store, connection, released, releasedSql, releasedParams, reason, subscriptionKey, report, onRemoved);
+  if (store.options.revocation.rules.length === 0) {
+    const bySet = await disposeReleasedRowsBySet(store, connection, releasedSql, releasedParams, reason, subscriptionKey, report, onRemoved, removedKeysLimit);
+    if (bySet !== null) return bySet;
   }
+  const released = (await connection.query(releasedSql, releasedParams)).map((r) => ({ tid: asNumber(r[0]), key: asString(r[1]) }));
+  if (released.length === 0) return 0;
+  const id = (tid: number, key: string): string => tid + '\u001f' + key;
 
   const states = new Map<string, ReleasedRowState>();
   const stateRows = await connection.query(
@@ -266,82 +268,72 @@ export async function disposeReleasedRows(
 }
 
 /**
- * disposeReleasedRows under the default policy: the database state of the walk, with the clean rows written as sets.
- * `temp.g9_dispose` holds every released row of a known table with its place in the walk (`ord`, so its tombstone gets
- * `base + ord` - the value the walk gives it) and its kind: 1 clean with its app row gone (a tombstone only), 2 clean
- * with an app row (removed), 0 any other (held, pending change or command: decided from its values, as before).
+ * disposeReleasedRows under the default policy: the database state of the walk, decided in SQL (1.5.28). `temp.g9_dispose` takes every
+ * released row of a known table in the selector's order - its rowid `ord` is its place in the walk, so its tombstone gets `base + ord`,
+ * the value the walk gives it - and its kind: 1 clean with its app row gone (a tombstone only), 2 clean with an app row (removed), 3
+ * left alone (held by another subscription, or clean with a pending command), 0 a pending change (decided from its values, as
+ * before). Only kind 0 rows and at most `removedKeysLimit` removed keys cross into JavaScript: on an interpreter (Lynx) every row
+ * read, keyed and put in a map cost ~0.1 ms, 4 s for 30,000 move-outs whose statements were already sets (the 1.5.28 field report).
+ * Null when the selector names a row twice: the walk decides those.
  */
 async function disposeReleasedRowsBySet(
   store: StoreInternals,
   connection: G9SqliteConnection,
-  released: readonly { tid: number; key: string }[],
   releasedSql: string,
   releasedParams: G9Params,
   reason: G9ERevocationReason,
   subscriptionKey: string | null,
   report: G9ApplyReport | null,
-  onRemoved?: (tid: number, key: string) => void,
-): Promise<number> {
-  const id = (tid: number, key: string): string => tid + '\u001f' + key;
-  const states = new Map<string, ReleasedRowState>();
-  const stateRows = await connection.query(
-    'SELECT r.tid, r.pk, r.subs, r.dirty, r.dirty_mask, r.rejected, ' +
-      'EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk) ' +
-      `FROM (${releasedSql}) g JOIN g9_rows r ON r.tid = g.tid AND r.pk = g.pk WHERE r.deleted = 0`,
-    releasedParams,
-  );
-  for (const r of stateRows) {
-    states.set(id(asNumber(r[0]), asString(r[1])), {
-      held: !asLong(r[2]).isZero(),
-      dirty: asNumber(r[3]),
-      dirtyMask: r[4] as G9SqlValue,
-      rejected: asNumber(r[5]),
-      pendingCommand: asNumber(r[6]) !== 0,
-      values: {},
-    });
-  }
-
-  // The walk's order and each row's kind; the clock moves once per released row of a known table.
-  const walk: { table: LocalTable; tid: number; key: string; ord: number; clean: boolean }[] = [];
-  let advanced = 0;
-  for (const row of released) {
-    const table = byTid(store, row.tid);
-    if (!table) continue;
-    const state = states.get(id(row.tid, row.key)) ?? emptyState();
-    walk.push({ table, tid: row.tid, key: row.key, ord: ++advanced, clean: !state.held && state.dirty === 0 && !state.pendingCommand });
-  }
-  if (walk.length === 0) return 0;
-
+  onRemoved: ((tid: number, key: string) => void) | undefined,
+  removedKeysLimit: number,
+): Promise<number | null> {
+  const known = Array.from(store.byLocal.values(), (t) => t.tid);
+  if (known.length === 0) return 0;
+  const knownSql = known.join(', ');
   await connection.exec(
     'DROP TABLE IF EXISTS temp.g9_dispose; ' +
-      'CREATE TEMP TABLE g9_dispose (tid INTEGER NOT NULL, pk TEXT NOT NULL, ord INTEGER NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (tid, pk)) WITHOUT ROWID',
+      'CREATE TEMP TABLE g9_dispose (ord INTEGER PRIMARY KEY, tid INTEGER NOT NULL, pk TEXT NOT NULL, kind INTEGER NOT NULL DEFAULT 1, UNIQUE (tid, pk))',
   );
-  const CHUNK = 20_000;
-  for (let i = 0; i < walk.length; i += CHUNK) {
-    const part = walk.slice(i, i + CHUNK).map((w) => [w.tid, w.key, w.ord, w.clean ? 1 : 0]);
-    await connection.exec(
-      "INSERT INTO temp.g9_dispose (tid, pk, ord, kind) SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]') FROM json_each($rows) AS j",
-      { $rows: JSON.stringify(part) },
-    );
+  // INSERT … SELECT keeps the selector's order: the rowids are the walk's places.
+  const inserted = await connection.exec(`INSERT OR IGNORE INTO temp.g9_dispose (tid, pk) SELECT g.tid, g.pk FROM (${releasedSql}) AS g WHERE g.tid IN (${knownSql})`, releasedParams);
+  const selected = asNumber(await connection.scalar(`SELECT count(*) FROM (${releasedSql}) AS g WHERE g.tid IN (${knownSql})`, releasedParams));
+  if (inserted !== selected) {
+    await connection.exec('DROP TABLE temp.g9_dispose');
+    return null;
   }
+  if (inserted === 0) {
+    await connection.exec('DROP TABLE temp.g9_dispose');
+    return 0;
+  }
+  // The kinds, as planDisposal decides them from the metadata alone (a row without live metadata is clean).
+  const live = 'SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_dispose.tid AND r.pk = g9_dispose.pk AND r.deleted = 0';
+  const command =
+    'EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk)';
+  await connection.exec(
+    `UPDATE temp.g9_dispose SET kind = 3 WHERE EXISTS (${live} AND (r.subs <> 0 OR (r.dirty = 0 AND ${command}))); ` +
+      `UPDATE temp.g9_dispose SET kind = 0 WHERE kind = 1 AND EXISTS (${live} AND r.dirty <> 0)`,
+  );
 
   const base = asLong(await connection.scalar('SELECT seq FROM g9_clock WHERE id = 1'));
-  const removedKeys = new Set<string>();
-  const tables = new Map<number, LocalTable>();
-  for (const w of walk) tables.set(w.tid, w.table);
-  for (const [tid, table] of tables) {
+  const decided: { ord: number; tid: number; key: string }[] = [];
+  const tids = (await connection.query('SELECT DISTINCT tid FROM temp.g9_dispose ORDER BY tid')).map((r) => asNumber(r[0]));
+  for (const tid of tids) {
+    const table = byTid(store, tid) as LocalTable;
     const integerKey = table.model.keyType === G9ESyncColumnType.Int32 || table.model.keyType === G9ESyncColumnType.Int64;
     const keyOf = integerKey ? 'CAST(d.pk AS INTEGER)' : 'd.pk';
     // A clean row whose app row is there is removed (kind 2); one whose app row is gone gets its tombstone only (kind 1).
     await connection.exec(
-      `UPDATE temp.g9_dispose SET kind = 2 WHERE tid = ${tid} AND kind = 1 AND EXISTS (SELECT 1 FROM ${table.quoted} t WHERE t.${table.keyQuoted} = ${keyOf.replace('d.pk', 'g9_dispose.pk')})`,
+      `UPDATE temp.g9_dispose SET kind = 2 WHERE tid = ${tid} AND kind = 1 AND EXISTS (SELECT 1 FROM ${table.quoted} t WHERE t.${table.keyQuoted} = ${keyOf.replace('d.pk', 'g9_dispose.pk')}); ` +
+        `DELETE FROM ${table.quoted} WHERE ${table.keyQuoted} IN (SELECT ${keyOf} FROM temp.g9_dispose AS d WHERE d.tid = ${tid} AND d.kind = 2)`,
     );
-    for (const r of await connection.query(`SELECT pk FROM temp.g9_dispose WHERE tid = ${tid} AND kind = 2`)) removedKeys.add(id(tid, asString(r[0])));
-    await connection.exec(`DELETE FROM ${table.quoted} WHERE ${table.keyQuoted} IN (SELECT ${keyOf} FROM temp.g9_dispose AS d WHERE d.tid = ${tid} AND d.kind = 2)`);
 
-    // Every other released row of the table: decided from its values, as the walk decides it.
-    const sql = `SELECT d.pk, t.* FROM temp.g9_dispose AS d JOIN ${table.quoted} t ON t.${table.keyQuoted} = ${keyOf} WHERE d.tid = ${tid} AND d.kind = 0`;
-    const result = (await connection.runStatements(statementsOf(sql, {})))[0];
+    // Rows with a pending change: decided from their values, as the walk decides them.
+    const pending = await connection.query(
+      'SELECT d.ord, d.pk, r.dirty, r.dirty_mask, r.rejected FROM temp.g9_dispose AS d JOIN g9_rows AS r ON r.tid = d.tid AND r.pk = d.pk ' +
+        `WHERE d.tid = ${tid} AND d.kind = 0 ORDER BY d.ord`,
+    );
+    if (pending.length === 0) continue;
+    const result = (await connection.runStatements(statementsOf(`SELECT d.pk, t.* FROM temp.g9_dispose AS d JOIN ${table.quoted} t ON t.${table.keyQuoted} = ${keyOf} WHERE d.tid = ${tid} AND d.kind = 0`, {})))[0];
     const values = new Map<string, { [column: string]: G9SqlValue }>();
     if (result) {
       const columns = result.columns.slice(1);
@@ -352,12 +344,12 @@ async function disposeReleasedRowsBySet(
       }
     }
     const batch = new G9StatementBatch(connection, store.options.statementsPerBatch);
-    for (const w of walk) {
-      if (w.tid !== tid || w.clean) continue;
-      const state = states.get(id(w.tid, w.key)) ?? emptyState();
-      state.values = values.get(w.key) ?? {};
-      const plan = planDisposal(store, table, w.key, state, reason, subscriptionKey, report, '$seq', { $seq: base.add(G9Long.fromNumber(w.ord)) });
-      if (plan.removed) removedKeys.add(id(w.tid, w.key));
+    for (const r of pending) {
+      const ord = asNumber(r[0]);
+      const key = asString(r[1]);
+      const state: ReleasedRowState = { held: false, dirty: asNumber(r[2]), dirtyMask: r[3] as G9SqlValue, rejected: asNumber(r[4]), pendingCommand: false, values: values.get(key) ?? {} };
+      const plan = planDisposal(store, table, key, state, reason, subscriptionKey, report, '$seq', { $seq: base.add(G9Long.fromNumber(ord)) });
+      if (plan.removed) decided.push({ ord, tid, key });
       for (const statement of plan.statements) if (batch.add(statement.script, statement.params)) await batch.flush();
     }
     await batch.flush();
@@ -369,20 +361,28 @@ async function disposeReleasedRowsBySet(
       'local_seq = $base + (SELECT d.ord FROM temp.g9_dispose AS d WHERE d.tid = g9_rows.tid AND d.pk = g9_rows.pk) ' +
       'WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_dispose WHERE kind IN (1, 2)); ' +
       'DELETE FROM g9_rejections WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_dispose WHERE kind = 2); ' +
-      'DELETE FROM g9_revoked WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_dispose WHERE kind = 2); ' +
-      'DROP TABLE temp.g9_dispose',
+      'DELETE FROM g9_revoked WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_dispose WHERE kind = 2)',
     { $base: base },
   );
-  await connection.exec('UPDATE g9_clock SET seq = seq + $n WHERE id = 1', { $n: advanced });
+  await connection.exec('UPDATE g9_clock SET seq = seq + $n WHERE id = 1', { $n: inserted });
 
-  let removed = 0;
-  for (const w of walk) {
-    if (!removedKeys.has(id(w.tid, w.key))) continue;
-    removed++;
-    if (w.clean && report) report.revokedDeleted++;
-    onRemoved?.(w.tid, w.key);
+  const clean = asNumber(await connection.scalar('SELECT count(*) FROM temp.g9_dispose WHERE kind = 2'));
+  if (report) report.revokedDeleted += clean;
+  if (onRemoved && removedKeysLimit > 0) {
+    // The first removed keys in walk order - all a capped change list keeps.
+    const limit = Number.isFinite(removedKeysLimit) ? Math.floor(removedKeysLimit) : -1;
+    const removedRows = (await connection.query('SELECT ord, tid, pk FROM temp.g9_dispose WHERE kind = 2 ORDER BY ord LIMIT $n', { $n: limit })).map((r) => ({
+      ord: asNumber(r[0]),
+      tid: asNumber(r[1]),
+      key: asString(r[2]),
+    }));
+    for (const d of decided) removedRows.push(d);
+    removedRows.sort((a, b) => a.ord - b.ord);
+    const count = limit < 0 ? removedRows.length : Math.min(limit, removedRows.length);
+    for (let i = 0; i < count; i++) onRemoved(removedRows[i]!.tid, removedRows[i]!.key);
   }
-  return removed;
+  await connection.exec('DROP TABLE temp.g9_dispose');
+  return clean + decided.length;
 }
 
 function removeLocalRowStatements(table: LocalTable, key: string, seq: string, seqParams: G9Params): Statement[] {
@@ -524,7 +524,7 @@ export async function releaseUnclaimedRows(store: StoreInternals, localTable: st
         await disposeReleasedRows(store, connection, 'SELECT tid, pk FROM temp.g9_unclaimed ORDER BY n', {}, G9ERevocationReason.Unclaimed, null, report, (_tid, key) => {
           const changed = report.changedKeys[table.model.localName] ?? (report.changedKeys[table.model.localName] = []);
           if (changed.length < max) changed.push(key);
-        });
+        }, max);
         await connection.exec('UPDATE g9_ctx SET applying = 0 WHERE id = 1');
       }
       await connection.exec('DROP TABLE temp.g9_unclaimed');

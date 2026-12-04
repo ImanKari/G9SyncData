@@ -2,6 +2,25 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.28
+
+- **A large reconciliation spends no JavaScript per row it can avoid** (ADR-0086, LES-0097, `performance-device.md`).
+  - **A snapshot file carries each row's reconciliation hash.** The version table gains `bkt` (bucket × 256 + cell) and `rh` (row
+    hash) beside `ver`, computed by the server; the TypeScript store fills its `g9_rows` cache from them (copy, append and merge),
+    so the first digest after a file download hashes nothing: 5.8 → 0.7 s for 150,000 rows on an interpreter. ~10 bytes a row more
+    in the file. An older device reads `rid`/`ver` as before; an older server's file leaves the cache to the first digest. No option.
+  - **The hash fill is cheaper** where it remains (rows that came as rows, or before 1.5.28): a cached bucket is kept, the hash
+    goes to SQL as two 32-bit halves, MD5 is unrolled - 17 → 9 µs a row without JIT.
+  - **Released rows are disposed in SQL** (TypeScript): held, clean-with-an-app-row and tombstone-only rows by set statements in a
+    keyed temp table; only rows with local changes reach JavaScript. Same database, changed keys and quarantine as row by row.
+  - **Memberships and move-outs ride one group** of up to 200,000 rows (both clients), not `ReconcileApplyRows`: each committed
+    group rewrote most pages of the table.
+  - 30,000 orphans among 150,000 rows, forced reconcile, Node without JIT (medians of 3): no cached hash 8.6 → 6.5 s; hashes
+    cached (as after a 1.5.28 file download) 3.5 → 3.2 s, driver calls 152 → 128, rows read 241k → 156k. A first download by file
+    3.4 → 4.2 s.
+- TypeScript: event 20020 gives each step's ms (digest, listing, local read, compare, fetch, apply); the store's 20124 (debug)
+  how many stale hashes a digest filled. `test/interop/orphanBench.test.ts` (`G9SYNC_ORPHAN_BENCH=1`).
+
 ## 1.5.27
 
 - **The progress says how the link is doing** (ADR-0085, `progress.md`). `G9DtSyncProgress.Link` (TS `link`), in every sample:

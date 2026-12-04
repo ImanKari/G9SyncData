@@ -82,6 +82,11 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   row's bucket/cell (`bkt`), hash (`rh`) and hashed version (`rh_ver`) in `g9_rows`, fills the stale ones in batches of 10,000 (one
   upsert each), and computes the 256 digests and the sampled cells in ONE aggregate (XOR from bit sums, three lanes of 21 bits). Same
   digests (`test/reconcileHandOver.test.ts` against the uncached computation); a table with computed digest columns is hashed as before.
+  1.5.28 (ADR-0086): a snapshot file's `bkt`/`rh` fill that cache (the .NET store has none and reads `rid`/`ver` only, as before);
+  the fill keeps a cached bucket and sends the hash as 32-bit halves; MD5 is unrolled (`test/protocol.test.ts` against node:crypto).
+  Released rows are disposed in SQL on TypeScript (`temp.g9_dispose`), row by row in-process on .NET - the same database
+  (`test/libraryTriggers.test.ts` set vs walk). Both engines group memberships and move-outs up to 200,000 per transaction.
+  The step-time lines of 20020 and the store's 20124 are TypeScript's (a phone's interpreter is where they matter).
   **The link (1.5.27, ADR-0085).** `G9DtSyncProgress.link` / `.Link` in every sample: TS strings ('ok' | 'slow' | 'retrying';
   'no-answer' | 'connection-lost' | 'timeout' | null; `retryInMs`, `sinceMs` in ms) are the .NET enums (`G9ESyncLinkState`,
   `G9ESyncLinkReason.None` = null) and TimeSpans; `linkSlowAfterMs` = `LinkSlowAfter`; `G9SyncException.timedOut` = `TimedOut`;

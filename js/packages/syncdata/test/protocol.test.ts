@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { G9SyncDigest } from '../src/abstractions/digest.js';
@@ -79,6 +80,12 @@ describe('golden vectors (.NET)', () => {
 
   it('md5', () => {
     for (const v of vectors.md5) expect(bytesToHex(md5(utf8Encode(v.text)))).toBe(v.hex);
+    // The unrolled steps (1.5.28) at every tail shape: one and two final blocks, and whole blocks before them.
+    for (let n = 0; n < 300; n++) {
+      const bytes = new Uint8Array(n);
+      for (let i = 0; i < n; i++) bytes[i] = (i * 31 + n * 7) & 255;
+      expect(bytesToHex(md5(bytes))).toBe(createHash('md5').update(bytes).digest('hex'));
+    }
   });
 
   it('digest buckets and row hashes', () => {

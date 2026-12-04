@@ -10,8 +10,9 @@ SQL, inside the ordinary apply transaction.
 
 **The file.** `PRAGMA application_id` = `0x47395346` ("G9SF"), `user_version` = the format (1). Per table: the device's
 table exactly (same columns, declared types, collations, NOT NULL, defaults; rows in the server's key order) with the
-device's own indexes, and `g9snap_ver_<server table id> (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL)`: the server
-version of each row by its rowid in the data table. No triggers, no foreign keys, no `g9_*` tables.
+device's own indexes, and `g9snap_ver_<server table id> (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL, bkt INTEGER NOT NULL, rh INTEGER NOT NULL)`: the server
+version of each row by its rowid in the data table, and since 1.5.28 its reconciliation bucket × 256 + cell and row hash (ADR-0086;
+a file without them is read as before). No triggers, no foreign keys, no `g9_*` tables.
 
 **Staging** (`StageFileSegment`). A segment is decompressed, checked (length, SHA-256) and only then written at its offset
 (`RandomAccess`; on Lynx the sink does it natively). Durable at checkpoints only - every `SnapshotFileCheckpointBytes`
@@ -33,7 +34,8 @@ application id is "G9SF". Anything else is `G9S-FILE-CORRUPT` and the engine fal
 | `merge` | the table holds some of the file's rows, or has protected rows | set-based per-row rules: protected rows (dirty, command rows, changed after the stage began) are not written but gain membership; identical rows keep their feed position (ADR-0058); everything else is upserted and numbered |
 
 `g9_rows` follows in ONE statement per table from the version table, each written row numbered on the clock in rowid
-(= arrival) order - the numbering the row path gives the same rows. `last_reconcile_utc` of the subscription is the
+(= arrival) order - the numbering the row path gives the same rows. The TypeScript store copies `bkt`/`rh` into its hash cache
+(`rh_ver` = the version) when the file has them, in both modes, so the first digest after a file hashes nothing (ADR-0086). `last_reconcile_utc` of the subscription is the
 file's snapshot time. `G9CApplyDiagnostics.SnapshotFiles`, `FileRows`, `FileCopyMs` and `FileTables` ("Pot":
 "copy", or "copy+append" across two files) say what happened.
 

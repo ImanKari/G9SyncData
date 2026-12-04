@@ -227,14 +227,14 @@ const FILL_ROWS = 10_000;
  * digest. Written in batches under the write lock, each its own short transaction - a cache, so a write that loses a race only
  * leaves a row to be hashed next time.
  */
-async function fillRowHashes(store: StoreInternals, local: LocalTable, member: { sql: string; params: { [name: string]: G9SqlValue | G9Long } }): Promise<void> {
+async function fillRowHashes(store: StoreInternals, local: LocalTable, member: { sql: string; params: { [name: string]: G9SqlValue | G9Long } }): Promise<number> {
   const stale = await store
     .reader()
-    .query(`SELECT r.pk, r.server_ver FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} AND (r.bkt IS NULL OR r.rh_ver IS NOT r.server_ver)`, {
+    .query(`SELECT r.pk, r.server_ver, r.bkt FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} AND (r.bkt IS NULL OR r.rh_ver IS NOT r.server_ver)`, {
       $t: local.tid,
       ...member.params,
     });
-  if (stale.length === 0) return;
+  if (stale.length === 0) return 0;
   const slice = createSlicer();
   for (let i = 0; i < stale.length; i += FILL_ROWS) {
     let json = '[';
@@ -245,8 +245,12 @@ async function fillRowHashes(store: StoreInternals, local: LocalTable, member: {
       const r = stale[j] as readonly G9SqlValue[];
       const key = asString(r[0]);
       const version = asLong(r[1]);
-      // Numbers as JSON number literals: SQLite reads an integer literal that fits int64 exactly.
-      json += (j > i ? ',' : '') + '[' + JSON.stringify(key) + ',' + G9SyncDigest.getBucketAndCell(key) + ',' + G9SyncDigest.getRowHash(key, version).toString() + ',' + version.toString() + ']';
+      // Numbers as JSON number literals: SQLite reads an integer literal that fits int64 exactly. The row hash as its two 32-bit
+      // halves, joined in SQL: its decimal text cost 1.6 us a row on an interpreter (1.5.28).
+      // A row whose version moved keeps its bucket (a function of its key alone): one hash, not two.
+      const hash = G9SyncDigest.getRowHash(key, version);
+      const cached = r[2];
+      json += (j > i ? ',' : '') + '[' + JSON.stringify(key) + ',' + (cached === null || cached === undefined ? G9SyncDigest.getBucketAndCell(key) : asNumber(cached)) + ',' + hash.hi + ',' + hash.lo + ',' + version.toString() + ']';
     }
     json += ']';
     await store.writeLock.run(() =>
@@ -255,14 +259,15 @@ async function fillRowHashes(store: StoreInternals, local: LocalTable, member: {
           // An upsert on rows that exist: one keyed write per row, no temp table, no correlated subquery (SQLite 3.24+, as the row
           // metadata upserts). The EXISTS keeps a row disposed since the read from coming back as bare metadata (and resolves the
           // parser's ON CONFLICT ambiguity after a SELECT); a version changed since is caught by rh_ver.
-          "INSERT INTO g9_rows (tid, pk, bkt, rh, rh_ver) SELECT $t, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), " +
-            "json_extract(value, '$[3]') FROM json_each($j) WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = json_extract(value, '$[0]')) " +
+          "INSERT INTO g9_rows (tid, pk, bkt, rh, rh_ver) SELECT $t, json_extract(value, '$[0]'), json_extract(value, '$[1]'), " +
+            "(json_extract(value, '$[2]') << 32) | (json_extract(value, '$[3]') & 4294967295), json_extract(value, '$[4]') FROM json_each($j) WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = json_extract(value, '$[0]')) " +
             'ON CONFLICT (tid, pk) DO UPDATE SET bkt = excluded.bkt, rh = excluded.rh, rh_ver = excluded.rh_ver',
           { $t: local.tid, $j: json },
         ),
       ),
     );
   }
+  return stale.length;
 }
 
 /** XOR of a group's cached row hashes in SQL (SQLite has no XOR aggregate): bit k's parity from sums of the bits, three lanes at a time. */
@@ -304,7 +309,9 @@ export async function computeDigest(store: StoreInternals, subscriptionKey: stri
   const member = memberCondition(record, subscriptionKey);
   if (computed.length === 0) {
     // ONE aggregate over the cached hashes (ADR-0083): the rows never cross the bridge and nothing is hashed twice.
-    await fillRowHashes(store, local, member);
+    const fillStarted = Date.now();
+    const filled = await fillRowHashes(store, local, member);
+    const aggregateStarted = Date.now();
     const rows = await connection.query(
       `SELECT b, c, n, ${XOR_SQL.lo}, ${XOR_SQL.hi} FROM (` +
         `SELECT (r.bkt >> 8) AS b, CASE WHEN (r.bkt >> 8) IN (${G9SyncDigest.SampleBuckets.join(', ')}) THEN (r.bkt & 255) ELSE -1 END AS c, count(*) AS n, ${XOR_SQL.inner} ` +
@@ -332,6 +339,11 @@ export async function computeDigest(store: StoreInternals, subscriptionKey: stri
       digests[both >> 8] = (digests[both >> 8] as G9Long).xor(hash);
       sample.addCell(both, 1, hash);
     }
+    store.log(
+      'debug',
+      20124,
+      `Digest of ${local.model.localName}: hashed ${filled} rows whose cached hash was stale in ${aggregateStarted - fillStarted} ms, aggregated in ${Date.now() - aggregateStarted} ms`,
+    );
   } else {
     for (const entry of await readMemberEntries(connection, local, subscriptionKey, computed)) {
       counts[entry.bucket] = (counts[entry.bucket] as number) + 1;

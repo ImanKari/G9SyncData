@@ -161,6 +161,14 @@ describe('the sweep after a hand-over (1.5.26)', () => {
     expect(await store.markForSnapshot('north', [TASK, NOTE])).toBe(3000);
     // The snapshot confirmed two thirds of the rows; the rest left the scope.
     await run("UPDATE g9_rows SET unconfirmed = 0 WHERE CAST(substr(pk, -3) AS INTEGER) % 3 <> 0");
+    // Every kind the disposal tells apart (1.5.28: decided in SQL): pending changes (the policy decides from their values), a pending
+    // command on a clean row (left alone), app rows already gone (a tombstone only), and held rows (every tenth, from the setup).
+    await run('UPDATE g9_ctx SET applying = 1 WHERE id = 1');
+    await run("UPDATE g9_rows SET dirty = 1, dirty_mask = 1 WHERE substr(pk, -2) IN ('07', '37', '67')");
+    await run("DELETE FROM Note WHERE substr(Id, -2) IN ('15', '45', '75')");
+    await run("INSERT INTO g9_commands (command_id, seq, name, version, payload, created_utc) VALUES ('c1', 1, 'touch', 1, '{}', 0)");
+    await run("INSERT INTO g9_command_rows (command_id, tid, pk) SELECT 'c1', tid, pk FROM g9_rows WHERE substr(pk, -2) IN ('21', '51', '81') AND dirty = 0");
+    await run('UPDATE g9_ctx SET applying = 0 WHERE id = 1');
     const plan = {
       token: 't',
       parts: [],
@@ -176,6 +184,8 @@ describe('the sweep after a hand-over (1.5.26)', () => {
     const calls = counter.calls - before;
     const dump = {
       rows: await run('SELECT tid, pk, server_ver, local_seq, dirty, subs, deleted, unconfirmed FROM g9_rows ORDER BY tid, pk'),
+      quarantine: await run('SELECT tid, pk, reason, row_json FROM g9_quarantine ORDER BY tid, pk'),
+      revoked: await run('SELECT tid, pk, disposition, reason FROM g9_revoked ORDER BY tid, pk'),
       tasks: await run('SELECT Id FROM Task ORDER BY Id'),
       notes: await run('SELECT Id FROM Note ORDER BY Id'),
       clock: await run('SELECT seq FROM g9_clock'),
@@ -189,6 +199,9 @@ describe('the sweep after a hand-over (1.5.26)', () => {
     const rowByRow = await sweep(true);
     expect(bulk.dump).toEqual(rowByRow.dump);
     expect(bulk.report.moveOuts).toBe(rowByRow.report.moveOuts);
+    expect(bulk.report.changedKeys).toEqual(rowByRow.report.changedKeys);
+    expect(bulk.report.revokedDeleted).toBe(rowByRow.report.revokedDeleted);
+    expect(bulk.dump.quarantine.length + bulk.dump.revoked.length).toBeGreaterThan(0); // the pending changes were decided
     expect(bulk.dump.cursor).toEqual([['new']]);
     expect(bulk.dump.rows.every((r) => r[7] === 0)).toBe(true);
     const swept = bulk.report.moveOuts;

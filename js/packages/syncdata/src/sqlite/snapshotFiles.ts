@@ -418,7 +418,6 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
     const source = schema + '.' + quote(info.name);
     // (pk, ver, r) of every row in the file, in arrival order: the version table is keyed by the data table's rowid.
     const sourceKey = keyExpression(table.model, 's');
-    const pairs = `(SELECT ${sourceKey} AS pk, v.ver AS ver, s.rowid AS r FROM ${source} AS s JOIN ${schema}.${quote(info.versionTable)} AS v ON v.rid = s.rowid)`;
     const sourceColumns = await tableColumns(connection, info.name, schema);
     if (sourceColumns.length === 0) throw corrupt(`Snapshot file ${file.fileId} does not contain ${info.name}.`);
     const versionColumns = (await tableColumns(connection, info.versionTable, schema)).map((c) => c.toLowerCase());
@@ -426,6 +425,10 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
       // Not this format's version table (rid → ver): a file this build cannot number - rows instead.
       throw corrupt(`Snapshot file ${file.fileId}: ${info.versionTable} is not a version table of format ${SNAPSHOT_FILE_FORMAT_VERSION}.`);
     }
+    // A file from a 1.5.28+ server carries each row's reconciliation bucket/cell and row hash (ADR-0086): the cache in g9_rows is
+    // filled from it, so the first digest after the download hashes nothing in JavaScript.
+    const hashed = versionColumns.indexOf('bkt') >= 0 && versionColumns.indexOf('rh') >= 0;
+    const pairs = `(SELECT ${sourceKey} AS pk, v.ver AS ver, s.rowid AS r${hashed ? ', v.bkt AS bkt, v.rh AS rh' : ''} FROM ${source} AS s JOIN ${schema}.${quote(info.versionTable)} AS v ON v.rid = s.rowid)`;
     const localColumns = await tableColumns(connection, table.model.localName, 'main');
     const localLower: { [name: string]: true } = {};
     for (const c of localColumns) localLower[c.toLowerCase()] = true;
@@ -442,7 +445,7 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
       mode = identical ? FILE_MODE_COPY : FILE_MODE_COLUMNS;
       const list = shared.map(quote).join(', ');
       rows = await connection.exec(identical ? `INSERT INTO main.${table.quoted} SELECT * FROM ${source}` : `INSERT INTO main.${table.quoted} (${list}) SELECT ${list} FROM ${source}`);
-      await numberNewRows(context, table, pairs, bitValue);
+      await numberNewRows(context, table, pairs, bitValue, hashed);
       if (context.wantsChangedKey(table.model.localName)) await addChangedKeys(context, table, `SELECT ${sourceKey} FROM ${source} AS s ORDER BY s.rowid`);
     } else if (!isProtected && !(await overlapsStoredRows(context, table, source))) {
       // A table holding only OTHER rows (a second site's first load): every row is new, so the merge's per-row diff proves nothing.
@@ -450,11 +453,21 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
       mode = FILE_MODE_APPEND;
       const list = shared.map(quote).join(', ');
       rows = await connection.exec(`INSERT INTO main.${table.quoted} (${list}) SELECT ${list} FROM ${source} AS s ORDER BY s.${quote(table.model.keyColumn)}`);
-      await numberNewRows(context, table, pairs, bitValue);
+      await numberNewRows(context, table, pairs, bitValue, hashed);
       if (context.wantsChangedKey(table.model.localName)) await addChangedKeys(context, table, `SELECT ${sourceKey} FROM ${source} AS s ORDER BY s.rowid`);
     } else {
       mode = FILE_MODE_MERGE;
       rows = await mergeSnapshotTable(context, table, source, pairs, shared, bitValue, isProtected);
+      if (hashed) {
+        // The rows whose version is now the file's take the file's hashes (an upsert on rows that exist, as fillRowHashes writes them).
+        await connection.exec(
+          'INSERT INTO g9_rows (tid, pk, bkt, rh, rh_ver) SELECT $t, v.pk, v.bkt, v.rh, v.ver FROM ' +
+            pairs +
+            ' AS v WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = v.pk AND r.server_ver = v.ver) ' +
+            'ON CONFLICT (tid, pk) DO UPDATE SET bkt = excluded.bkt, rh = excluded.rh, rh_ver = excluded.rh_ver',
+          { $t: table.tid },
+        );
+      }
     }
 
     if (context.hasRevoked && slot >= 0) {
@@ -479,14 +492,15 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
 }
 
 /** `NumberNewRows`: every row of the file is new to the table - membership, server version and the next number on the clock. */
-async function numberNewRows(context: ApplyContext, table: LocalTable, pairs: string, bitValue: G9SqlValue): Promise<void> {
+async function numberNewRows(context: ApplyContext, table: LocalTable, pairs: string, bitValue: G9SqlValue, hashed: boolean): Promise<void> {
   const connection = context.connection;
   const clock = asNumber(await connection.scalar('SELECT seq FROM g9_clock WHERE id = 1'));
   const numbered = await connection.exec(
-    'INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) ' +
-      `SELECT $t, v.pk, v.ver, $base + row_number() OVER (ORDER BY v.r), $bit, 0, 0, 0, 0 FROM ${pairs} AS v WHERE true ` +
+    `INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted${hashed ? ', bkt, rh, rh_ver' : ''}) ` +
+      `SELECT $t, v.pk, v.ver, $base + row_number() OVER (ORDER BY v.r), $bit, 0, 0, 0, 0${hashed ? ', v.bkt, v.rh, v.ver' : ''} FROM ${pairs} AS v WHERE true ` +
       'ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, ' +
-      'unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0',
+      'unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0' +
+      (hashed ? ', bkt = excluded.bkt, rh = excluded.rh, rh_ver = excluded.rh_ver' : ''),
     { $t: table.tid, $base: clock, $bit: bitValue },
   );
   await connection.exec('UPDATE g9_clock SET seq = seq + $n WHERE id = 1', { $n: numbered });

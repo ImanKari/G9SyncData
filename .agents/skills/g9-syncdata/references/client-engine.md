@@ -185,7 +185,7 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 | Option (`G9CSyncEngineOptions`) | Default | Meaning |
 |---|---|---|
 | `FailOnTypeMismatch` | false | fail the run with `G9S-MODEL-TYPE-MISMATCH` when the server dropped a column for its type (ADR-0061). Turn on in Debug builds |
-| `ReconcileApplyRows` | 20,000 | a reconcile fetches and applies in groups of this size (ADR-0066) |
+| `ReconcileApplyRows` | 20,000 | a reconcile fetches and applies in groups of this size (ADR-0066); memberships and move-outs fetch nothing and ride one group up to 200,000 (ADR-0086) |
 | `ReconcileSnapshotThreshold` | 100,000 | the client-side fallback: a difference this large hands over to a snapshot pull; 0 = never (ADR-0066). The server decides first (ADR-0083) |
 | `StagedPullsMaxBytes` | 64 MiB | total size of kept stages before the oldest are pruned (ADR-0060) |
 | `MaxDecodedFrameBytes` | 64 MiB | decode budget per frame, on the pull and the reconcile path |
@@ -208,4 +208,6 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 - Event ids: 20019 push failure (was sharing 20013 with transient retry), 20021 stages pruned, 20022 model problems, 20023 push
   split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), the progress's link (slow / retrying, `LinkSlowAfter`, ADR-0085), 20028 handed over at once on a new epoch (ADR-0084), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
   is replanned as rows (ADR-0072), 20030 the split of the Connecting phase (TypeScript engine; transport, ephemeral sweep,
-  subscriptions, hello, save — a field report). 20017 is retired.
+  subscriptions, hello, save — a field report). 20017 is retired. 20020 (TypeScript, 1.5.28) ends each reconciled table with
+  `local read / compare / fetch / apply` ms and adds one line per subscription with every step's ms (digest, listing, local read,
+  compare, fetch, apply); the store's 20124 (debug) says how many stale row hashes a digest filled and in how long (ADR-0086).

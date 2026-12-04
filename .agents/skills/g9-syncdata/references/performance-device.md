@@ -10,6 +10,7 @@ Dated measurements on emulators and phones. The method: `performance.md`.
 - SQLite apply experiments — 2026-09-20
 - Large reconciliation — 2026-12-03 (ADR-0083)
 - Moving out after a hand-over — 2026-12-04 (ADR-0084)
+- Orphans on an interpreter — 2026-12-04 (ADR-0086)
 
 ## Client store A/B: Microsoft.Data.Sqlite (0.1.0) vs SQLitePCL.raw (v2) — 2026-09-16
 
@@ -206,4 +207,12 @@ design can be judged against it). Full tables: `benchmarks/results/sqlite-apply-
 A device from **another environment** (`benchmarks/results/reconcile-typescript.md`, interop, 297k rows, new epoch, 10 % gone): no digest or key
 listing any more and 30,037 statements → 400; wall time 15-40 s before and 13-29 s after on a loaded shared machine (alternating
 runs; the time there is noise, the statements are what a bridge pays).
+
+## Orphans on an interpreter — 2026-12-04 (ADR-0086)
+
+`benchmarks/results/orphan-reconcile.md` (Node without JIT, 150k rows, 30k removed on the server without a trace; medians of 3
+alternating runs, 1.5.27 → 1.5.28). First digest after a file download 5.8 → 0.7 s (the file carries the hashes); 30k orphans with no
+cached hash 8.6 → 6.5 s (fill 9 µs a row, was 17); with the cache warm 3.5 → 3.2 s, 152 → 128 driver calls, 241k → 156k rows read;
+first download 3.4 → 4.2 s (the server hashes every row, ~10 B a row more). Left: listing 1.1 s (server, 25 ms a 5,000-key page), local
+read 0.5 s, apply 1.1-2.1 s, mostly the commit of pages the random keys spread over.
 

@@ -7,7 +7,8 @@ namespace G9SyncData.Client.Sqlite.SnapshotFiles;
 
 /// <summary>
 ///     Writes a snapshot file (ADR-0072): a fresh SQLite database holding, for each table of a subscription, the rows of its snapshot under
-///     the DEVICE's table name and DDL, plus a <c>g9snap_ver_{tableId}(pk, ver)</c> table with each row's server version.
+///     the DEVICE's table name and DDL, plus a <c>g9snap_ver_{tableId}(rid, ver, bkt, rh)</c> table with each row's server version and its
+///     reconciliation bucket/cell and row hash (1.5.28).
 ///     <para>
 ///         It runs on the server, but it is the client store's own code: the same DDL generator, the same value binder and the same key
 ///         forms as the device's per-row apply. A row a device copies out of the file is therefore byte for byte the row it would have
@@ -85,7 +86,11 @@ public sealed class G9CSnapshotFileWriter : IDisposable
         // The server version of each row, keyed by the row's rowid in the data table - never by its key again: a key is the widest value
         // of most rows (a GUID is 36 characters of near-random text), and a third copy of it beside the table and its key index cost a
         // third of the file's compressed bytes (benchmarks/results/snapshot-file-codec-latest.md).
-        _connection.Execute($"CREATE TABLE {SqliteSql.Quote(versionTable)} (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL)");
+        // bkt and rh (1.5.28) are the row's reconciliation bucket × 256 + cell and its row hash (G9CSyncDigest), computed here once so a device
+        // never hashes the rows of a file it applied: the TypeScript store caches them in g9_rows, and on a phone's interpreter hashing every
+        // row at the first digest after a download cost tens of seconds (ADR-0086). ~10 bytes a row that do not compress; an older device
+        // reads rid and ver only.
+        _connection.Execute($"CREATE TABLE {SqliteSql.Quote(versionTable)} (rid INTEGER PRIMARY KEY, ver INTEGER NOT NULL, bkt INTEGER NOT NULL, rh INTEGER NOT NULL)");
 
         var targets = new List<(int Frame, G9ESyncColumnType Type, string Name)>();
         for (var i = 0; i < frameColumns.Count; i++)
@@ -99,7 +104,7 @@ public sealed class G9CSnapshotFileWriter : IDisposable
                      $"VALUES (?1{string.Concat(names.Select((_, i) => ", ?" + (i + 2)))})";
         var state = new TableState(shape, table, versionTable, frameColumns.Count, [.. targets],
             new SqliteRowStatement(_connection, insert),
-            new SqliteRowStatement(_connection, $"INSERT OR REPLACE INTO {SqliteSql.Quote(versionTable)} (rid, ver) VALUES (last_insert_rowid(), ?1)"));
+            new SqliteRowStatement(_connection, $"INSERT OR REPLACE INTO {SqliteSql.Quote(versionTable)} (rid, ver, bkt, rh) VALUES (last_insert_rowid(), ?1, ?2, ?3)"));
         _tables[shape.TableId] = state;
         _order.Add(state);
     }
@@ -139,6 +144,9 @@ public sealed class G9CSnapshotFileWriter : IDisposable
                 // Rows arrive in the server's key order, so rowid order is arrival order: the device numbers rows in it, exactly as the row
                 // path numbers them as they arrive.
                 table.Version.BindInt64(1, reader.Version);
+                var key = reader.Key;
+                table.Version.BindInt64(2, G9CSyncDigest.GetBucketAndCell(key));
+                table.Version.BindInt64(3, G9CSyncDigest.GetRowHash(key, reader.Version));
                 table.Version.Execute();
                 table.Rows++;
                 written++;
