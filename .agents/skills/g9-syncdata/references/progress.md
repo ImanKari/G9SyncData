@@ -7,7 +7,7 @@ when the run is really done, and moves in proportion to real work.
 
 `G9DtSyncProgress(RunId, Phase, Overall, PhaseFraction, RowsDone, RowsTotal, BytesDone, BytesTotal, SubscriptionKey,
 Table, RowsPerSecond, Eta, QueuedBehind, PostStepName, CancelPending)` and the init property `ReconcileStep`
-(`G9EReconcileStep`; TS `reconcileStep`, ADR-0083) and `ApplyStep` (`G9EApplyStep` Rows / MovingOut; TS `applyStep`, ADR-0084).
+(`G9EReconcileStep`; TS `reconcileStep`, ADR-0083) and `ApplyStep` (`G9EApplyStep` Rows / MovingOut; TS `applyStep`, ADR-0084), and `Link` (`G9DtSyncLink`; TS `link`, ADR-0085).
 
 - `Overall` 0..1, **monotonic within a run**, 1.0 only on completion.
 - Numbers and phases only — localisation is the app's job.
@@ -37,6 +37,18 @@ Phases in order: `Queued, Connecting, Pushing, Reconciling, Planning, Downloadin
 6. Samples are published under one lock and a sample older than the last published one (lower `Overall` or an earlier
    phase) is dropped, so consumers never see the bar or the phase go back — even when the creep timer races the run thread
    (2026-09-16 log entry).
+
+## The link (ADR-0085)
+
+`Link(State, Reason, Attempt, MaxAttempts, RetryIn, Since)` is in every sample (TS `link: {state, reason, attempt, maxAttempts,
+retryInMs, sinceMs}` with `'ok' | 'slow' | 'retrying'` and `'no-answer' | 'connection-lost' | 'timeout' | null`). The engine
+marks a wait around every call (Hello, PlanPull, Push), every stream's next chunk (Pull, Reconcile, FetchRows) and a connect;
+data (an answer, a chunk that is not a heartbeat) ends it. `Slow` after `LinkSlowAfter` (8 s) of one wait; `Retrying` from a
+transient failure caught in `WithRetry`/`Download` (attempt n, reason from the failure: `TimedOut` -> Timeout, other
+`NET-FAILURE` -> ConnectionLost, else NoAnswer) through the backoff (`RetryIn` counting down) and the next attempt until its
+first data; a reconnect after the connection dropped between calls is `Retrying ConnectionLost 0`. A change of state or attempt
+and each whole second of `RetryIn` is published through the throttle; samples carry an internal sequence so a stale one is
+never published after a newer one (.NET publishes outside its lock).
 
 ## Learned statistics (`g9_stats` keys)
 

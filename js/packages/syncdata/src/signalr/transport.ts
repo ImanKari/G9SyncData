@@ -161,7 +161,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
     } catch (error) {
       const mapped = mapError(error, false) ?? new G9SyncException(G9SyncErrorCodes.NetworkFailure, messageOf(error), { retryable: true, cause: error });
       throw mapped.code === G9SyncErrorCodes.Canceled
-        ? new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync connection to ${this._options.url} did not open in time.`, { retryable: true, cause: error })
+        ? new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync connection to ${this._options.url} did not open in time.`, { retryable: true, timedOut: true, cause: error })
         : mapped;
     } finally {
       clearTimeout(timer);
@@ -284,6 +284,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
                   reject(
                     new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync server did not answer ${method} within ${Math.round(timeoutMs / 1000)} s.`, {
                       retryable: true,
+                      timedOut: true,
                     }),
                   );
                 }, timeoutMs);
@@ -345,6 +346,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
             idleExpired = true;
             failure = new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync server sent nothing on ${method} for ${Math.round(idleMs / 1000)} s.`, {
               retryable: true,
+              timedOut: true,
             });
             done = true;
             subscription?.dispose();

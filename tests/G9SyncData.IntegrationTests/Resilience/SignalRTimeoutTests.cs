@@ -56,6 +56,7 @@ public sealed class SignalRTimeoutTests(ITestOutputHelper output)
 
         Assert.Equal(G9SyncData.Client.Runs.G9ESyncOutcome.Failed, result.Outcome);
         Assert.Equal(G9SyncErrorCodes.NetworkFailure, result.Error?.Code);
+        Assert.True(result.Error!.TimedOut, "A call that ran out of time says so (1.5.27).");
     }
 
     [PostgresFact]

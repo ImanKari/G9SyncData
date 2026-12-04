@@ -90,6 +90,8 @@ export interface G9SyncExceptionOptions {
   details?: string | null;
   /** The underlying failure. */
   cause?: unknown;
+  /** The failure is a time limit that ran out (a call, a stream's idle limit, a connect); 1.5.27. */
+  timedOut?: boolean;
 }
 
 /**
@@ -103,6 +105,11 @@ export class G9SyncException extends Error {
   readonly retryable: boolean;
   /** Optional structured detail (JSON or text) for logs. */
   readonly details: string | null;
+  /**
+   * True when the failure is a time limit that ran out - a call that got no answer, a stream that sent nothing, a connect that
+   * did not open - rather than a connection that closed or a refusal. Classify on this, never on the message (1.5.27).
+   */
+  readonly timedOut: boolean;
 
   constructor(code: string, message: string, options?: G9SyncExceptionOptions) {
     super(message);
@@ -110,6 +117,7 @@ export class G9SyncException extends Error {
     this.code = code;
     this.retryable = options?.retryable ?? isRetryableCode(code);
     this.details = options?.details ?? null;
+    this.timedOut = options?.timedOut ?? false;
     if (options && 'cause' in options) {
       Object.defineProperty(this, 'cause', { value: options.cause, enumerable: false, writable: true, configurable: true });
     }

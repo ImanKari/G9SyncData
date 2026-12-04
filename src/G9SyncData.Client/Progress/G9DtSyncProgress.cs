@@ -51,6 +51,47 @@ public enum G9EApplyStep : byte
     MovingOut = 1
 }
 
+/// <summary>How the connection to the server is doing (1.5.27; TypeScript <c>G9SyncLinkState</c>: 'ok' | 'slow' | 'retrying').</summary>
+public enum G9ESyncLinkState : byte
+{
+    /// <summary>Answers and chunks arrive.</summary>
+    Ok = 0,
+
+    /// <summary>A call or stream has waited longer than <c>LinkSlowAfter</c> for its answer or next chunk (heartbeats are not data).</summary>
+    Slow = 1,
+
+    /// <summary>A transient failure was caught: the backoff, the reconnect and the next attempt until its first data.</summary>
+    Retrying = 2
+}
+
+/// <summary>Why the link is not ok (1.5.27; TypeScript <c>G9SyncLinkReason</c>, null for None).</summary>
+public enum G9ESyncLinkReason : byte
+{
+    /// <summary>The link is ok.</summary>
+    None = 0,
+
+    /// <summary>'no-answer': waiting for an answer that has not come (slow), or a transient failure other than the two below.</summary>
+    NoAnswer = 1,
+
+    /// <summary>'connection-lost': the connection closed or broke.</summary>
+    ConnectionLost = 2,
+
+    /// <summary>'timeout': a call, a stream's idle limit or a connect ran out of time.</summary>
+    Timeout = 3
+}
+
+/// <summary>
+///     The link to the server, in every sample of a run (1.5.27; TypeScript <c>G9DtSyncLink</c>). A sample is published at every change of
+///     <see cref="State" /> or <see cref="Attempt" />, and every whole second of <see cref="RetryIn" />.
+/// </summary>
+/// <param name="State">Ok, Slow or Retrying; data makes it Ok.</param>
+/// <param name="Reason">Why it is not ok; None while ok.</param>
+/// <param name="Attempt">1-based retry number while retrying (0: a reconnect after the connection dropped between calls); 0 otherwise.</param>
+/// <param name="MaxAttempts">The engine's <c>MaxRetries</c>.</param>
+/// <param name="RetryIn">Until the next attempt while waiting in backoff; null while an attempt runs (or not retrying).</param>
+/// <param name="Since">How long the current state has lasted.</param>
+public sealed record G9DtSyncLink(G9ESyncLinkState State, G9ESyncLinkReason Reason, int Attempt, int MaxAttempts, TimeSpan? RetryIn, TimeSpan Since);
+
 /// <summary>A step of an apply, reported by a store through the rows-applied progress when that progress also implements this one.</summary>
 public readonly record struct G9CApplyStepProgress(G9EApplyStep Step, long Done, long Total, string? Table);
 
@@ -95,4 +136,10 @@ public sealed record G9DtSyncProgress(
 
     /// <summary>The apply's step while <see cref="Phase" /> is <see cref="G9ESyncPhase.Applying" /> (MovingOut: "removing rows the server no longer sends"); otherwise Rows (1.5.26).</summary>
     public G9EApplyStep ApplyStep { get; init; }
+
+    /// <summary>The link to the server (1.5.27); null only from a tracker that does not watch it.</summary>
+    public G9DtSyncLink? Link { get; init; }
+
+    /// <summary>The tracker's order of samples: a sample taken earlier is never published after a later one.</summary>
+    internal long Sequence { get; init; }
 }

@@ -55,6 +55,38 @@ export enum G9EApplyStep {
   MovingOut = 1,
 }
 
+/** How the connection to the server is doing (1.5.27; .NET `G9ESyncLinkState`). */
+export type G9SyncLinkState = 'ok' | 'slow' | 'retrying';
+
+/**
+ * Why the link is not ok (.NET `G9ESyncLinkReason`): `timeout` - a call, a stream or a connect ran out of time; `connection-lost` -
+ * the connection closed or broke; `no-answer` - waiting for an answer that has not come yet (slow), or any other transient failure.
+ */
+export type G9SyncLinkReason = 'no-answer' | 'connection-lost' | 'timeout';
+
+/**
+ * The link to the server, in every sample of a run (1.5.27; .NET `G9DtSyncLink`). Absent from a sample of an older engine: read
+ * it as ok. A sample is published at every change of `state` or `attempt`, and every whole second of `retryInMs`.
+ */
+export interface G9DtSyncLink {
+  /**
+   * `ok`; `slow` - a call or stream has waited longer than `linkSlowAfterMs` for its answer or next chunk (heartbeats are not
+   * data); `retrying` - a transient failure was caught, from then through the backoff and the reconnect until the first data of
+   * the next attempt. Data makes it `ok`.
+   */
+  state: G9SyncLinkState;
+  /** Why it is not ok; null while ok. */
+  reason: G9SyncLinkReason | null;
+  /** 1-based retry number while retrying (0: a reconnect after the connection dropped between calls); 0 otherwise. */
+  attempt: number;
+  /** The engine's `maxRetries`. */
+  maxAttempts: number;
+  /** Milliseconds until the next attempt while waiting in backoff; null while an attempt runs (or not retrying). */
+  retryInMs: number | null;
+  /** How long the current state has lasted. */
+  sinceMs: number;
+}
+
 export interface G9DtSyncProgress {
   runId: string;
   phase: G9ESyncPhase;
@@ -78,6 +110,14 @@ export interface G9DtSyncProgress {
   reconcileStep: G9EReconcileStep;
   /** The apply's step while `phase` is Applying (MovingOut: "removing rows the server no longer sends"); otherwise Rows (1.5.26). */
   applyStep: G9EApplyStep;
+  /** The link to the server (1.5.27). Undefined from an older engine: read as ok. */
+  link?: G9DtSyncLink;
+}
+
+/** The link settings of a tracker (the engine's `linkSlowAfterMs` and `maxRetries`). */
+export interface G9SyncLinkOptions {
+  slowAfterMs: number;
+  maxAttempts: number;
 }
 
 interface PlanEntry {
@@ -129,12 +169,110 @@ export class G9SyncProgressTracker {
   private _cancelPending = false;
   private _disposed = false;
   private _lastPublished: G9DtSyncProgress | null = null;
+  private readonly _slowAfterMs: number;
+  private readonly _maxAttempts: number;
+  private _linkState: G9SyncLinkState = 'ok';
+  private _linkReason: G9SyncLinkReason | null = null;
+  private _linkAttempt = 0;
+  private _linkSince = Date.now();
+  /** When the next attempt starts (backoff), or null. */
+  private _retryAt: number | null = null;
+  /** The whole seconds of retryInMs last published. */
+  private _retrySeconds = -1;
+  /** Since when a call or stream has waited for data, or null. */
+  private _waitSince: number | null = null;
 
-  constructor(runId: string, publish: (progress: G9DtSyncProgress) => void, queuedBehind: () => number, maxHz: number) {
+  constructor(
+    runId: string,
+    publish: (progress: G9DtSyncProgress) => void,
+    queuedBehind: () => number,
+    maxHz: number,
+    link: G9SyncLinkOptions = { slowAfterMs: 8000, maxAttempts: 5 },
+  ) {
     this._runId = runId;
     this._publish = publish;
     this._queuedBehind = queuedBehind;
     this._minIntervalMs = maxHz <= 0 ? 0 : 1000 / maxHz;
+    this._slowAfterMs = Math.max(0, link.slowAfterMs);
+    this._maxAttempts = Math.max(0, link.maxAttempts);
+  }
+
+  /** The link's state (tests, logs). */
+  get linkState(): G9SyncLinkState {
+    return this._linkState;
+  }
+
+  /** A call or stream starts waiting for its answer or next chunk (a wait already running keeps its start). */
+  linkWait(): void {
+    if (this._waitSince === null) this._waitSince = Date.now();
+    this._ensureTimer();
+  }
+
+  /** Data arrived (an answer, a chunk that is not a heartbeat): the wait ends and the link is ok. */
+  linkData(): void {
+    this._waitSince = null;
+    if (this._linkState !== 'ok') this._setLink('ok', null, 0, null);
+  }
+
+  /** The wait ended without data (a failure, a stream's end, a connect): the state stays as it is. */
+  linkIdle(): void {
+    this._waitSince = null;
+  }
+
+  /** A transient failure was caught; the next attempt starts after `delayMs`. */
+  linkRetrying(reason: G9SyncLinkReason, attempt: number, delayMs: number): void {
+    this._waitSince = null;
+    this._setLink('retrying', reason, attempt, Date.now() + Math.max(0, delayMs));
+    this._ensureTimer();
+  }
+
+  /** The backoff is over and the next attempt runs: still retrying until its first data. */
+  linkAttempt(): void {
+    if (this._linkState !== 'retrying' || this._retryAt === null) return;
+    this._retryAt = null;
+    this._retrySeconds = -1;
+    this._emit(this._sample(true));
+  }
+
+  /** The connection dropped between calls and the engine reconnects (attempt 0); nothing while already retrying. */
+  linkReconnecting(): void {
+    if (this._linkState !== 'retrying') this._setLink('retrying', 'connection-lost', 0, null);
+  }
+
+  private _setLink(state: G9SyncLinkState, reason: G9SyncLinkReason | null, attempt: number, retryAt: number | null): void {
+    const changed = state !== this._linkState || attempt !== this._linkAttempt || reason !== this._linkReason;
+    if (state !== this._linkState) this._linkSince = Date.now();
+    this._linkState = state;
+    this._linkReason = reason;
+    this._linkAttempt = attempt;
+    this._retryAt = retryAt;
+    this._retrySeconds = retryAt === null ? -1 : Math.ceil(Math.max(0, retryAt - Date.now()) / 1000);
+    if (changed || retryAt !== null) this._emit(this._sample(true));
+  }
+
+  private _tickLink(): void {
+    const now = Date.now();
+    if (this._linkState === 'ok' && this._waitSince !== null && now - this._waitSince >= this._slowAfterMs) {
+      this._setLink('slow', 'no-answer', 0, null);
+      return;
+    }
+    if (this._retryAt !== null) {
+      const seconds = Math.ceil(Math.max(0, this._retryAt - now) / 1000);
+      if (seconds !== this._retrySeconds) {
+        this._retrySeconds = seconds;
+        this._emit(this._sample(true));
+      }
+    }
+  }
+
+  private _ensureTimer(): void {
+    if (this._timer === null && !this._terminal && !this._disposed) this._timer = setInterval(() => this._tick(), 200);
+  }
+
+  private _tick(): void {
+    if (this._terminal || this._disposed) return;
+    this._tickLink();
+    this._creep();
   }
 
   get overall(): number {
@@ -197,7 +335,7 @@ export class G9SyncProgressTracker {
     this._phaseRowsTotal = this._rowsTotal;
     this._phaseExpectedMs = expected;
     this._phaseStart = Date.now();
-    if (this._timer === null) this._timer = setInterval(() => this._creep(), 200);
+    this._ensureTimer();
     this._emit(this._sample(true));
   }
 
@@ -350,6 +488,14 @@ export class G9SyncProgressTracker {
       cancelPending: this._cancelPending,
       reconcileStep: this._phase === G9ESyncPhase.Reconciling ? this._reconcileStep : G9EReconcileStep.None,
       applyStep: this._phase === G9ESyncPhase.Applying ? this._applyStep : G9EApplyStep.Rows,
+      link: {
+        state: this._linkState,
+        reason: this._linkReason,
+        attempt: this._linkAttempt,
+        maxAttempts: this._maxAttempts,
+        retryInMs: this._retryAt === null ? null : Math.max(0, this._retryAt - now),
+        sinceMs: now - this._linkSince,
+      },
     };
   }
 

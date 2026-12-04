@@ -57,7 +57,7 @@ public sealed partial class G9CSyncEngine
         G9DtReconcileSummary? summary = null;
         long listed = 0;
         progress?.Invoke(G9EReconcileStep.Listing, 0, 0, null, 0.1);
-        await foreach (var chunk in _transport.ReconcileAsync(request, ct).ConfigureAwait(false))
+        await foreach (var chunk in Watch(_transport.ReconcileAsync(request, ct), ct).ConfigureAwait(false))
         {
             if (chunk.IsFinal)
             {
@@ -237,7 +237,7 @@ public sealed partial class G9CSyncEngine
                 Columns = table.Columns.Select(c => c.Name).ToList(),
                 FrameVersion = _options.MaxFrameVersion
             };
-            await foreach (var chunk in _transport.FetchRowsAsync(fetchRequest, ct).ConfigureAwait(false))
+            await foreach (var chunk in Watch(_transport.FetchRowsAsync(fetchRequest, ct), ct).ConfigureAwait(false))
             {
                 // No payload: the final chunk, or a heartbeat while the server's query runs (ADR-0083).
                 if (chunk.IsFinal || chunk.Payload is null) continue;

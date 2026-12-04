@@ -34,7 +34,11 @@ public sealed partial class G9CSyncEngine
         G9CSyncException? error = null;
         var outcome = G9ESyncOutcome.Succeeded;
 
-        using var tracker = new G9CSyncProgressTracker(run.RunId, run.Publish, () => QueuedRuns, _options.ProgressMaxHz);
+        using var tracker = new G9CSyncProgressTracker(run.RunId, run.Publish, () => QueuedRuns, _options.ProgressMaxHz, _options.LinkSlowAfter,
+            _options.MaxRetries);
+        _link = tracker;
+        _connectedThisRun = false;
+        using var linkScope = new LinkScope(this, tracker);
 
         if (request.Priority == G9ESyncPriority.Background && IsBackgroundSuppressed)
         {
@@ -741,7 +745,7 @@ public sealed partial class G9CSyncEngine
                 // like the drop itself. In the catch below it escaped the retry loop and failed the whole run at the first attempt -
                 // a real phone that lost its network for 25 s mid-download (2026-10-12) failed 22 s in with four retries unused.
                 await EnsureConnectedAsync(ct).ConfigureAwait(false);
-                await foreach (var chunk in _transport.PullAsync(plan.Token, resume.Continuation, ct).ConfigureAwait(false))
+                await foreach (var chunk in Watch(_transport.PullAsync(plan.Token, resume.Continuation, ct), ct).ConfigureAwait(false))
                 {
                     await _store.StageChunkAsync(runId, chunk, ct).ConfigureAwait(false);
                     if (chunk.IsFinal) return (rows, bytes);
@@ -761,7 +765,7 @@ public sealed partial class G9CSyncEngine
             catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception) && failures < _options.MaxRetries)
             {
                 LogRetry(_logger, "pull", failures + 1, exception.Message);
-                await Task.Delay(Backoff(failures), ct).ConfigureAwait(false);
+                await BackoffAsync(exception, failures, ct).ConfigureAwait(false);
                 failures++;
                 lastFailedAt = resume;
             }
@@ -775,14 +779,90 @@ public sealed partial class G9CSyncEngine
             try
             {
                 await EnsureConnectedAsync(ct).ConfigureAwait(false);
-                return await operation(ct).ConfigureAwait(false);
+                var link = _link;
+                link?.LinkWait();
+                try
+                {
+                    var answer = await operation(ct).ConfigureAwait(false);
+                    link?.LinkData();
+                    return answer;
+                }
+                catch
+                {
+                    link?.LinkIdle();
+                    throw;
+                }
             }
             catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception) && attempt < _options.MaxRetries)
             {
                 LogRetry(_logger, "call", attempt + 1, exception.Message);
-                await Task.Delay(Backoff(attempt), ct).ConfigureAwait(false);
+                await BackoffAsync(exception, attempt, ct).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>
+    ///     The backoff before retry <paramref name="attempt" /> + 1: the link says Retrying with the failure's reason and counts the wait down;
+    ///     when it is over the attempt runs, still Retrying until its first data (1.5.27).
+    /// </summary>
+    private async Task BackoffAsync(Exception exception, int attempt, CancellationToken ct)
+    {
+        var wait = Backoff(attempt);
+        _link?.LinkRetrying(LinkReasonOf(exception), attempt + 1, wait);
+        await Task.Delay(wait, ct).ConfigureAwait(false);
+        _link?.LinkAttempt();
+    }
+
+    /// <summary>The link's reason for a transient failure (1.5.27): a time limit, a connection that broke, or anything else.</summary>
+    private static G9ESyncLinkReason LinkReasonOf(Exception exception)
+    {
+        var sync = G9CSyncErrors.Normalize(exception);
+        if (sync.TimedOut) return G9ESyncLinkReason.Timeout;
+        return sync.Code == G9SyncErrorCodes.NetworkFailure ? G9ESyncLinkReason.ConnectionLost : G9ESyncLinkReason.NoAnswer;
+    }
+
+    /// <summary>
+    ///     A server stream as the link sees it (1.5.27): waiting while the next chunk has not come, data on a chunk that is not a heartbeat
+    ///     (sequence -1, no payload, ADR-0083).
+    /// </summary>
+    private async IAsyncEnumerable<G9DtSyncChunk> Watch(IAsyncEnumerable<G9DtSyncChunk> source, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var link = _link;
+        var enumerator = source.GetAsyncEnumerator(ct);
+        try
+        {
+            while (true)
+            {
+                link?.LinkWait();
+                bool more;
+                try
+                {
+                    more = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    link?.LinkIdle();
+                    throw;
+                }
+
+                if (!more) yield break;
+                var chunk = enumerator.Current;
+                if (chunk.IsFinal || chunk.Payload is not null || chunk.Sequence != -1) link?.LinkData();
+                yield return chunk;
+            }
+        }
+        finally
+        {
+            // The end, a failure or the caller stopping: the wait is over (a heartbeat alone never ends it).
+            link?.LinkIdle();
+            await enumerator.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Clears the engine's link when the run ends.</summary>
+    private sealed class LinkScope(G9CSyncEngine engine, G9CSyncProgressTracker tracker) : IDisposable
+    {
+        public void Dispose() => Interlocked.CompareExchange(ref engine._link, null, tracker);
     }
 
     private TimeSpan Backoff(int attempt) =>
@@ -790,7 +870,26 @@ public sealed partial class G9CSyncEngine
 
     private async Task EnsureConnectedAsync(CancellationToken ct)
     {
-        if (!_transport.IsConnected) await _transport.ConnectAsync(ct).ConfigureAwait(false);
+        if (_transport.IsConnected)
+        {
+            _connectedThisRun = true;
+            return;
+        }
+
+        var link = _link;
+        if (_connectedThisRun) link?.LinkReconnecting();
+        // A connect is a wait (Slow after LinkSlowAfter), but not data: a retry stays Retrying until its first answer.
+        link?.LinkWait();
+        try
+        {
+            await _transport.ConnectAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            link?.LinkIdle();
+        }
+
+        _connectedThisRun = true;
     }
 
     private async Task PersistRunAsync(G9CSyncRun run, G9CSyncRunResult result, IReadOnlyDictionary<string, double> durations, DateTime startedUtc,

@@ -1,3 +1,4 @@
+using G9SyncData.Client.Progress;
 using G9SyncData.Protocol;
 
 namespace G9SyncData.Client;
@@ -20,6 +21,12 @@ public sealed partial class G9CSyncEngine
     private KnownEpoch? _knownEpoch;
 
     private sealed record KnownEpoch(Guid? Value);
+
+    /// <summary>The running run's tracker: calls, streams and retries report the link to it (1.5.27).</summary>
+    private G9CSyncProgressTracker? _link;
+
+    /// <summary>The running run has been connected: a later reconnect means the connection dropped between calls.</summary>
+    private bool _connectedThisRun;
     private List<G9DtClientTableModel>? _wireTables;
 
     /// <summary>The model as Hello sends it, built once: the transport recognises an unchanged model by this very list.</summary>

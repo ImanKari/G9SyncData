@@ -148,6 +148,8 @@ a leaked slot retains WAL on the machine indefinitely.
 | `FailBefore(op, times)` | the call never reached the server |
 | `FailAfter(op, times)` | the server completed the call, the response was lost (push applied, ack lost) |
 | `BreakStreamAfter(op, chunks, times)` | a pull/reconcile/fetch stream dies mid-way |
+| `StallStreamAfter(op, chunks, duration, times)` | a stream goes silent, then goes on (a weak link; 1.5.27) |
+| `TimeOut(op, times)` | a call fails as a time limit that ran out (`TimedOut`; 1.5.27) |
 | `Latency` | delay per call and per chunk (keeps a run busy for queue tests) |
 
 ## Rules

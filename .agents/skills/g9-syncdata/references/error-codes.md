@@ -7,7 +7,7 @@ classify failures by code, never by message (plan P-19).
 
 | Where | Carrier |
 |---|---|
-| In process | `G9CSyncException.Code`, `.Retryable`, `.Details` |
+| In process | `G9CSyncException.Code`, `.Retryable`, `.Details`, `.TimedOut` (a time limit ran out; 1.5.27, not on the wire) |
 | In DTOs | `G9DtSyncError { Code, Message, Retryable, Details }` on Hello/plan/push results |
 | Through SignalR | `HubException("[G9S|code|0/1] message")`, parsed back by the client transport |
 | Per row | `G9DtRowRejection { Code, Message, SqlState, Constraint, Column, Details }` → `G9CSyncRejection` |

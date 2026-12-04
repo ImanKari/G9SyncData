@@ -30,7 +30,7 @@ import {
 } from '../protocol/dtos.js';
 import { openRowBatch } from '../protocol/rowBatch/reader.js';
 import type { G9SyncClientModel } from './model.js';
-import { G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, phaseName } from './progress.js';
+import { G9EReconcileStep, G9ESyncPhase, G9SyncProgressTracker, phaseName, type G9SyncLinkReason } from './progress.js';
 import {
   G9ESyncOutcome,
   G9ESyncPriority,
@@ -127,6 +127,10 @@ export class G9SyncEngine {
    */
   /** The server epoch the device last saw (undefined: not read from the store yet). */
   private _knownEpoch: string | null | undefined = undefined;
+  /** The running run's tracker: calls, streams and retries report the link to it (1.5.27). */
+  private _link: G9SyncProgressTracker | null = null;
+  /** The running run has been connected: a later reconnect means the connection dropped between calls. */
+  private _connectedThisRun = false;
   private _lastAnswer: {
     tablesHash: string | null;
     tables: G9DtHelloResult['tables'];
@@ -599,7 +603,12 @@ export class G9SyncEngine {
     let error: G9SyncException | null = null;
     let outcome: G9ESyncOutcome = G9ESyncOutcome.Succeeded;
 
-    const tracker = new G9SyncProgressTracker(run.runId, (p) => run.publish(p), () => this.queuedRuns, this._options.progressMaxHz);
+    const tracker = new G9SyncProgressTracker(run.runId, (p) => run.publish(p), () => this.queuedRuns, this._options.progressMaxHz, {
+      slowAfterMs: this._options.linkSlowAfterMs,
+      maxAttempts: this._options.maxRetries,
+    });
+    this._link = tracker;
+    this._connectedThisRun = false;
     try {
       if (request.priority === G9ESyncPriority.Background && this.isBackgroundSuppressed) {
         tracker.complete(G9ESyncPhase.Canceled);
@@ -989,6 +998,7 @@ export class G9SyncEngine {
       }
     } finally {
       tracker.dispose();
+      if (this._link === tracker) this._link = null;
     }
   }
 
@@ -1240,7 +1250,7 @@ export class G9SyncEngine {
         // Inside the try (the .NET twin, DownloadAsync): a reconnect that fails while the network is still down is one more
         // transient failure, not the end of the run.
         await this._ensureConnected(ct);
-        for await (const chunk of this._transport.pull(plan.token, resume.continuation, ct)) {
+        for await (const chunk of this._watch(this._transport.pull(plan.token, resume.continuation, ct))) {
           await this._store.stageChunk(runId, chunk, ct);
           if (chunk.isFinal) return { rows, bytes };
           rows += chunk.rowCount;
@@ -1261,7 +1271,7 @@ export class G9SyncEngine {
         }
         if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
           this._log('warning', 20013, `Transient pull failure, retry ${failures + 1}: ${messageOf(exception)}`);
-          await delay(this._backoff(failures), ct);
+          await this._backoffWait(exception, failures, ct);
           failures++;
           lastFailedAt = resume;
           continue;
@@ -1275,11 +1285,20 @@ export class G9SyncEngine {
     for (let attempt = 0; ; attempt++) {
       try {
         await this._ensureConnected(ct);
-        return await operation(ct);
+        const link = this._link;
+        link?.linkWait();
+        try {
+          const answer = await operation(ct);
+          link?.linkData();
+          return answer;
+        } catch (exception) {
+          link?.linkIdle();
+          throw exception;
+        }
       } catch (exception) {
         if (!ct.aborted && isTransientError(exception) && attempt < this._options.maxRetries) {
           this._log('warning', 20013, `Transient call failure, retry ${attempt + 1}: ${messageOf(exception)}`);
-          await delay(this._backoff(attempt), ct);
+          await this._backoffWait(exception, attempt, ct);
           continue;
         }
         throw exception;
@@ -1291,8 +1310,73 @@ export class G9SyncEngine {
     return Math.min(30000, this._options.retryBaseDelayMs * Math.pow(2, attempt)) * (0.85 + Math.random() * 0.3);
   }
 
+  /**
+   * The backoff before retry `attempt + 1`: the link says retrying with the failure's reason and counts the wait down; when the
+   * wait is over the attempt runs, still retrying until its first data (1.5.27).
+   */
+  private async _backoffWait(exception: unknown, attempt: number, ct: AbortSignal): Promise<void> {
+    const wait = this._backoff(attempt);
+    this._link?.linkRetrying(linkReasonOf(exception), attempt + 1, wait);
+    await delay(wait, ct);
+    this._link?.linkAttempt();
+  }
+
   private async _ensureConnected(ct: AbortSignal): Promise<void> {
-    if (!this._transport.isConnected) await this._transport.connect(ct);
+    if (this._transport.isConnected) {
+      this._connectedThisRun = true;
+      return;
+    }
+    const link = this._link;
+    if (this._connectedThisRun) link?.linkReconnecting();
+    // A connect is a wait (slow after linkSlowAfterMs), but not data: a retry stays retrying until its first answer.
+    link?.linkWait();
+    try {
+      await this._transport.connect(ct);
+    } finally {
+      link?.linkIdle();
+    }
+    this._connectedThisRun = true;
+  }
+
+  /**
+   * A server stream as the link sees it (1.5.27): waiting while the next chunk has not come, data on a chunk that is not a
+   * heartbeat (sequence -1, no payload, ADR-0083).
+   */
+  private _watch(source: AsyncIterable<G9DtSyncChunk>): AsyncIterable<G9DtSyncChunk> {
+    const link = this._link;
+    if (link === null) return source;
+    return {
+      async *[Symbol.asyncIterator](): AsyncGenerator<G9DtSyncChunk> {
+        const iterator = source[Symbol.asyncIterator]();
+        let finished = false;
+        try {
+          for (;;) {
+            link.linkWait();
+            let next: IteratorResult<G9DtSyncChunk>;
+            try {
+              next = await iterator.next();
+            } catch (exception) {
+              finished = true;
+              link.linkIdle();
+              throw exception;
+            }
+            if (next.done) {
+              finished = true;
+              link.linkIdle();
+              return;
+            }
+            const chunk = next.value;
+            if (chunk.isFinal || chunk.payload || chunk.sequence !== -1) link.linkData();
+            yield chunk;
+          }
+        } finally {
+          if (!finished) {
+            link.linkIdle();
+            await iterator.return?.();
+          }
+        }
+      },
+    };
   }
 
   private async _persistRun(
@@ -1404,7 +1488,7 @@ export class G9SyncEngine {
     progress?.(G9EReconcileStep.Listing, 0, 0, null, 0.1);
     // A large farm's rows come back here by the hundred thousand: the loops below give the event loop a turn (TR-0124).
     const slice = createSlicer();
-    for await (const chunk of this._transport.reconcile(request, ct)) {
+    for await (const chunk of this._watch(this._transport.reconcile(request, ct))) {
       if (chunk.isFinal) {
         summary = chunk.reconcileSummary ?? null;
         break;
@@ -1540,7 +1624,7 @@ export class G9SyncEngine {
             columns: table.columns.map((c) => c.name),
             frameVersion: this._options.maxFrameVersion,
           };
-          for await (const chunk of this._transport.fetchRows(fetchRequest, ct)) {
+          for await (const chunk of this._watch(this._transport.fetchRows(fetchRequest, ct))) {
             // No payload: the final chunk, or a heartbeat while the server's query runs (ADR-0083).
             if (chunk.isFinal || !chunk.payload) continue;
             frames.push(chunk.payload);
@@ -1711,4 +1795,13 @@ function restoreUnchanged(
     if (!known) throw new G9SyncException(G9SyncErrorCodes.ProtocolMismatch, "The server answered 'definitions unchanged' to a client that holds none.");
     hello.definitions = known.definitions;
   }
+}
+
+/** The link's reason for a transient failure (1.5.27): a time limit, a connection that broke, or anything else. */
+function linkReasonOf(exception: unknown): G9SyncLinkReason {
+  if (isSyncException(exception)) {
+    if (exception.timedOut) return 'timeout';
+    if (exception.code === G9SyncErrorCodes.NetworkFailure) return 'connection-lost';
+  }
+  return 'no-answer';
 }

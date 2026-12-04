@@ -302,6 +302,11 @@ export interface G9SyncEngineOptions {
   pullOnChangesAvailable?: boolean;
   changesDebounceMs?: number;
   progressMaxHz?: number;
+  /**
+   * A call or a stream that has waited this long for its answer or its next chunk makes the progress's `link` say `slow`
+   * (heartbeats are not data); the next data makes it `ok` again (1.5.27). Default 8,000.
+   */
+  linkSlowAfterMs?: number;
   /** Keys per FetchRows request of a reconciliation, within what the server announces at Hello (ADR-0083; an older server: 2,000). Default 10,000. */
   fetchKeysPerRequest?: number;
   /** Rows a reconciliation fetches before it applies them (ADR-0066). */
@@ -354,6 +359,7 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     pullOnChangesAvailable: options?.pullOnChangesAvailable ?? true,
     changesDebounceMs: options?.changesDebounceMs ?? 2000,
     progressMaxHz: options?.progressMaxHz ?? 10,
+    linkSlowAfterMs: options?.linkSlowAfterMs ?? 8000,
     fetchKeysPerRequest: options?.fetchKeysPerRequest ?? 10000,
     reconcileApplyRows: options?.reconcileApplyRows ?? 20000,
     reconcileSnapshotThreshold: options?.reconcileSnapshotThreshold ?? 100000,
@@ -426,7 +432,7 @@ export function normalizeError(error: unknown): G9SyncException {
   }
   if (error instanceof G9RowBatchFormatError) return new G9SyncException(G9SyncErrorCodes.Unknown, message, { cause: error });
   if (error instanceof Error && (error.name === 'TimeoutError' || /network|socket|websocket|connection/i.test(error.name))) {
-    return new G9SyncException(G9SyncErrorCodes.NetworkFailure, message, { cause: error });
+    return new G9SyncException(G9SyncErrorCodes.NetworkFailure, message, { timedOut: error.name === 'TimeoutError', cause: error });
   }
   return new G9SyncException(G9SyncErrorCodes.Unknown, message, { cause: error });
 }

@@ -22,6 +22,8 @@ public sealed class G9CTransportFaults
     private readonly Dictionary<G9ETransportOperation, int> _failBefore = [];
     private readonly Dictionary<G9ETransportOperation, int> _failAfter = [];
     private readonly Dictionary<G9ETransportOperation, Queue<int>> _breakAfter = [];
+    private readonly Dictionary<G9ETransportOperation, Queue<(int Chunks, TimeSpan Duration)>> _stallAfter = [];
+    private readonly Dictionary<G9ETransportOperation, int> _timeOut = [];
 
     /// <summary>Delay added before every call and every streamed chunk.</summary>
     public TimeSpan Latency { get; set; }
@@ -56,6 +58,33 @@ public sealed class G9CTransportFaults
         return this;
     }
 
+    /// <summary>
+    ///     The next <paramref name="times" /> streams of the operation go silent for <paramref name="duration" /> after delivering
+    ///     <paramref name="chunks" /> chunks, then go on - a weak link (1.5.27). This fault only waits; it is not the transport's idle limit.
+    /// </summary>
+    public G9CTransportFaults StallStreamAfter(G9ETransportOperation operation, int chunks, TimeSpan duration, int times = 1)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(chunks);
+        ArgumentOutOfRangeException.ThrowIfLessThan(duration, TimeSpan.Zero);
+        lock (_lock)
+        {
+            if (!_stallAfter.TryGetValue(operation, out var queue)) _stallAfter[operation] = queue = new Queue<(int, TimeSpan)>();
+            for (var i = 0; i < times; i++) queue.Enqueue((chunks, duration));
+        }
+
+        return this;
+    }
+
+    /// <summary>
+    ///     The next <paramref name="times" /> calls fail as a time limit that ran out (<see cref="G9CSyncException.TimedOut" />), the way the
+    ///     SignalR transport reports one (1.5.27).
+    /// </summary>
+    public G9CTransportFaults TimeOut(G9ETransportOperation operation, int times = 1)
+    {
+        lock (_lock) _timeOut[operation] = _timeOut.GetValueOrDefault(operation) + times;
+        return this;
+    }
+
     public void Clear()
     {
         lock (_lock)
@@ -63,7 +92,16 @@ public sealed class G9CTransportFaults
             _failBefore.Clear();
             _failAfter.Clear();
             _breakAfter.Clear();
+            _stallAfter.Clear();
+            _timeOut.Clear();
         }
+    }
+
+    internal bool TakeTimeOut(G9ETransportOperation operation) => Take(_timeOut, operation);
+
+    internal (int Chunks, TimeSpan Duration)? TakeStreamStall(G9ETransportOperation operation)
+    {
+        lock (_lock) return _stallAfter.TryGetValue(operation, out var queue) && queue.Count > 0 ? queue.Dequeue() : null;
     }
 
     internal bool TakeFailBefore(G9ETransportOperation operation) => Take(_failBefore, operation);

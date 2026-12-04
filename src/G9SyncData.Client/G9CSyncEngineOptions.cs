@@ -27,6 +27,12 @@ public sealed class G9CSyncEngineOptions
     public double ProgressMaxHz { get; set; } = 10;
 
     /// <summary>
+    ///     A call or a stream that has waited this long for its answer or its next chunk makes the progress's <c>Link</c> say Slow (heartbeats
+    ///     are not data); the next data makes it Ok again (1.5.27). Default 8 s.
+    /// </summary>
+    public TimeSpan LinkSlowAfter { get; set; } = TimeSpan.FromSeconds(8);
+
+    /// <summary>
     ///     Keys per FetchRows request of a reconciliation, within the most the server announces at Hello (ADR-0083; an older server
     ///     announces nothing and gets 2,000). Default 10,000.
     /// </summary>
@@ -143,7 +149,8 @@ internal static class G9CSyncErrors
     {
         G9CSyncException sync => sync,
         OperationCanceledException => new G9CSyncException(G9SyncErrorCodes.Canceled, "The sync was canceled.", exception),
-        TimeoutException or IOException or HttpRequestException or WebSocketException or SocketException =>
+        TimeoutException => new G9CSyncException(G9SyncErrorCodes.NetworkFailure, exception.Message, exception) { TimedOut = true },
+        IOException or HttpRequestException or WebSocketException or SocketException =>
             new G9CSyncException(G9SyncErrorCodes.NetworkFailure, exception.Message, exception),
         // A store's own exception says which kind of failure it was; without this every SQLite error was G9S-UNKNOWN (ADR-0068).
         Storage.IG9SyncLocalStoreFailure local => new G9CSyncException(local.Failure switch

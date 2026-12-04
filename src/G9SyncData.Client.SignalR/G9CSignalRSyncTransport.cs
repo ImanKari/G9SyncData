@@ -225,7 +225,10 @@ public sealed partial class G9CSignalRSyncTransport
         }
         catch (Exception ex)
         {
-            var mapped = Map(ex, CancellationToken.None) ?? new G9CSyncException(G9SyncErrorCodes.NetworkFailure, ex.Message, ex) { Retryable = true };
+            var mapped = timeout.IsCancellationRequested
+                ? new G9CSyncException(G9SyncErrorCodes.NetworkFailure, $"The sync connection to {_options.Url} did not open in time.", ex)
+                    { Retryable = true, TimedOut = true }
+                : Map(ex, CancellationToken.None) ?? new G9CSyncException(G9SyncErrorCodes.NetworkFailure, ex.Message, ex) { Retryable = true };
             LogConnectFailed(_logger, mapped.Code, _options.Url, ex.Message);
             throw mapped;
         }
@@ -253,7 +256,7 @@ public sealed partial class G9CSignalRSyncTransport
             LogCallTimedOut(_logger, method, timeout.TotalSeconds);
             await DropConnectionAsync().ConfigureAwait(false);
             throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure,
-                $"The sync server did not answer {method} within {timeout.TotalSeconds:0} s.", ex) { Retryable = true };
+                $"The sync server did not answer {method} within {timeout.TotalSeconds:0} s.", ex) { Retryable = true, TimedOut = true };
         }
         catch (Exception ex) when (Map(ex, cancellationToken) is { } mapped)
         {
@@ -306,7 +309,7 @@ public sealed partial class G9CSignalRSyncTransport
                     LogStreamIdle(_logger, method, timeout.TotalSeconds);
                     await DropConnectionAsync().ConfigureAwait(false);
                     throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure,
-                        $"The sync server sent nothing on {method} for {timeout.TotalSeconds:0} s.", ex) { Retryable = true };
+                        $"The sync server sent nothing on {method} for {timeout.TotalSeconds:0} s.", ex) { Retryable = true, TimedOut = true };
                 }
                 catch (Exception ex) when (Map(ex, cancellationToken) is { } mapped)
                 {

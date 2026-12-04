@@ -82,6 +82,10 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   row's bucket/cell (`bkt`), hash (`rh`) and hashed version (`rh_ver`) in `g9_rows`, fills the stale ones in batches of 10,000 (one
   upsert each), and computes the 256 digests and the sampled cells in ONE aggregate (XOR from bit sums, three lanes of 21 bits). Same
   digests (`test/reconcileHandOver.test.ts` against the uncached computation); a table with computed digest columns is hashed as before.
+  **The link (1.5.27, ADR-0085).** `G9DtSyncProgress.link` / `.Link` in every sample: TS strings ('ok' | 'slow' | 'retrying';
+  'no-answer' | 'connection-lost' | 'timeout' | null; `retryInMs`, `sinceMs` in ms) are the .NET enums (`G9ESyncLinkState`,
+  `G9ESyncLinkReason.None` = null) and TimeSpans; `linkSlowAfterMs` = `LinkSlowAfter`; `G9SyncException.timedOut` = `TimedOut`;
+  the fault `stallStreamAfter` / `StallStreamAfter` and `timeOut` / `TimeOut` (`test/link.test.ts` = `LinkStateTests`).
   Hand-over (`markForSnapshot`, the set-based unconfirmed sweep after the last slice with `applyStep` MovingOut, event 20123 with
   count and ms; the hand-over at once on a new epoch, `reconcileHandOverOnNewEpoch`, event 20028), heartbeats skipped, `maxFetchKeys` cap and
   `reconcileStep` progress are the same on both.

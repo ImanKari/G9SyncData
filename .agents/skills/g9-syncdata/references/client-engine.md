@@ -206,6 +206,6 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 - **Local store failures (ADR-0068)** are normalised from `IG9SyncLocalStoreFailure`: `G9S-LOCAL-CORRUPT` and
   `G9S-LOCAL-DISK-FULL` end the run; `G9S-LOCAL-BUSY` and `G9S-SRV-BUSY` are transient.
 - Event ids: 20019 push failure (was sharing 20013 with transient retry), 20021 stages pruned, 20022 model problems, 20023 push
-  split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), 20028 handed over at once on a new epoch (ADR-0084), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
+  split, 20024 reconcile handed over to snapshot (client threshold), 20027 the server handed a reconcile over (ADR-0083), the progress's link (slow / retrying, `LinkSlowAfter`, ADR-0085), 20028 handed over at once on a new epoch (ADR-0084), 20025 a pull carries snapshot files, 20026 a snapshot file failed and the pull
   is replanned as rows (ADR-0072), 20030 the split of the Connecting phase (TypeScript engine; transport, ephemeral sweep,
   subscriptions, hello, save — a field report). 20017 is retired.

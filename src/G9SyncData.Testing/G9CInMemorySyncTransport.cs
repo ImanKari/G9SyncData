@@ -152,6 +152,7 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
         await BeginAsync(operation, cancellationToken).ConfigureAwait(false);
         EnsureConnected();
         var breakAfter = Faults.TakeStreamBreak(operation);
+        var stall = Faults.TakeStreamStall(operation);
         var delivered = 0;
         var enumerator = open(cancellationToken).GetAsyncEnumerator(cancellationToken);
         try
@@ -172,6 +173,7 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
                 if (breakAfter >= 0 && delivered >= breakAfter) throw NetworkFailure(operation, $"the stream broke after {delivered} chunks");
                 if (!_connected) throw NetworkFailure(operation, "the connection dropped");
                 if (Faults.Latency > TimeSpan.Zero) await Task.Delay(Faults.Latency, cancellationToken).ConfigureAwait(false);
+                if (stall is { } silent && delivered == silent.Chunks) await Task.Delay(silent.Duration, cancellationToken).ConfigureAwait(false);
                 delivered++;
                 yield return Clone(chunk, G9SyncJsonContext.Default.G9DtSyncChunk);
             }
@@ -197,6 +199,10 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
         CallStarting?.Invoke(operation, cancellationToken);
         if (Faults.Latency > TimeSpan.Zero) await Task.Delay(Faults.Latency, cancellationToken).ConfigureAwait(false);
         if (Faults.TakeFailBefore(operation)) throw NetworkFailure(operation, "the call failed before reaching the server");
+        if (Faults.TakeTimeOut(operation))
+        {
+            throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, $"Injected fault on {operation}: no answer in time.") { Retryable = true, TimedOut = true };
+        }
     }
 
     private void EnsureConnected()

@@ -39,6 +39,8 @@ export class G9TransportFaults {
   private readonly _failBefore = new Map<number, number>();
   private readonly _failAfter = new Map<number, number>();
   private readonly _breakAfter = new Map<number, number[]>();
+  private readonly _stallAfter = new Map<number, { chunks: number; ms: number }[]>();
+  private readonly _timeOut = new Map<number, number>();
 
   /** The next `times` calls fail before reaching the server. */
   failBefore(operation: G9ETransportOperation, times = 1): this {
@@ -61,10 +63,41 @@ export class G9TransportFaults {
     return this;
   }
 
+  /**
+   * The next `times` streams of the operation go silent for `ms` after delivering `chunks` chunks, then go on - a weak link
+   * (1.5.27). A stall longer than the transport's idle limit is a timeout there; this fault only waits.
+   */
+  stallStreamAfter(operation: G9ETransportOperation, chunks: number, ms: number, times = 1): this {
+    if (chunks < 0 || ms < 0) throw new RangeError('chunks and ms must be non-negative.');
+    const queue = this._stallAfter.get(operation) ?? [];
+    for (let i = 0; i < times; i++) queue.push({ chunks, ms });
+    this._stallAfter.set(operation, queue);
+    return this;
+  }
+
+  /** The next `times` calls fail as a time limit that ran out (`timedOut`), the way the SignalR transport reports one (1.5.27). */
+  timeOut(operation: G9ETransportOperation, times = 1): this {
+    this._timeOut.set(operation, (this._timeOut.get(operation) ?? 0) + times);
+    return this;
+  }
+
   clear(): void {
     this._failBefore.clear();
     this._failAfter.clear();
     this._breakAfter.clear();
+    this._stallAfter.clear();
+    this._timeOut.clear();
+  }
+
+  /** @internal */
+  takeTimeOut(operation: number): boolean {
+    return take(this._timeOut, operation);
+  }
+
+  /** @internal The stall of the next stream, or null. */
+  takeStreamStall(operation: number): { chunks: number; ms: number } | null {
+    const queue = this._stallAfter.get(operation);
+    return queue && queue.length > 0 ? (queue.shift() as { chunks: number; ms: number }) : null;
   }
 
   /** @internal */
@@ -165,6 +198,9 @@ export class G9FaultInjectingTransport implements G9SyncTransport {
     this._calls.set(operation, (this._calls.get(operation) ?? 0) + 1);
     if (this.faults.latencyMs > 0) await delay(this.faults.latencyMs, signal);
     if (this.faults.takeFailBefore(operation)) throw networkFailure(operation, 'the call failed before reaching the server');
+    if (this.faults.takeTimeOut(operation)) {
+      throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, `Injected fault on ${NAMES[operation]}: no answer in time.`, { retryable: true, timedOut: true });
+    }
   }
 
   private _ensureConnected(): void {
@@ -187,8 +223,10 @@ export class G9FaultInjectingTransport implements G9SyncTransport {
         await self._begin(operation, signal);
         self._ensureConnected();
         const breakAfter = self.faults.takeStreamBreak(operation);
+        const stall = self.faults.takeStreamStall(operation);
         let delivered = 0;
         for await (const chunk of open()) {
+          if (stall !== null && delivered === stall.chunks) await delay(stall.ms, signal);
           if (breakAfter >= 0 && delivered >= breakAfter) throw networkFailure(operation, `the stream broke after ${delivered} chunks`);
           if (self._disconnected) throw networkFailure(operation, 'the connection dropped');
           if (self.faults.latencyMs > 0) await delay(self.faults.latencyMs, signal);

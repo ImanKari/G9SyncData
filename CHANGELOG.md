@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.27
+
+- **The progress says how the link is doing** (ADR-0085, `progress.md`). `G9DtSyncProgress.Link` (TS `link`), in every sample:
+  `state` ok / slow / retrying, `reason` no-answer / connection-lost / timeout, `attempt` of `maxAttempts`, `retryInMs` counting
+  down the backoff, `sinceMs`. Slow after `LinkSlowAfter` / `linkSlowAfterMs` (8 s) without an answer or a chunk (heartbeats are
+  not data); retrying from a transient failure through the backoff and the reconnect until the next attempt's first data. Every
+  change of state or attempt and every second of the countdown is published at once, through the throttle. Retry counts and
+  delays are unchanged.
+- **`G9CSyncException.TimedOut` / `G9SyncException.timedOut`**: true when a call, a stream's idle limit or a connect ran out of
+  time - a run that failed that way says so without reading the message.
+- Testing: `StallStreamAfter` / `stallStreamAfter` (a stream goes silent, then on) and `TimeOut` / `timeOut` faults. Both clients.
+
 ## 1.5.26
 
 - **No more minutes at 99 % after a hand-over** (ADR-0084, LES-0096, `client-engine.md`, `progress.md`).

@@ -58,6 +58,7 @@ describe('transport limits (ADR-0074)', () => {
     const error = await failureOf(transport(fake, { callTimeoutMs: 50 }).hello({} as never));
 
     expect(error.code).toBe(G9SyncErrorCodes.NetworkFailure);
+    expect(error.timedOut).toBe(true); // 1.5.27
     expect(error.retryable).toBe(true);
     expect(error.message).toContain('Hello');
     expect(Date.now() - started).toBeLessThan(2000);
@@ -74,6 +75,7 @@ describe('transport limits (ADR-0074)', () => {
 
     const error = await failureOf(transport(fake, { planTimeoutMs: 50 }).planPull({} as never));
     expect(error.code).toBe(G9SyncErrorCodes.NetworkFailure);
+    expect(error.timedOut).toBe(true); // 1.5.27
     expect(error.message).toContain('PlanPull');
   });
 
@@ -86,6 +88,7 @@ describe('transport limits (ADR-0074)', () => {
     const error = await failureOf(call);
 
     expect(error.code).toBe(G9SyncErrorCodes.Canceled);
+    expect(error.timedOut).toBe(false);
     expect(fake.stops).toBe(0);
   });
 
@@ -100,6 +103,7 @@ describe('transport limits (ADR-0074)', () => {
     const error = await failureOf(iterator.next());
 
     expect(error.code).toBe(G9SyncErrorCodes.NetworkFailure);
+    expect(error.timedOut).toBe(true); // 1.5.27
     expect(error.retryable).toBe(true);
     expect(error.message).toContain('Pull');
     expect(fake.stops).toBe(1);

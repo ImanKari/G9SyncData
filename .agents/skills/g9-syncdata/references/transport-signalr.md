@@ -126,7 +126,8 @@ Error mapping: `HubException` with an envelope → that code; other `HubExceptio
 (retryable). Caller cancellation is rethrown as is.
 
 A call or stream that runs out of its limit is a retryable `G9S-NET-FAILURE`, and the transport STOPS the connection so the retry
-starts on a fresh one (ADR-0074): a live connection with pings flowing is no proof that an answer is coming.
+starts on a fresh one (ADR-0074): a live connection with pings flowing is no proof that an answer is coming. The three limits
+(call, stream idle, connect) set `G9CSyncException.TimedOut` / `timedOut` (1.5.27): an app classifies on it, never on the message.
 
 **A host without WebSockets.** An IIS host without the "WebSocket Protocol" feature offers only ServerSentEvents and LongPolling;
 MessagePack is binary, so the connection runs over LongPolling: one HTTP request per message. It works, but each message is one poll

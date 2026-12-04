@@ -57,14 +57,160 @@ internal sealed class G9CSyncProgressTracker : IDisposable
 
     private readonly Lock _publishLock = new();
     private G9DtSyncProgress? _lastPublished;
+    private long _sequence;
+    private bool _timerRunning;
 
-    public G9CSyncProgressTracker(Guid runId, Action<G9DtSyncProgress> publish, Func<int> queuedBehind, double maxHz)
+    private readonly TimeSpan _slowAfter;
+    private readonly int _maxAttempts;
+    private G9ESyncLinkState _linkState;
+    private G9ESyncLinkReason _linkReason;
+    private int _linkAttempt;
+    private long _linkSince = Stopwatch.GetTimestamp();
+
+    /// <summary>When the next attempt starts (Stopwatch ticks, backoff), or null.</summary>
+    private long? _retryAt;
+
+    /// <summary>The whole seconds of RetryIn last published.</summary>
+    private long _retrySeconds = -1;
+
+    /// <summary>Since when a call or stream has waited for data (Stopwatch ticks), or null.</summary>
+    private long? _waitSince;
+
+    public G9CSyncProgressTracker(Guid runId, Action<G9DtSyncProgress> publish, Func<int> queuedBehind, double maxHz, TimeSpan? slowAfter = null,
+        int maxAttempts = 5)
     {
         _runId = runId;
         _publish = publish;
         _queuedBehind = queuedBehind;
         _minIntervalTicks = maxHz <= 0 ? 0 : (long)(Stopwatch.Frequency / maxHz);
-        _timer = new Timer(_ => Creep(), null, Timeout.Infinite, Timeout.Infinite);
+        _slowAfter = slowAfter is { } value && value > TimeSpan.Zero ? value : TimeSpan.FromSeconds(8);
+        _maxAttempts = Math.Max(0, maxAttempts);
+        _timer = new Timer(_ => Tick(), null, Timeout.Infinite, Timeout.Infinite);
+    }
+
+    /// <summary>The link's state (tests, logs).</summary>
+    public G9ESyncLinkState LinkState
+    {
+        get
+        {
+            lock (_lock) return _linkState;
+        }
+    }
+
+    /// <summary>A call or stream starts waiting for its answer or next chunk (a wait already running keeps its start).</summary>
+    public void LinkWait()
+    {
+        lock (_lock)
+        {
+            _waitSince ??= Stopwatch.GetTimestamp();
+            EnsureTimerLocked();
+        }
+    }
+
+    /// <summary>Data arrived (an answer, a chunk that is not a heartbeat): the wait ends and the link is ok.</summary>
+    public void LinkData()
+    {
+        G9DtSyncProgress? sample = null;
+        lock (_lock)
+        {
+            _waitSince = null;
+            if (_linkState != G9ESyncLinkState.Ok) sample = SetLinkLocked(G9ESyncLinkState.Ok, G9ESyncLinkReason.None, 0, null);
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>The wait ended without data (a failure, a stream's end, a connect): the state stays as it is.</summary>
+    public void LinkIdle()
+    {
+        lock (_lock) _waitSince = null;
+    }
+
+    /// <summary>A transient failure was caught; the next attempt starts after <paramref name="delay" />.</summary>
+    public void LinkRetrying(G9ESyncLinkReason reason, int attempt, TimeSpan delay)
+    {
+        G9DtSyncProgress? sample;
+        lock (_lock)
+        {
+            _waitSince = null;
+            var at = Stopwatch.GetTimestamp() + (long)(Math.Max(0, delay.TotalSeconds) * Stopwatch.Frequency);
+            sample = SetLinkLocked(G9ESyncLinkState.Retrying, reason, attempt, at);
+            EnsureTimerLocked();
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>The backoff is over and the next attempt runs: still retrying until its first data.</summary>
+    public void LinkAttempt()
+    {
+        G9DtSyncProgress? sample;
+        lock (_lock)
+        {
+            if (_linkState != G9ESyncLinkState.Retrying || _retryAt is null) return;
+            _retryAt = null;
+            _retrySeconds = -1;
+            sample = SampleLocked(force: true);
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>The connection dropped between calls and the engine reconnects (attempt 0); nothing while already retrying.</summary>
+    public void LinkReconnecting()
+    {
+        G9DtSyncProgress? sample = null;
+        lock (_lock)
+        {
+            if (_linkState != G9ESyncLinkState.Retrying) sample = SetLinkLocked(G9ESyncLinkState.Retrying, G9ESyncLinkReason.ConnectionLost, 0, null);
+        }
+
+        Emit(sample);
+    }
+
+    private G9DtSyncProgress? SetLinkLocked(G9ESyncLinkState state, G9ESyncLinkReason reason, int attempt, long? retryAt)
+    {
+        if (_terminal || _disposed) return null;
+        var changed = state != _linkState || attempt != _linkAttempt || reason != _linkReason;
+        if (state != _linkState) _linkSince = Stopwatch.GetTimestamp();
+        _linkState = state;
+        _linkReason = reason;
+        _linkAttempt = attempt;
+        _retryAt = retryAt;
+        _retrySeconds = retryAt is { } at ? RetrySeconds(at) : -1;
+        return changed || retryAt is not null ? SampleLocked(force: true) : null;
+    }
+
+    private static long RetrySeconds(long at) =>
+        (long)Math.Ceiling(Math.Max(0, at - Stopwatch.GetTimestamp()) / (double)Stopwatch.Frequency);
+
+    private void EnsureTimerLocked()
+    {
+        if (_timerRunning || _terminal || _disposed) return;
+        _timerRunning = true;
+        _timer.Change(200, 200);
+    }
+
+    private void Tick()
+    {
+        G9DtSyncProgress? sample = null;
+        lock (_lock)
+        {
+            if (_terminal || _disposed) return;
+            var now = Stopwatch.GetTimestamp();
+            if (_linkState == G9ESyncLinkState.Ok && _waitSince is { } since && now - since >= (long)(_slowAfter.TotalSeconds * Stopwatch.Frequency))
+            {
+                sample = SetLinkLocked(G9ESyncLinkState.Slow, G9ESyncLinkReason.NoAnswer, 0, null);
+            }
+            else if (_retryAt is { } at && RetrySeconds(at) is var seconds && seconds != _retrySeconds)
+            {
+                _retrySeconds = seconds;
+                sample = SampleLocked(force: true);
+            }
+        }
+
+        Emit(sample);
+        Creep();
     }
 
     public double Overall
@@ -136,7 +282,7 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             _phaseRowsTotal = _rowsTotal;
             _phaseExpectedMs = expected;
             _phaseClock.Restart();
-            _timer.Change(200, 200);
+            EnsureTimerLocked();
             sample = SampleLocked(force: true);
         }
 
@@ -262,6 +408,7 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             if (_terminal || _disposed) return;
             CloseLocked();
             _terminal = true;
+            _timerRunning = false;
             _timer.Change(Timeout.Infinite, Timeout.Infinite);
             if (terminal == G9ESyncPhase.Completed)
             {
@@ -339,7 +486,11 @@ internal sealed class G9CSyncProgressTracker : IDisposable
             rowsPerSecond, eta, SafeQueued(), _postStep, _cancelPending)
         {
             ReconcileStep = _phase == G9ESyncPhase.Reconciling ? _reconcileStep : G9EReconcileStep.None,
-            ApplyStep = _phase == G9ESyncPhase.Applying ? _applyStep : G9EApplyStep.Rows
+            ApplyStep = _phase == G9ESyncPhase.Applying ? _applyStep : G9EApplyStep.Rows,
+            Link = new G9DtSyncLink(_linkState, _linkReason, _linkAttempt, _maxAttempts,
+                _retryAt is { } at ? TimeSpan.FromSeconds(Math.Max(0, at - now) / (double)Stopwatch.Frequency) : null,
+                TimeSpan.FromSeconds((now - _linkSince) / (double)Stopwatch.Frequency)),
+            Sequence = ++_sequence
         };
     }
 
@@ -365,7 +516,7 @@ internal sealed class G9CSyncProgressTracker : IDisposable
         if (sample is null) return;
         lock (_publishLock)
         {
-            if (_lastPublished is { } last && (sample.Overall < last.Overall || sample.Phase < last.Phase)) return;
+            if (_lastPublished is { } last && (sample.Overall < last.Overall || sample.Phase < last.Phase || sample.Sequence < last.Sequence)) return;
             _lastPublished = sample;
             try
             {
