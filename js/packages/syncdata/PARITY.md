@@ -14,6 +14,7 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
 | The TypeScript engine + store + transport against the real .NET sample server (50,000 rows, push, pokes, reconcile, unsubscribe), over both hub protocols | `test/interop/server.test.ts` (`npm run test:interop`) |
 | The database the TypeScript store writes equals the one the .NET store writes for the same sync: app rows and storage classes, every `g9_*` row, the schema, the stored JSON | `test/interop/server.test.ts` → database parity |
 | A site's first download as a snapshot FILE (ADR-0072) copied by the TypeScript store leaves the database the .NET store leaves (both sites as files, the second appended to the first's table) | `test/interop/server.test.ts` → "a snapshot FILE copied by the TypeScript store" |
+| A fresh store's first sync is one plan and one pull with no reconciliation or fetch; `adoptExistingRows` on it adds one reconciliation per subscription (rows still once); `refetchRows` after the download downloads the rows again (LES-0100) | `test/interop/freshDatabase.test.ts` (`npm run test:interop`) = `FreshDatabaseFirstSyncTests` |
 | The same scenario in a Lynx-shaped runtime (no BigInt/TextEncoder/URL/WebSocket, native modules behind a copying bridge), with and without snapshot files through `lynxSnapshotFileSink`'s module methods | `@g9tm/syncdata-lynx` `npm run test:lynxsim` |
 
 `G9_UPDATE_GOLDEN=1` rewrites the golden files after an intended change; commit them with the change that needs them.

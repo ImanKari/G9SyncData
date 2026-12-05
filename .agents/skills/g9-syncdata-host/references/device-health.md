@@ -49,4 +49,8 @@ An older build may have queued parents before the rows that scope them (all new 
 - After adopting existing tables, rows no subscription claims keep `subs = 0` forever: `ReleaseUnclaimedRowsAsync` disposes
   them through the revocation policy (pending rows only when the app names the keys).
 - When the server starts serving a column differently (blanked personal data) no version changes: `RefetchRowsAsync`
-  re-fetches the held rows at the next reconcile.
+  re-fetches the held rows at the next reconcile. Call it once per device that held rows BEFORE the change, never on a
+  database created after it (its rows were read after the change). Exception: a snapshot file built before the change is
+  reused for up to `MaxAge` (24 h, kept across restarts) unless the change altered the subscription definition, so clear the
+  server's snapshot-file directory when deploying such a change. Above 2,000 rows and 30 % of a subscription, the refetch
+  downloads the whole subscription again, every table of it (LES-0101).

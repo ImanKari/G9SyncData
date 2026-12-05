@@ -63,6 +63,7 @@ The second half of the requirement map (the first: `testing-proofs.md`).
 | `A_pending_change_is_quarantined_only_when_asked_for_and_never_uploaded` | `includePending` with keys: quarantined with reason `Unclaimed` and its values; only the given keys; nothing reaches the server |
 | `The_set_path_leaves_the_state_the_row_by_row_walk_leaves_and_releases_200000_rows_in_seconds` | set disposal = row-by-row walk on 20,000 rows (every `g9_rows` column, tombstone order); 200,000 rows in seconds (output: timings) |
 | **Revocation/RefetchRowsTests** (1.5.19) | `A_column_the_server_starts_serving_empty_reaches_a_device_only_after_its_rows_are_fetched_again`: a forced reconcile keeps the old values (versions unchanged); `RefetchRowsAsync` marks only clean held rows; the next sync replaces them; a pending edit is kept and uploads |
+| **FreshDatabaseFirstSyncTests** (after 1.5.31, LES-0100) | a fresh database's first sync, rows or snapshot file, is one plan, no reconcile, no fetch, `Downloaded` = rows + 1; `AdoptExistingRows` on it costs 2 reconciles and a fetch, rows still once; `RefetchRowsAsync` marks 0 before the download and all after it, and the next run downloads them again. Twin: `js/packages/syncdata/test/interop/freshDatabase.test.ts` |
 | **WhenFilterColumnTests** (1.5.19) | a When filter on an unsynced column is reported at model validation; synced columns and the key are accepted |
 
 | **Resync/EpochAndRestoreTests** | |

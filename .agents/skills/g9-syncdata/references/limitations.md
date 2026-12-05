@@ -21,7 +21,7 @@ Read before promising a feature. Remove an entry only in the change that lifts i
 | ≤ 63 persistent subscriptions per device | membership bitmask (ADR-0013) | per-item subscriptions as ephemeral |
 | The SignalR transport does not reconnect between runs; a poke sent while it is closed is lost, and hint groups are joined only by a hello | pokes are hints and the cursor is the authority; a reconnect without a hello would sit in no group | an app that needs freshness treats "hub closed" as a missed hint and runs one sync (the reference app: `SiteUploadScheduler`, 2026-10-12) |
 | PostgreSQL 13+ | `xid8`, `pg_snapshot` | — |
-| A reconciliation compares (key, version), never values: a server whose READ of a column changes (a column now served empty) changes no version, so devices keep the old values | the digest is per version by design (D-07) | `RefetchRowsAsync(table, keys?)` once per device after such a change (1.5.19) |
+| A reconciliation compares (key, version), never values: a server whose READ of a column changes (a column now served empty) changes no version, so devices keep the old values | the digest is per version by design (D-07) | `RefetchRowsAsync(table, keys?)` once per device that held rows before such a change (1.5.19); not on a database created after it, unless a snapshot file built before it can still be served |
 | A row leaving a subscription's **scope** (not its When filter) reaches the device only at reconciliation | a delta cannot see rows that no longer match (proven by `A_row_moved_out_of_a_subscription_scope_is_removed_by_reconciliation`) | put volatile predicates in When; `ReconcileEvery` |
 | A permission read **only inside** a scope provider's query changes no auth hash, so no device reconciles when it changes | the server keeps no per-device state; the auth hash is what signals a change (pinned by `Revoking_a_membership_…_once_the_permission_stamp_changes`) | declare the permission as a server parameter — a permission stamp is enough (ADR-0029) |
 | In WAL mode, a row changed after a key set was built but not yet recorded by the consumer can be sent with its new values | the build-snapshot check reads tracking, which the consumer writes asynchronously | same class and same repair as the scope move-out above; exact in trigger mode (ADR-0030) |
@@ -46,6 +46,11 @@ Read before promising a feature. Remove an entry only in the change that lifts i
 
 - The MessagePack protocol (default, ADR-0039) costs ~100–200 ms of JIT at the first connect of a process on Android: Nerdbank.MessagePack's
   code is outside the default profiled-AOT profile. A custom AOT profile in the app would remove it.
+- A reconciliation hand-over is per SUBSCRIPTION (ADR-0083): when one table differs past the thresholds, every table of the
+  subscription is downloaded again (LES-0101). Handing over only the differing tables would need per-table snapshot parts.
+- `AdoptExistingRows` on a subscription whose tables hold no row still reconciles (one round trip and a server digest per
+  subscription; small ones come by fetch instead of pull). Skipping it there is safe and would help an app that adopts on every
+  install; not built.
 - Layout 2 frames (default, ADR-0040) are regrouped into rows on the device: ~0.7 ms per 2,000-row page on the emulator, ~2 ms per page
   on the server. Reading layout 2 directly would remove the device part.
 - Device numbers exist for the Android **emulator** (x86_64 on the desktop CPU), a Samsung Galaxy Tab A9, an iPhone 12 Pro Max and a
