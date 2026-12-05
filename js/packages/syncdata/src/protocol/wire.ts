@@ -421,6 +421,10 @@ export function readReconcileSummary(value: unknown): G9DtReconcileSummary | nul
     mismatched: arr(value.mismatched).map(readBuckets),
     handOver: bool(value.handOver),
     differences: arr(value.differences).map(readDifference),
+    startMs: num(value.startMs),
+    digestMs: num(value.digestMs),
+    listingMs: num(value.listingMs),
+    cachedTables: num(value.cachedTables),
   };
 }
 

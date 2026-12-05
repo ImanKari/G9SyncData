@@ -53,12 +53,15 @@ public sealed partial class G9CSyncEngine
             return into;
         }
 
+        // Where the time went (1.5.31, ADR-0089): the device's digest and listing, and the server's part of the listing.
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         for (var i = 0; i < tables.Count; i++)
         {
             progress?.Invoke(G9EReconcileStep.Digesting, i, tables.Count, tables[i].Name, 0.1 * i / Math.Max(1, tables.Count));
             request.Tables.Add(await _store.ComputeDigestAsync(subscription.Key, tables[i], ct).ConfigureAwait(false));
         }
 
+        var digestMs = (long)watch.Elapsed.TotalMilliseconds;
         var serverRows = new Dictionary<int, Dictionary<string, (long Version, long Hash)>>();
         G9DtReconcileSummary? summary = null;
         long listed = 0;
@@ -88,6 +91,10 @@ public sealed partial class G9CSyncEngine
         }
 
         if (summary is null) throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, "The reconcile stream ended before its summary.");
+        var listingMs = (long)watch.Elapsed.TotalMilliseconds - digestMs;
+        var serverMs = summary.StartMs + summary.DigestMs + summary.ListingMs;
+        LogReconcileTiming(_logger, subscription.Key, digestMs, listingMs, listed, summary.StartMs, summary.DigestMs, summary.CachedTables, tables.Count,
+            summary.ListingMs, serverMs > 0 ? Math.Max(0, listingMs - serverMs) : -1);
 
         var report = into;
         if (summary.HandOver && request.HandOver)
@@ -300,6 +307,12 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20028, Level = LogLevel.Information,
         Message = "The server's epoch changed: {Subscription} handed over to a snapshot pull without a digest; {Marked} held rows wait for the snapshot to confirm them (marked in {Ms} ms)")]
     private static partial void LogHandedOverOnNewEpoch(ILogger logger, string subscription, long marked, long ms);
+
+    [LoggerMessage(EventId = 20033, Level = LogLevel.Information,
+        Message = "Reconcile of {Subscription}: digest {DigestMs} ms, listing {ListingMs} ms ({Listed} keys); the server: start {StartMs} ms, digests {ServerDigestMs} ms " +
+                  "({Cached} of {Tables} tables from its digest cache), listing {ServerListingMs} ms; network and waiting {NetworkMs} ms (-1 = a server before 1.5.31)")]
+    private static partial void LogReconcileTiming(ILogger logger, string subscription, long digestMs, long listingMs, long listed, long startMs, long serverDigestMs,
+        int cached, int tables, long serverListingMs, long networkMs);
 
     [LoggerMessage(EventId = 20020, Level = LogLevel.Information, Message = "Reconciled {Subscription} / {Table}: {Buckets} buckets differed, fetched {Fetched}, adopted {Adopted}, moved out {MovedOut}")]
     private static partial void LogReconciledTable(ILogger logger, string subscription, string table, int buckets, int fetched, int adopted, int movedOut);

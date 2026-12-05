@@ -210,11 +210,20 @@ function computedColumns(local: LocalTable, table: G9DtNegotiatedTable): string[
   return table.computedColumns.filter((c) => local.model.indexOf(c) >= 0);
 }
 
-/** The member condition of a subscription's rows, on alias `r`: its bit, or the ephemeral membership table. */
-function memberCondition(record: { ephemeral: boolean; slot: number }, subscriptionKey: string): { sql: string; params: { [name: string]: G9SqlValue | G9Long } } {
-  return record.ephemeral
-    ? { sql: 'EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = r.tid AND e.pk = r.pk)', params: { $sub: subscriptionKey } }
-    : { sql: '(r.subs & $bit) <> 0', params: { $bit: bit(record.slot) } };
+/**
+ * The member condition of a subscription's rows of table `tid`, on alias `r`: its bit, or the ephemeral membership table. An
+ * ephemeral subscription's rows are found FROM its membership list (1.5.31, ADR-0089): `r.pk IN (list)` makes SQLite read the list
+ * and look each row up by its key, where the `EXISTS` it replaced scanned every row of the table and probed the list per row - a
+ * site of 1,700 rows in a farm table of 120,000 cost 18.6 ms on a desktop and 700-830 ms on a mid-range Android phone, per query.
+ */
+export const EPHEMERAL_MEMBER_SQL = 'r.pk IN (SELECT e.pk FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = $mt)';
+
+function memberCondition(
+  record: { ephemeral: boolean; slot: number },
+  subscriptionKey: string,
+  tid: number,
+): { sql: string; params: { [name: string]: G9SqlValue | G9Long } } {
+  return record.ephemeral ? { sql: EPHEMERAL_MEMBER_SQL, params: { $sub: subscriptionKey, $mt: tid } } : { sql: '(r.subs & $bit) <> 0', params: { $bit: bit(record.slot) } };
 }
 
 /** Rows a fill writes per statement (the JSON of 2,000 keys and hashes is ~150 KB). */
@@ -306,7 +315,7 @@ export async function computeDigest(store: StoreInternals, subscriptionKey: stri
   const slice = createSlicer();
   const record = (await readSubscriptions(connection, subscriptionKey))[0];
   if (!record) return { tableId: table.tableId, computedColumns: computed, digests, counts };
-  const member = memberCondition(record, subscriptionKey);
+  const member = memberCondition(record, subscriptionKey, local.tid);
   if (computed.length === 0) {
     // ONE aggregate over the cached hashes (ADR-0083): the rows never cross the bridge and nothing is hashed twice.
     const fillStarted = Date.now();
@@ -413,7 +422,7 @@ export async function readLocalEntries(
   if (record && computed.length === 0) {
     // Only the mismatched buckets' rows, their hashes from the cache the digest just filled (ADR-0083); a row without a usable cache
     // entry is hashed here.
-    const member = memberCondition(record, subscriptionKey);
+    const member = memberCondition(record, subscriptionKey, local.tid);
     const rows = await connection.query(
       'SELECT r.pk, r.server_ver, r.dirty, r.bkt, (r.rh >> 32) & 4294967295, r.rh & 4294967295, (r.bkt IS NOT NULL AND r.rh_ver IS r.server_ver) ' +
         `FROM g9_rows r WHERE r.tid = $t AND r.deleted = 0 AND r.dirty <> 2 AND ${member.sql} ` +
@@ -457,9 +466,9 @@ async function readMemberEntries(connection: G9SqliteConnection, local: LocalTab
         connection,
         local,
         computed,
-        'r.deleted = 0 AND r.dirty <> 2 AND EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = r.tid AND e.pk = r.pk)',
+        'r.deleted = 0 AND r.dirty <> 2 AND ' + EPHEMERAL_MEMBER_SQL,
         true,
-        { $sub: subscriptionKey },
+        { $sub: subscriptionKey, $mt: local.tid },
       )
     : readEntries(connection, local, computed, 'r.deleted = 0 AND r.dirty <> 2 AND (r.subs & $bit) <> 0', true, { $bit: bit(record.slot) });
 }

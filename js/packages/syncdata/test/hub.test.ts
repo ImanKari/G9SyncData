@@ -96,6 +96,8 @@ describe('hub messages from the .NET server (golden)', () => {
     expect(bytesToHex(full.payload!)).toBe('010203faff');
     expect(full.continuation).toEqual({ partIndex: 1, afterKey: 'k', nextSequence: 4 });
     expect(full.reconcileSummary!.mismatched).toEqual([{ tableId: 3, buckets: [0, 255] }]);
+    // Where the server's part of a reconciliation went (1.5.31, ADR-0089).
+    expect([full.reconcileSummary!.startMs, full.reconcileSummary!.digestMs, full.reconcileSummary!.listingMs, full.reconcileSummary!.cachedTables]).toEqual([12, 18900, 431, 2]);
     expect(full.file).toEqual({
       fileId: '53c01b6fc8a629f20732c103c23758d0',
       index: 2,

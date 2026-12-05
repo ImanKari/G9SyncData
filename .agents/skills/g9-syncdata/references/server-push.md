@@ -118,6 +118,9 @@ One `REPEATABLE READ` transaction, so digests, listings and the returned snapsho
    without `HandOver = true` (an older client, an ephemeral subscription) is never handed over.
 4. The final item carries the snapshot and the mismatched buckets; the summary also carries `Differences` (per table: rows,
    estimated differing, mismatched buckets).
+   Since 1.5.31 (ADR-0089) it also says where the time went: `StartMs` (arrival to store start: authorisation, subscription,
+   pull slot), `DigestMs` (until every digest is known), `ListingMs` (the rest) and `CachedTables` (digests the cache brought
+   forward, not derived); event 21004 logs the same.
 5. **Heartbeats:** Reconcile and FetchRows are wrapped in `G9CStreamHeartbeats`: while the next item is not ready, a chunk
    with sequence -1 and no payload leaves every `StreamHeartbeatInterval` (15 s), so the device's idle watchdog fires only when
    the server is gone. Every client since 0.1 skips a chunk without a payload.

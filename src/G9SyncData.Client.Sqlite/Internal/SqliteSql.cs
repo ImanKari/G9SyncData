@@ -190,6 +190,13 @@ internal static class SqliteSql
         string.Join("; ", TriggerKinds.Select(kind => "DROP TRIGGER IF EXISTS " + TriggerName(table, kind))) + ";";
 
     /// <summary>
+    ///     The member condition of an ephemeral subscription's rows on alias <c>r</c> (1.5.31, ADR-0089): read FROM its membership list,
+    ///     each row looked up by key. The <c>EXISTS</c> it replaced scanned every row of the table and probed the list per row (a site
+    ///     of 1,700 rows in a farm table of 120,000: 700-830 ms a query on a mid-range Android phone). Binds <c>$sub</c> and <c>$tid</c>.
+    /// </summary>
+    public const string EphemeralMember = "r.pk IN (SELECT e.pk FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = $tid)";
+
+    /// <summary>
     ///     Every metadata table holding rows per table id (<c>tid</c>), besides <c>g9_tables</c> itself - the ONE list a retirement
     ///     (ADR-0088) clears. A test compares it with every <c>g9_</c> table that has a <c>tid</c> column, so a new one cannot be missed.
     /// </summary>

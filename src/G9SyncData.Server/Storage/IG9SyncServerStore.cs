@@ -375,6 +375,15 @@ public sealed class G9CStoreReconcileItem
 
     /// <summary>The request's <see cref="G9CStoreReconcileRequest.HandOver" /> answered true: no key was listed.</summary>
     public bool HandedOver { get; init; }
+
+    /// <summary>
+    ///     On the final item: milliseconds from the start of the reconciliation until every table's digest was known (connection,
+    ///     snapshot, scopes, digest cache proofs and digest queries), so a slow reconciliation says where its time went (1.5.31).
+    /// </summary>
+    public long DigestMilliseconds { get; init; }
+
+    /// <summary>On the final item: tables whose digest came from an entry of the digest cache proven exact (ADR-0024).</summary>
+    public int CachedTables { get; init; }
 }
 
 /// <summary>An effect recorded by a committed push and not yet delivered (ADR-0052).</summary>

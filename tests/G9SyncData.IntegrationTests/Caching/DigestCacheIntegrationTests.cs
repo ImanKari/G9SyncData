@@ -1,8 +1,12 @@
+using System.Runtime.CompilerServices;
 using G9SyncData.Client.Runs;
+using G9SyncData.Client.Transport;
 using G9SyncData.IntegrationTests.Infrastructure;
 using G9SyncData.IntegrationTests.Scopes;
 using G9SyncData.Server.Caching;
+using G9SyncData.Protocol;
 using G9SyncData.Server.Model;
+using G9SyncData.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using static G9SyncData.IntegrationTests.Infrastructure.TestSchema;
 
@@ -49,6 +53,68 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
         // Nothing changed: served from the cache again, and nothing moves.
         var result = await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });
         Assert.Equal(0L, result.Changes.Upserts + result.Changes.Deletes + result.Changes.MoveOuts);
+    }
+
+    [PostgresFact]
+    public async Task The_reconcile_summary_says_where_the_servers_time_went_and_how_many_digests_the_cache_answered()
+    {
+        // 1.5.31 (ADR-0089): a 20 s listing on a device could be the server's digests, its pull slots or the network; the summary says.
+        await using var harness = await CreateHarnessAsync();
+        var north = Guid.NewGuid();
+        await harness.InsertSiteAsync(north, "North");
+        await harness.InsertPotsAsync(north, 300);
+        var summaries = new List<G9DtReconcileSummary>();
+        await using var client = await harness.CreateClientAsync(transportFactory: () =>
+            new SummaryRecorder(new G9CInMemorySyncTransport(harness.Engine, harness.Notifier), summaries));
+        await client.Engine.SubscribeAsync("sites");
+        await client.Engine.SubscribeAsync("site-pots", SitePots(north));
+        await client.SyncOkAsync();
+
+        await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });   // derives both views
+        Assert.Equal(2, summaries.Count);
+        Assert.All(summaries, s => Assert.Equal(0, s.CachedTables));
+        await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });   // both from the cache
+        Assert.Equal(4, summaries.Count);
+        Assert.All(summaries.Skip(2), s => Assert.Equal(1, s.CachedTables));
+        Assert.All(summaries, s => Assert.True(s.StartMs >= 0 && s.DigestMs >= 0 && s.ListingMs >= 0));
+    }
+
+    /// <summary>Passes every call through and keeps each reconciliation's summary.</summary>
+    private sealed class SummaryRecorder(IG9SyncTransport inner, List<G9DtReconcileSummary> summaries) : IG9SyncTransport
+    {
+        public bool IsConnected => inner.IsConnected;
+
+        public event Action<G9DtChangesAvailable>? ChangesAvailable
+        {
+            add => inner.ChangesAvailable += value;
+            remove => inner.ChangesAvailable -= value;
+        }
+
+        public Task ConnectAsync(CancellationToken cancellationToken) => inner.ConnectAsync(cancellationToken);
+
+        public Task<G9DtHelloResult> HelloAsync(G9DtHelloRequest request, CancellationToken cancellationToken) => inner.HelloAsync(request, cancellationToken);
+
+        public Task<G9DtPushResult> PushAsync(G9DtPushRequest request, IAsyncEnumerable<G9DtSyncChunk> chunks, CancellationToken cancellationToken) =>
+            inner.PushAsync(request, chunks, cancellationToken);
+
+        public Task<G9DtPullPlan> PlanPullAsync(G9DtPullRequest request, CancellationToken cancellationToken) => inner.PlanPullAsync(request, cancellationToken);
+
+        public IAsyncEnumerable<G9DtSyncChunk> PullAsync(string token, G9DtPullContinuation? continuation, CancellationToken cancellationToken) =>
+            inner.PullAsync(token, continuation, cancellationToken);
+
+        public async IAsyncEnumerable<G9DtSyncChunk> ReconcileAsync(G9DtReconcileRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (var chunk in inner.ReconcileAsync(request, cancellationToken).WithCancellation(cancellationToken))
+            {
+                if (chunk.ReconcileSummary is { } summary) summaries.Add(summary);
+                yield return chunk;
+            }
+        }
+
+        public IAsyncEnumerable<G9DtSyncChunk> FetchRowsAsync(G9DtFetchRowsRequest request, CancellationToken cancellationToken) =>
+            inner.FetchRowsAsync(request, cancellationToken);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [PostgresFact]

@@ -104,7 +104,7 @@ class ScriptedServer implements G9SyncTransport {
         payload: null,
         rowCount: 0,
         isFinal: true,
-        reconcileSummary: { cursor: 'c1', definitionHash: 'd1', authHash: 'a1', mismatched: [], handOver: false, differences: [] },
+        reconcileSummary: { cursor: 'c1', definitionHash: 'd1', authHash: 'a1', mismatched: [], handOver: false, differences: [], startMs: 0, digestMs: 0, listingMs: 0, cachedTables: 0 },
       };
     })();
   }

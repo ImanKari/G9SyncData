@@ -81,7 +81,7 @@ await db.RunInTransactionAsync(conn =>
 | `g9_tables` | local name → server name, model hash, negotiated columns, `synced_columns` |
 | `g9_rows(tid, pk, …)` | one row per known row: `server_ver`, `local_seq`, `dirty` (0 clean, 1 upsert, 2 delete), `dirty_mask`, `hlc_ms`, `subs` (membership bits), `rejected`, `deleted`, `unconfirmed` (bits of subscriptions handed over to a snapshot, cleared by each delivered row, partial index `g9_rows_unconfirmed`; ADR-0083), `bkt`/`rh`/`rh_ver` (cached bucket×256+cell, row hash and the version it hashed - filled by the TypeScript store only; .NET streams native MD5) |
 | `g9_subscriptions` | key, name, params, slot, ephemeral, TTL, cursor, definition/auth hash, state, error, timestamps |
-| `g9_ephemeral_rows(sub_key, tid, pk)` | membership of ephemeral subscriptions (slot 63) |
+| `g9_ephemeral_rows(sub_key, tid, pk)` | membership of ephemeral subscriptions (slot 63); digests and reconcile reads find their rows FROM it (`pk IN (…)`, `SqliteSql.EphemeralMember`, ADR-0089), never by a per-row `EXISTS` over the table |
 | `g9_stage_runs`, `g9_stage` | staged pull plan, backfills, chunks with continuations |
 | `g9_rejections` | last rejection per row (code, message, SQLSTATE, constraint, column, details) |
 | `g9_merge_base(tid, pk, col, value, pushed, pushed_batch)`, `g9_{table}_mb` | the server value of a merge column at its first local edit, and the trigger that keeps it (ADR-0082, `server-merge.md`) |

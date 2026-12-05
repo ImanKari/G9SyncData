@@ -134,7 +134,8 @@ internal static class JsGoldenSamples
         Continuation = new G9DtPullContinuation { PartIndex = 1, AfterKey = "k", NextSequence = 4 },
         ReconcileSummary = new G9DtReconcileSummary
         {
-            Cursor = "c:44", DefinitionHash = "def1", AuthHash = "auth1", Mismatched = [new G9DtTableBuckets { TableId = 3, Buckets = [0, 255] }]
+            Cursor = "c:44", DefinitionHash = "def1", AuthHash = "auth1", Mismatched = [new G9DtTableBuckets { TableId = 3, Buckets = [0, 255] }],
+            StartMs = 12, DigestMs = 18_900, ListingMs = 431, CachedTables = 2
         },
         File = new G9DtFileSegment
         {

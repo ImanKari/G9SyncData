@@ -248,6 +248,22 @@ public sealed class G9DtReconcileSummary
 
     /// <summary>The server's estimate per table that differs (ADR-0083); empty from older servers.</summary>
     public List<G9DtTableDifference> Differences { get; set; } = [];
+
+    /// <summary>
+    ///     Milliseconds from the call's arrival until the server's store started: initialisation, the caller's authorisation, the
+    ///     subscription and the wait for a pull slot (ADR-0062). This and the three below say where the server's part of a slow
+    ///     reconciliation went (1.5.31, ADR-0089); all 0 from older servers.
+    /// </summary>
+    public long StartMs { get; set; }
+
+    /// <summary>Milliseconds the server spent until every table's digest was known (connection, snapshot, cache proofs, digest queries).</summary>
+    public long DigestMs { get; set; }
+
+    /// <summary>Milliseconds the server spent after the digests: listing the keys of the mismatched buckets and streaming them.</summary>
+    public long ListingMs { get; set; }
+
+    /// <summary>Tables whose digest the server's digest cache answered (ADR-0024); the others were read from the database.</summary>
+    public int CachedTables { get; set; }
 }
 
 public sealed class G9DtFetchRowsRequest

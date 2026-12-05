@@ -456,6 +456,17 @@ export interface G9DtReconcileSummary {
   handOver: boolean;
   /** The server's estimate per table that differs (ADR-0083); empty from older servers. */
   differences: G9DtTableDifference[];
+  /**
+   * Where the server's part went (1.5.31, ADR-0089), all 0 from older servers: from the call's arrival until its store started
+   * (authorisation, the subscription, the wait for a pull slot) ...
+   */
+  startMs: number;
+  /** ... until every table's digest was known (connection, snapshot, digest cache proofs, digest queries) ... */
+  digestMs: number;
+  /** ... and the key listing with its stream after that. */
+  listingMs: number;
+  /** Tables whose digest the server's digest cache answered (ADR-0024). */
+  cachedTables: number;
 }
 
 export interface G9DtFetchRowsRequest {

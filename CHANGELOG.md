@@ -2,6 +2,22 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.31
+
+- **A reconciliation says where its time went** (ADR-0089, LES-0099). A field report saw a reconcile listing take ~20 s with the
+  link "slow (no-answer)" and the same call again 0.3 s, and could not tell a lost request from a slow server. A lost packet is
+  re-sent by TCP and a dead connection is caught by the transport and the stream watchdog; what the device waits for is the first
+  page, which the server sends only after it has digested every table. The reconcile summary now carries `StartMs` (arrival until
+  the store started: authorisation, the subscription, the wait for a pull slot), `DigestMs` (until every table's digest was known),
+  `ListingMs` (the key listing and its stream) and `CachedTables` (digests the server's digest cache brought forward). The server
+  logs them in event 21004; the TypeScript engine appends them to its 20020 step line and the .NET engine logs event 20033, both
+  with "network and waiting" = the device's listing minus the server's total. 0 from older servers; older clients ignore them. No
+  per-request "no-answer" timeout was added: it would abort a server that is working (heartbeats every 15 s) and repeat its cost.
+- **A per-site (ephemeral) subscription's digest no longer scans the whole table on the device** (.NET and TypeScript). Its rows
+  are read from its membership list (`pk IN (SELECT pk FROM g9_ephemeral_rows ...)`) instead of an `EXISTS` probed for every row of
+  the table: 1,700 site rows in a 120,000-row table, 18.6 → 1.8 ms a query on a desktop - the statements a mid-range Android phone
+  logged at 700-830 ms, three of them per table per digest, and again in the reconcile's local read. No schema change.
+
 ## 1.5.30
 
 - **Retiring a table or subscription that left the model** (ADR-0088, LES-0098; `upgrade.md` "Removing a table"). Removing a table

@@ -215,3 +215,5 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
   subscriptions, hello, save — a field report). 20017 is retired. 20020 (TypeScript, 1.5.28) ends each reconciled table with
   `local read / compare / fetch / apply` ms and adds one line per subscription with every step's ms (digest, listing, local read,
   compare, fetch, apply); the store's 20124 (debug) says how many stale row hashes a digest filled and in how long (ADR-0086).
+  Since 1.5.31 it ends with the server's part and "network and waiting" (.NET: 20033); a long `slow (no-answer)` while Listing is
+  the wait for the first page, not a lost request (ADR-0089, LES-0099).

@@ -311,9 +311,9 @@ public sealed partial class G9CSqliteSyncStore
         var records = ReadSubscriptions(connection, null, subscriptionKey);
         if (records.Count == 0) return null;
         var record = records[0];
+        // An ephemeral subscription's rows are found FROM its membership list (ADR-0089); $tid is parameter 1 and $sub 2.
         var statement = new SqliteRowStatement(connection, record.Ephemeral
-            ? "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = ?1 AND r.deleted = 0 AND r.dirty <> 2 " +
-              "AND EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = ?2 AND e.tid = r.tid AND e.pk = r.pk)"
+            ? "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = $tid AND r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.EphemeralMember
             : "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = ?1 AND r.deleted = 0 AND r.dirty <> 2 AND (r.subs & ?2) <> 0");
         statement.BindInt64(1, local.Tid);
         if (record.Ephemeral) statement.BindText(2, subscriptionKey);
@@ -378,7 +378,7 @@ public sealed partial class G9CSqliteSyncStore
         var record = records[0];
         return record.Ephemeral
             ? ReadEntries(connection, local, computed,
-                "r.deleted = 0 AND r.dirty <> 2 AND EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = r.tid AND e.pk = r.pk)",
+                "r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.EphemeralMember,
                 member: true, ("$sub", subscriptionKey))
             : ReadEntries(connection, local, computed, "r.deleted = 0 AND r.dirty <> 2 AND (r.subs & $bit) <> 0", member: true, ("$bit", SqliteSql.Bit(record.Slot)));
     }

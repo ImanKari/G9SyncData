@@ -1718,7 +1718,8 @@ export class G9SyncEngine {
       'information',
       20020,
       `Reconciled ${subscription.key} in steps: digest ${timing.digestMs} ms, listing ${timing.listingMs} ms (${listed} keys), local read ${timing.localMs} ms ` +
-        `(${timing.localRows} rows), compare ${timing.compareMs} ms, fetch ${timing.fetchMs} ms, apply ${timing.applyMs} ms`,
+        `(${timing.localRows} rows), compare ${timing.compareMs} ms, fetch ${timing.fetchMs} ms, apply ${timing.applyMs} ms` +
+        serverPart(summary, tables.length, timing.listingMs),
     );
     await this._store.updateSubscription(
       subscription.key,
@@ -1772,6 +1773,19 @@ function messageOf(error: unknown): string {
 function historyOf(history: { [key: string]: number }, key: string, fallback: number): number {
   const value = history[key];
   return value !== undefined && value > 0 ? value : fallback;
+}
+
+/**
+ * The server's part of a reconciliation's listing (1.5.31, ADR-0089): what it spent before its store started, on the digests and on the
+ * listing, and the rest of the device's listing time - the network and the device. Nothing from a server older than 1.5.31.
+ */
+function serverPart(summary: G9DtReconcileSummary, tables: number, listingMs: number): string {
+  const server = summary.startMs + summary.digestMs + summary.listingMs;
+  if (server <= 0) return '';
+  return (
+    `; the server: start ${summary.startMs} ms, digests ${summary.digestMs} ms (${summary.cachedTables} of ${tables} tables from its digest cache), ` +
+    `listing ${summary.listingMs} ms; network and waiting ${Math.max(0, listingMs - server)} ms`
+  );
 }
 
 function needsReconcile(

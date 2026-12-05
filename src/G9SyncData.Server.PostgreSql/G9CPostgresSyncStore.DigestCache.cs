@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -47,10 +48,11 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>
     ///     Returns the view's entry exact at <paramref name="snapshot" /> (brought forward or derived), or null when the view cannot
-    ///     be cached. The entry is checked OUT: the caller checks it in after its transaction commits.
+    ///     be cached. The entry is checked OUT: the caller checks it in after its transaction commits. <paramref name="broughtForward" />
+    ///     counts the entries the cache answered (1.5.31: the reconcile summary's <c>CachedTables</c>).
     /// </summary>
     private async Task<G9CDigestCacheEntry?> GetExactDigestEntryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table,
-        G9CStoreReconcileRequest request, G9CStoreReconcileTable item, PgScope scope, string snapshot, CancellationToken ct)
+        G9CStoreReconcileRequest request, G9CStoreReconcileTable item, PgScope scope, string snapshot, StrongBox<int> broughtForward, CancellationToken ct)
     {
         var cache = DigestCache;
         if (cache is NoDigestCache) return null;
@@ -75,6 +77,7 @@ public sealed partial class G9CPostgresSyncStore
                 entry.ValidAt = snapshot;
                 entry.Order = SnapshotOrder(snapshot);
                 G9CDigestCacheMetrics.RecordIncremental(stopwatch.Elapsed);
+                broughtForward.Value++;
                 return entry;
             }
 

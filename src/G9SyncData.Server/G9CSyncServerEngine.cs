@@ -639,6 +639,7 @@ public sealed partial class G9CSyncServerEngine
     private async IAsyncEnumerable<G9DtSyncChunk> ReconcileCoreAsync(G9CSyncCaller caller, G9DtReconcileRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var arrived = Stopwatch.GetTimestamp();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         var auth = await _authProvider.ResolveAsync(caller, cancellationToken).ConfigureAwait(false);
         if (!G9CSubscriptionResolver.TryResolve(_model, request.Subscription, auth, out var resolved, out var failure))
@@ -647,6 +648,9 @@ public sealed partial class G9CSyncServerEngine
         }
 
         using var slot = await AdmitAsync(_pullSlots, "reconcile", cancellationToken).ConfigureAwait(false);
+        var started = Stopwatch.GetTimestamp();
+        // Before the store starts: initialisation, the caller's authorisation, the subscription and the wait for a pull slot.
+        var startMs = (long)Stopwatch.GetElapsedTime(arrived, started).TotalMilliseconds;
         var tables = new List<G9CStoreReconcileTable>();
         foreach (var digest in request.Tables)
         {
@@ -677,6 +681,8 @@ public sealed partial class G9CSyncServerEngine
 
         var sequence = 0;
         var mismatchedBuckets = 0;
+        long digestMs = 0, listingMs = 0;
+        var cachedTables = 0;
         await foreach (var item in _store.ReconcileAsync(new G9CStoreReconcileRequest
                            {
                                Subscription = resolved, Tables = tables, PageRows = Math.Max(_options.PageRows, 5000),
@@ -690,6 +696,10 @@ public sealed partial class G9CSyncServerEngine
             }
 
             mismatchedBuckets = item.Mismatched.Sum(m => m.Buckets.Count);
+            digestMs = item.DigestMilliseconds;
+            cachedTables = item.CachedTables;
+            // After the digests: the key listing and its stream (including the time the device took to read the pages).
+            listingMs = Math.Max(0, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds - digestMs);
             G9CSyncServerTelemetry.Reconciles.Add(1);
             G9CSyncServerTelemetry.MismatchedBuckets.Add(mismatchedBuckets);
             yield return new G9DtSyncChunk
@@ -704,12 +714,16 @@ public sealed partial class G9CSyncServerEngine
                     AuthHash = resolved.AuthHash,
                     Mismatched = item.Mismatched.ToList(),
                     HandOver = item.HandedOver,
-                    Differences = differences
+                    Differences = differences,
+                    StartMs = startMs,
+                    DigestMs = digestMs,
+                    ListingMs = listingMs,
+                    CachedTables = cachedTables
                 }
             };
         }
 
-        LogReconciled(_logger, resolved.Key, tables.Count, mismatchedBuckets);
+        LogReconciled(_logger, resolved.Key, tables.Count, mismatchedBuckets, startMs, digestMs, cachedTables, listingMs);
     }
 
     /// <summary>Whether a device's cursor is one the server would answer <see cref="G9ESubscriptionAction.ResyncRequired" /> for.</summary>
@@ -736,6 +750,7 @@ public sealed partial class G9CSyncServerEngine
     private async IAsyncEnumerable<G9DtSyncChunk> FetchRowsCoreAsync(G9CSyncCaller caller, G9DtFetchRowsRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var arrived = Stopwatch.GetTimestamp();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         var auth = await _authProvider.ResolveAsync(caller, cancellationToken).ConfigureAwait(false);
         if (!G9CSubscriptionResolver.TryResolve(_model, request.Subscription, auth, out var resolved, out var failure))
@@ -1347,8 +1362,9 @@ public sealed partial class G9CSyncServerEngine
     private static partial void LogPushed(ILogger logger, Guid clientId, long batchId, long bytes, int accepted, int rejected, int conflicts, bool alreadyApplied,
         string error, long elapsedMs, long authMs, long slotMs, long receiveMs, long applyMs, long postCommitMs);
 
-    [LoggerMessage(EventId = 21004, Level = LogLevel.Information, Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets")]
-    private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets);
+    [LoggerMessage(EventId = 21004, Level = LogLevel.Information,
+        Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets; start (authorisation, pull slot) {StartMs} ms, digests {DigestMs} ms ({Cached} from the digest cache), listing {ListingMs} ms")]
+    private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets, long startMs, long digestMs, int cached, long listingMs);
 
     [LoggerMessage(EventId = 21030, Level = LogLevel.Information,
         Message = "Reconcile of {Subscription} handed over to a snapshot pull: ~{Differing} of {Rows} rows differ in {Tables} table(s) (cursor needs a resync: {Resync})")]

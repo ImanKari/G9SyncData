@@ -87,6 +87,10 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   Released rows are disposed in SQL on TypeScript (`temp.g9_dispose`), row by row in-process on .NET - the same database
   (`test/libraryTriggers.test.ts` set vs walk). Both engines group memberships and move-outs up to 200,000 per transaction.
   The step-time lines of 20020 and the store's 20124 are TypeScript's (a phone's interpreter is where they matter).
+  **Where a reconciliation's time went (1.5.31, ADR-0089).** Both read the summary's `startMs`/`digestMs`/`listingMs`/
+  `cachedTables` (`hub.test.ts` = `JsGoldenSamples`); TypeScript appends them to its 20020 step line, .NET logs them as 20033 right
+  after the listing. Both find an ephemeral subscription's rows from `g9_ephemeral_rows` (`EPHEMERAL_MEMBER_SQL` =
+  `SqliteSql.EphemeralMember`; `test/ephemeralDigest.test.ts` = `EphemeralDigestTests`, digest, entries and the query plan).
   **Retiring outside the model (1.5.30, ADR-0088).** `store.retireOutsideModel({ apply, tables, dropLocalTables,
   removeUnknownSubscriptions })` = `RetireOutsideModelAsync(G9CSqliteRetirementOptions)`: the same checks, statements, order,
   outcomes (`G9ESqliteRetirementOutcome`) and events 20125-20128; `TID_TABLES` = `SqliteSql.TidTables`; `describeRetirement`
