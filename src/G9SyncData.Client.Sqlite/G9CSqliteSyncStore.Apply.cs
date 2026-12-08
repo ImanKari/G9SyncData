@@ -305,8 +305,13 @@ public sealed partial class G9CSqliteSyncStore
         return rows;
     }
 
+    public Task<G9CApplyReport> ApplyReconcileAsync(string subscriptionKey, G9DtNegotiatedTable table, IReadOnlyList<byte[]> fetchedFrames,
+        IReadOnlyList<string> addMembership, IReadOnlyList<string> moveOut, G9EMoveOutPolicy policy, CancellationToken cancellationToken) =>
+        ApplyReconcileAsync(subscriptionKey, table, fetchedFrames, addMembership, moveOut, policy, null, cancellationToken);
+
     public async Task<G9CApplyReport> ApplyReconcileAsync(string subscriptionKey, G9DtNegotiatedTable table, IReadOnlyList<byte[]> fetchedFrames,
-        IReadOnlyList<string> addMembership, IReadOnlyList<string> moveOut, G9EMoveOutPolicy policy, CancellationToken cancellationToken)
+        IReadOnlyList<string> addMembership, IReadOnlyList<string> moveOut, G9EMoveOutPolicy policy, IProgress<long>? rowsApplied,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(table);
         EnsureInitialized();
@@ -317,7 +322,7 @@ public sealed partial class G9CSqliteSyncStore
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var durability = DownloadDurability(connection);
             using var transaction = connection.BeginTransaction(deferred: false);
-            using var context = BeginApply(connection, transaction, dirtyAfterSequence: null, progress: null, backfills: []);
+            using var context = BeginApply(connection, transaction, dirtyAfterSequence: null, progress: rowsApplied, backfills: []);
             context.Policies[subscriptionKey] = policy;
 
             foreach (var frame in fetchedFrames) ApplyFrame(context, frame, subscriptionKey);

@@ -715,6 +715,8 @@ export interface G9SyncClientStore {
     moveOut: readonly string[],
     policy: G9EMoveOutPolicy,
     signal?: AbortSignal,
+    /** Rows applied so far inside the one transaction (1.5.33, ADR-0091); a store may ignore it. */
+    rowsApplied?: ((rows: number) => void) | null,
   ): Promise<G9ApplyReport>;
 
   getPendingSummary(signal?: AbortSignal): Promise<G9PendingSummary>;

@@ -1,7 +1,7 @@
 # Decisions ADR-0001 … ADR-0040
 
 Every decision as a rule with its reason. Read the row before changing what it covers; reversing one is a new ADR that
-supersedes it (a row in `decisions-2.md`), never a silent edit. The full records (context, alternatives, measurements) stay in
+supersedes it (a row in `decisions-3.md`), never a silent edit. The full records (context, alternatives, measurements) stay in
 Git history: the retired guides' chapter 10, before the skills. Ids `D-xx`,
 `Q-xx`, `A-xx` are the design's requirement ids (`design-ids.md`). Measurements quoted here: `performance*.md`.
 

@@ -2,6 +2,21 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.33
+
+- **A large reconciliation downloads when this device repairs slowly** (ADR-0091; .NET and TypeScript). A field reconcile repaired
+  145,542 rows key by key on a tablet in 11 minutes because no single table reached `ReconcileSnapshotThreshold` (100,000 per
+  table). The reconcile now compares every table of the subscription first and decides for the subscription: it hands it over to the
+  snapshot pull of the same run (every row marked unconfirmed, the snapshot confirms, the rest moved out - the server's hand-over
+  path; event 20036 with both predictions) when the TOTAL to fetch reaches the threshold, or - from 2,000 rows - when its predicted
+  repair (rows × this device's measured `ReconcileFetchPerKRow`, default 1,000 ms) costs more than downloading every row of the
+  subscription (rows × measured `DownloadPerKRow` + `ApplyPerKRow`). The repair cost is learned after every repair of 500+ rows.
+  `ReconcileSnapshotThreshold = 0` still means never (both rules off). A server can also hand over sooner on its own:
+  `G9CSyncServerOptions.ReconcileHandOverRows` (estimated differing rows; 0 = off, the default).
+- **The bar moves inside a reconcile group.** Applying reports rows applied every 1,000 inside the group's one transaction, not only
+  between groups of ~20,000. New overload `IG9SyncClientStore.ApplyReconcileAsync(…, IProgress<long>? rowsApplied, …)` (default
+  forwards to the old one); TypeScript `applyReconcile(…, signal, rowsApplied)`.
+
 ## 1.5.32
 
 - **Taking the server's copy of one refused row costs that row** (ADR-0090, LES-0102; .NET and TypeScript). `RevertRejectedAsync` /

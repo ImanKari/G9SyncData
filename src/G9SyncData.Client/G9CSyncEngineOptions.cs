@@ -46,9 +46,10 @@ public sealed class G9CSyncEngineOptions
     public int ReconcileApplyRows { get; set; } = 20_000;
 
     /// <summary>
-    ///     A reconciliation that would have to fetch at least this many rows of ONE table stops fetching: it applies the memberships and
-    ///     move-outs it found and clears the cursor, so the pull of the same run downloads the subscription as a staged, resumable
-    ///     snapshot instead (ADR-0066). 0 = never. Default 100,000.
+    ///     Repair or download (ADR-0066, ADR-0091): a reconciliation that would have to fetch at least this many rows - the subscription's
+    ///     TOTAL, every table - hands the subscription to the snapshot pull of the same run instead of fetching key by key; from 2,000 rows
+    ///     it also does when this device's measured repair cost (<c>ReconcileFetchPerKRow</c> in its phase statistics) exceeds downloading
+    ///     every row of the subscription (<c>DownloadPerKRow</c> + <c>ApplyPerKRow</c>). 0 = never (and no cost decision). Default 100,000.
     /// </summary>
     public int ReconcileSnapshotThreshold { get; set; } = 100_000;
 

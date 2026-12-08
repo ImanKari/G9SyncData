@@ -54,6 +54,9 @@ describe.skipIf(skip !== null)('a connection lost mid-reconcile (1.5.29)', () =>
         await engine.subscribe('site-pots', new G9SyncParameters().setGuid('SiteId', site));
         const first = await engine.sync();
         expect(first.error?.message ?? null).toBeNull();
+        // This test is about the REPAIR path: a device that measured cheap repairs (ADR-0091), or its fast first download would make
+        // a 15 % difference a download.
+        await store.recordPhaseStatistics({ ReconcileFetchPerKRow: 1 });
         const device = { engine, store, transport };
         devices.push(device);
         return device;

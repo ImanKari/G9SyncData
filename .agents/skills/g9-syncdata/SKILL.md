@@ -15,7 +15,7 @@ its server: `.agents/skills/g9-syncdata-host/SKILL.md`.
 |---|---|
 | Any change at all: the rules, done means, the boundary | `working.md` |
 | Understand the whole: packages, contracts, a run, the source map | `architecture.md` |
-| Change DTOs, hub names, cursors, tokens, the frame format | `protocol.md`, `protocol-frames.md`, then `decisions-2.md` |
+| Change DTOs, hub names, cursors, tokens, the frame format | `protocol.md`, `protocol-frames.md`, then `decisions-2.md`, `decisions-3.md` |
 | Change the server model, subscriptions, authorisation, conflicts | `server-model.md`, `server-efcore.md`, `server-options.md`; JSON/array merges: `server-merge.md` |
 | Change PostgreSQL capture, reads, scopes, push apply, reconcile | `server-postgresql.md`, `server-scopes.md`, `server-push.md` |
 | Change the client engine (runs, retries, reconcile, subscriptions) | `client-engine.md`, `progress.md` |
@@ -27,7 +27,7 @@ its server: `.agents/skills/g9-syncdata-host/SKILL.md`.
 | Measure, or quote a number | `performance.md`, `performance-server.md`, `performance-device.md` |
 | Build, pack, verify a package locally | `build.md` |
 | Release a version | `release.md` |
-| Why something is the way it is | `decisions.md`, `decisions-2.md`; ids `P-xx`/`D-xx`/`Q-xx`/`A-xx`: `design-ids.md` |
+| Why something is the way it is | `decisions.md`, `decisions-2.md`, `decisions-3.md`; ids `P-xx`/`D-xx`/`Q-xx`/`A-xx`: `design-ids.md` |
 | Something surprised you, or a code comment cites LES-xxxx | `lessons.md`, `lessons-2.md`, `lessons-3.md` |
 | Before promising a feature | `limitations.md` |
 
@@ -67,5 +67,5 @@ production consumer, by role, never by name (`working.md` "The boundary").
 ## Keep it true
 
 After every task: correct what turned out wrong, add what the next agent needs next to the rule it changes, delete what
-went stale, then `node scripts/skills.mjs`. A decision is a row in `decisions-2.md`, a surprise a row in `lessons-3.md`.
+went stale, then `node scripts/skills.mjs`. A decision is a row in `decisions-3.md`, a surprise a row in `lessons-3.md`.
 Every report ends with a `Knowledge:` line (`working.md`).

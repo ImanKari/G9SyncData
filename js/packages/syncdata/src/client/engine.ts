@@ -85,6 +85,12 @@ const STAT_PUSH_PER_K_ROW = 'PushPerKRow';
 const STAT_DOWNLOAD_PER_K_ROW = 'DownloadPerKRow';
 const STAT_APPLY_PER_K_ROW = 'ApplyPerKRow';
 const STAT_RECONCILE_PER_SUBSCRIPTION = 'ReconcilePerSubscription';
+/** What a repaired row costs on this device, fetch + apply (ADR-0091). */
+const STAT_RECONCILE_FETCH_PER_K_ROW = 'ReconcileFetchPerKRow';
+/** Rows a repair must fetch before its cost is learned. */
+const RECONCILE_COST_SAMPLE_ROWS = 500;
+/** Below this many rows to fetch a repair is always cheaper than a download (the server's `ReconcileHandOverMinRows`). */
+const RECONCILE_HANDOVER_FLOOR = 2000;
 
 interface QueuedRun {
   run: G9SyncRun;
@@ -810,6 +816,7 @@ export class G9SyncEngine {
                       ct,
                       atOnce,
                       report,
+                      history,
                     );
                     break;
                   } catch (exception) {
@@ -1594,6 +1601,19 @@ export class G9SyncEngine {
     return report;
   }
 
+  /**
+   * Repair or download (ADR-0091): 0 = never hand over; at `reconcileSnapshotThreshold` rows to fetch (the subscription's total) always;
+   * from 2,000 rows when the predicted repair (rows × learned `ReconcileFetchPerKRow`, default 1,000 ms) costs more than downloading every
+   * row of the subscription (rows × learned `DownloadPerKRow` + `ApplyPerKRow`, defaults 350 + 250 ms).
+   */
+  private _decideHandOver(totalFetch: number, subscriptionRows: number, history: { [key: string]: number }): { handOver: boolean; repairMs: number; downloadMs: number } {
+    const threshold = this._options.reconcileSnapshotThreshold;
+    if (threshold <= 0 || totalFetch === 0) return { handOver: false, repairMs: 0, downloadMs: 0 };
+    const repairMs = (totalFetch / 1000) * historyOf(history, STAT_RECONCILE_FETCH_PER_K_ROW, 1000);
+    const downloadMs = (subscriptionRows / 1000) * (historyOf(history, STAT_DOWNLOAD_PER_K_ROW, 350) + historyOf(history, STAT_APPLY_PER_K_ROW, 250));
+    return { handOver: totalFetch >= threshold || (totalFetch >= RECONCILE_HANDOVER_FLOOR && repairMs > downloadMs), repairMs, downloadMs };
+  }
+
   private async _reconcileSubscription(
     subscription: G9SyncSubscriptionRecord,
     definition: G9DtSubscriptionDefinition,
@@ -1604,6 +1624,8 @@ export class G9SyncEngine {
     handOverAtOnce = false,
     /** Where the applied rows are counted: one report across the attempts of a retried reconciliation (1.5.29). */
     into: G9ApplyReport = new G9ApplyReport(),
+    /** This device's learned phase costs (`g9_stats`): the repair-or-download decision (ADR-0091). */
+    history: { [key: string]: number } = {},
   ): Promise<G9ApplyReport> {
     const tables: G9DtNegotiatedTable[] = [];
     for (const name of definition.tables) {
@@ -1699,11 +1721,11 @@ export class G9SyncEngine {
     let handedToSnapshot = false;
     const fetchPerRequest = Math.max(1, Math.min(this._options.fetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : 2000));
     const mismatches = summary.mismatched.filter((m) => tables.some((t) => t.tableId === m.tableId));
-    for (let tableIndex = 0; tableIndex < mismatches.length; tableIndex++) {
-      const mismatch = mismatches[tableIndex] as G9DtTableBuckets;
+
+    // 1. Compare every table first (1.5.33, ADR-0091): whether to repair or to download is decided for the WHOLE subscription.
+    const plans: TablePlan[] = [];
+    for (const mismatch of mismatches) {
       const table = tables.find((t) => t.tableId === mismatch.tableId) as G9DtNegotiatedTable;
-      const tableStart = 0.25 + (0.75 * tableIndex) / mismatches.length;
-      const tableSpan = 0.75 / mismatches.length;
       const server = serverRows[table.tableId] ?? new Map<string, { version: number; hash: G9Long }>();
       const buckets = new Set<number>(mismatch.buckets);
       const serverKeys = new Set<string>();
@@ -1715,7 +1737,6 @@ export class G9SyncEngine {
       const localMs = lap();
       timing.localMs += localMs;
       timing.localRows += local.length;
-      const tableTiming = { localMs, compareMs: 0, fetchMs: 0, applyMs: 0 };
 
       // The work per BUCKET (ADR-0083): a group applies whole buckets, so a reconciliation interrupted after some groups finds those
       // buckets equal at its next digest and lists, compares and fetches only the rest.
@@ -1755,12 +1776,44 @@ export class G9SyncEngine {
         moveOutCount++;
       }
       const ordered = Array.from(work.keys()).sort((x, y) => x - y);
-      tableTiming.compareMs = lap();
-      timing.compareMs += tableTiming.compareMs;
+      const compareMs = lap();
+      timing.compareMs += compareMs;
+      plans.push({ mismatch, table, localByKey, localRows: local.length, work, ordered, fetchCount, adoptCount, moveOutCount, timing: { localMs, compareMs, fetchMs: 0, applyMs: 0 } });
+    }
 
-      // A difference this large is a download, not a repair (ADR-0066) - the client's own rule, for a server that does not decide it
-      // (ADR-0083 makes it the fallback).
-      if (this._options.reconcileSnapshotThreshold > 0 && fetchCount >= this._options.reconcileSnapshotThreshold) {
+    // 2. A difference this large is a download, not a repair (ADR-0066, ADR-0091): the TOTAL to fetch across the subscription's tables,
+    // against what this device measured - a repair's ms per row against a pull's (download + apply) for every row of the subscription.
+    let totalFetch = 0;
+    for (const plan of plans) totalFetch += plan.fetchCount;
+    let subscriptionRows = 0;
+    for (const digest of request.tables) for (const c of digest.counts) subscriptionRows += c;
+    const decision = this._decideHandOver(totalFetch, subscriptionRows, history);
+    if (decision.handOver && handOver) {
+      // The whole subscription waits for the snapshot of this run (the server's hand-over path, ADR-0083).
+      progress?.(G9EReconcileStep.HandedOver, totalFetch, subscriptionRows, null, 1);
+      const marked = await (this._store.markForSnapshot as NonNullable<typeof this._store.markForSnapshot>)(subscription.key, tables, ct);
+      this._log(
+        'information',
+        20036,
+        `Reconciling ${subscription.key} would fetch ${totalFetch} of its ${subscriptionRows} rows: a repair predicted at ${Math.round(decision.repairMs)} ms against ` +
+          `${Math.round(decision.downloadMs)} ms to download it; handed over to the snapshot pull of this run, ${marked} held rows wait for it to confirm them`,
+      );
+      await this._store.updateSubscription(subscription.key, { clearCursor: true, state: G9ESubscriptionState.Active, clearError: true, reconciled: true }, ct);
+      return report;
+    }
+
+    const repairStarted = Date.now();
+    let repairedRows = 0;
+    for (let tableIndex = 0; tableIndex < plans.length; tableIndex++) {
+      const plan = plans[tableIndex] as TablePlan;
+      const { table, work, ordered, fetchCount, localByKey } = plan;
+      const tableStart = 0.25 + (0.75 * tableIndex) / plans.length;
+      const tableSpan = 0.75 / plans.length;
+      const tableTiming = plan.timing;
+
+      // A store that cannot be handed over (or an ephemeral subscription): memberships and move-outs here, the rows to a snapshot by
+      // clearing the cursor (the pre-1.5.25 path).
+      if (decision.handOver && fetchCount > 0) {
         const adopt: string[] = [];
         const moveOut: string[] = [];
         for (const bucket of ordered) {
@@ -1818,7 +1871,14 @@ export class G9SyncEngine {
         progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
         tableTiming.fetchMs += Date.now() - started;
         started = Date.now();
-        report.merge(await this._store.applyReconcile(subscription.key, table, frames, group.adopt, moveOut, definition.moveOutPolicy, ct));
+        // Rows applied inside the group's one transaction (1.5.33, ADR-0091): a 20,000-row group no longer holds the bar still.
+        const groupStart = counts.applied;
+        const groupTotal = group.fetch.length;
+        const inGroup = (rows: number): void => {
+          const done = groupStart + Math.min(rows, groupTotal);
+          progress?.(G9EReconcileStep.Applying, done, fetchCount, table.name, fraction(counts.fetched + done));
+        };
+        report.merge(await this._store.applyReconcile(subscription.key, table, frames, group.adopt, moveOut, definition.moveOutPolicy, ct, inGroup));
         tableTiming.applyMs += Date.now() - started;
         counts.applied += group.fetch.length;
         progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
@@ -1833,15 +1893,20 @@ export class G9SyncEngine {
         pending = { fetch: [], adopt: [], moveOut: [] };
       }
       if (pending.fetch.length + pending.adopt.length + pending.moveOut.length > 0) await repair(pending);
+      repairedRows += fetchCount;
       this._log(
         'information',
         20020,
-        `Reconciled ${subscription.key} / ${table.name}: ${mismatch.buckets.length} buckets differed, fetched ${fetchCount}, adopted ${adoptCount}, moved out ${moveOutCount}; ` +
-          `local read ${tableTiming.localMs} ms (${local.length} rows), compare ${tableTiming.compareMs} ms, fetch ${tableTiming.fetchMs} ms, apply ${tableTiming.applyMs} ms`,
+        `Reconciled ${subscription.key} / ${table.name}: ${plan.mismatch.buckets.length} buckets differed, fetched ${fetchCount}, adopted ${plan.adoptCount}, moved out ${plan.moveOutCount}; ` +
+          `local read ${tableTiming.localMs} ms (${plan.localRows} rows), compare ${tableTiming.compareMs} ms, fetch ${tableTiming.fetchMs} ms, apply ${tableTiming.applyMs} ms`,
       );
       timing.fetchMs += tableTiming.fetchMs;
       timing.applyMs += tableTiming.applyMs;
       lap();
+    }
+    // What a repaired row costs on this device (ADR-0091): fetch + apply, learned like the other phases.
+    if (repairedRows >= RECONCILE_COST_SAMPLE_ROWS) {
+      await this._store.recordPhaseStatistics({ [STAT_RECONCILE_FETCH_PER_K_ROW]: (Date.now() - repairStarted) / (repairedRows / 1000) });
     }
 
     this._log(
@@ -1876,6 +1941,20 @@ export class G9SyncEngine {
 type ReconcileProgress = (step: G9EReconcileStep, done: number, total: number, table: string | null, fraction: number) => void;
 
 /** One bucket's repair work (ADR-0083). */
+/** One mismatched table of a reconciliation, compared and waiting for the repair-or-download decision (ADR-0091). */
+interface TablePlan {
+  mismatch: G9DtTableBuckets;
+  table: G9DtNegotiatedTable;
+  localByKey: Map<string, G9LocalRowEntry>;
+  localRows: number;
+  work: Map<number, BucketWork>;
+  ordered: number[];
+  fetchCount: number;
+  adoptCount: number;
+  moveOutCount: number;
+  timing: { localMs: number; compareMs: number; fetchMs: number; applyMs: number };
+}
+
 interface BucketWork {
   fetch: string[];
   adopt: string[];

@@ -148,8 +148,9 @@ throws for any other direction.
 4. **Repair:** per mismatched bucket the client compares: rows missing or different locally are **fetched**; rows present and
    equal gain **membership**; member rows the server no longer lists are **moved out**. Work is grouped by WHOLE buckets in bucket
    order (`ReconcileApplyRows`), one FetchRows per `FetchKeysPerRequest` keys (capped at Hello's `MaxFetchKeys`); each group
-   applies in its own transaction, so a run cut short keeps the repaired buckets and the next digest skips them. Past
-   `ReconcileSnapshotThreshold` rows the client still hands over itself (the fallback for an older server).
+   applies in its own transaction (Applying reports every 1,000 rows inside it), so a cut run keeps the repaired buckets. **The client
+   decides too** after comparing EVERY table (ADR-0091): at `ReconcileSnapshotThreshold` total rows, or from 2,000 when they cost more
+   by its learned `ReconcileFetchPerKRow` than the whole subscription by `DownloadPerKRow` + `ApplyPerKRow`, it hands over (20036).
 5. Progress reports `ReconcileStep` (Digesting, Listing, Fetching, Applying, HandedOver) with real row counts (`progress.md`).
 
 ## Subscriptions on the device
@@ -171,8 +172,7 @@ include those tables, debounced by `ChangesDebounce`. A poke is only a hint; cur
 | `AppVersion` | null (sent at Hello; connect gates may refuse) |
 | `PushBatchRows` | 2000 |
 | `MaxRetries` / `RetryBaseDelay` | 5 / 1 s |
-| `PullOnChangesAvailable` / `ChangesDebounce` | true / 2 s |
-| `ProgressMaxHz` | 10 |
+| `PullOnChangesAvailable` / `ChangesDebounce` / `ProgressMaxHz` | true / 2 s / 10 |
 | `FetchKeysPerRequest` | 10,000, capped at the server's Hello `MaxFetchKeys` (2,000 for a server older than 1.5.25) |
 | `MaxFrameVersion` | 2 — the G9RowBatch layout asked for (ADR-0040); 1 = row-wise frames |
 | `StagedPullMaxAge` | 90 min (tokens live 2 h) |
@@ -190,7 +190,7 @@ keep-screen-on, held **only during a run** (plan D-11). `IsNetworkAvailable = fa
 |---|---|---|
 | `FailOnTypeMismatch` | false | fail the run with `G9S-MODEL-TYPE-MISMATCH` when the server dropped a column for its type (ADR-0061). Turn on in Debug builds |
 | `ReconcileApplyRows` | 20,000 | a reconcile fetches and applies in groups of this size (ADR-0066); memberships and move-outs fetch nothing and ride one group up to 200,000 (ADR-0086) |
-| `ReconcileSnapshotThreshold` | 100,000 | the client-side fallback: a difference this large hands over to a snapshot pull; 0 = never (ADR-0066). The server decides first (ADR-0083) |
+| `ReconcileSnapshotThreshold` | 100,000 | the subscription's total rows to fetch that always hand over to a snapshot pull, and the switch of the measured-cost decision (step 4); 0 = never (ADR-0066, ADR-0091). The server decides first (ADR-0083) |
 | `StagedPullsMaxBytes` | 64 MiB | total size of kept stages before the oldest are pruned (ADR-0060) |
 | `MaxDecodedFrameBytes` | 64 MiB | decode budget per frame, on the pull and the reconcile path |
 

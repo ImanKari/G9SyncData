@@ -27,7 +27,8 @@ Phases in order: `Queued, Connecting, Pushing, Reconciling, Planning, Downloadin
 3. Inside a phase, real counts drive the fraction (rows pushed, bytes downloaded, rows applied). In `Reconciling`,
    `ReportReconcile(step, done, total, fraction, table, subscription)`: `Digesting` tables digested / tables, `Listing` keys listed
    (no total), `Fetching` / `Applying` rows of `Table` / rows to fetch, `HandedOver` estimated differing / rows (the pull follows).
-   The fraction is (subscription index + its share) / subscriptions to reconcile. `ReconcileStep` is `None` outside the phase.
+   `Applying` moves inside a group's one transaction (every 1,000 rows, 1.5.33). The fraction is (subscription index + its share) /
+   subscriptions to reconcile. `ReconcileStep` is `None` outside the phase.
    In `Applying` after a hand-over, `ReserveApplyTail(0.1)` keeps the last 10 % of the span for moving out: rows fill 0-90 %,
    `ReportApplyStep(MovingOut, done, total, table)` fills the rest with its own counts (also a large MoveOut section, 1,000+
    keys); a rows report afterwards restores the phase's row total. The exact sweep count is known only when it starts.

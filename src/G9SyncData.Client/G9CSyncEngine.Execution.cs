@@ -224,7 +224,7 @@ public sealed partial class G9CSyncEngine
                                         {
                                             if (step == G9EReconcileStep.HandedOver) handedOver = true;
                                             tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / slots, table, subscription.Key);
-                                        }, ct, atOnce, report).ConfigureAwait(false);
+                                        }, ct, atOnce, report, history).ConfigureAwait(false);
                                     break;
                                 }
                                 catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception) && failures < _options.MaxRetries)

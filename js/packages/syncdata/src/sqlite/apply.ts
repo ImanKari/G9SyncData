@@ -810,6 +810,7 @@ export async function applyReconcile(
   moveOutKeys: readonly string[],
   policy: G9EMoveOutPolicy,
   signal?: AbortSignal,
+  rowsApplied?: ((rows: number) => void) | null,
 ): Promise<G9ApplyReport> {
   store.ensureInitialized();
   const local = findByServerName(store, table.name);
@@ -819,7 +820,9 @@ export async function applyReconcile(
     const restore = await downloadDurability(store, connection);
     try {
       return await connection.transaction('immediate', async () => {
-        const context = await beginApply(store, connection, { backfills: [], signal });
+        // Rows applied so far, every 1,000 (1.5.33, ADR-0091): a reconcile group is one transaction of up to ~20,000 rows.
+        const progress: G9ApplyProgress | null = rowsApplied ? (rows: number) => rowsApplied(rows) : null;
+        const context = await beginApply(store, connection, { backfills: [], signal, progress });
         context.policies.set(subscriptionKey, policy);
         for (const frame of fetchedFrames) await applyFrame(store, context, frame, subscriptionKey);
         const subscription = context.subscriptions.get(subscriptionKey);

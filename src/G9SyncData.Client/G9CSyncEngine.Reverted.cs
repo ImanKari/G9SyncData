@@ -17,7 +17,7 @@ public sealed partial class G9CSyncEngine
 {
     /// <summary>
     ///     Fetches the reverted rows, each through the first persistent subscription holding it that this run did not reconcile and that
-    ///     is neither waiting for a reconcile nor failed. They come back through <see cref="IG9SyncClientStore.ApplyReconcileAsync" />
+    ///     is neither waiting for a reconcile nor failed. They come back through <c>IG9SyncClientStore.ApplyReconcileAsync</c>
     ///     with their real version; a key the server no longer returns left that subscription and is moved out of it. A row with no such
     ///     holder waits for a later run; a failure that is not transient is logged and the rows are tried again by the next run (not a
     ///     subscription problem: a problem would keep the subscription out of this run's pull).

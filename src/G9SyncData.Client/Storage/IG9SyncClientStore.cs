@@ -146,6 +146,15 @@ public interface IG9SyncClientStore : IAsyncDisposable
         IReadOnlyList<string> addMembership, IReadOnlyList<string> moveOut, G9EMoveOutPolicy policy, CancellationToken cancellationToken);
 
     /// <summary>
+    ///     <see cref="ApplyReconcileAsync(string, G9DtNegotiatedTable, IReadOnlyList{byte[]}, IReadOnlyList{string}, IReadOnlyList{string}, G9EMoveOutPolicy, CancellationToken)" />
+    ///     reporting the rows applied so far inside its one transaction (1.5.33, ADR-0091). A store without it reports nothing until it ends.
+    /// </summary>
+    Task<G9CApplyReport> ApplyReconcileAsync(string subscriptionKey, G9DtNegotiatedTable table, IReadOnlyList<byte[]> fetchedFrames,
+        IReadOnlyList<string> addMembership, IReadOnlyList<string> moveOut, G9EMoveOutPolicy policy, IProgress<long>? rowsApplied,
+        CancellationToken cancellationToken) =>
+        ApplyReconcileAsync(subscriptionKey, table, fetchedFrames, addMembership, moveOut, policy, cancellationToken);
+
+    /// <summary>
     ///     Whether this store can take a reconciliation the server hands over to a snapshot (ADR-0083): it implements
     ///     <see cref="MarkForSnapshotAsync" /> and moves out, after a staged pull from no cursor, the rows that pull did not confirm. A store
     ///     that cannot is never handed over; the server lists keys as before.

@@ -311,7 +311,12 @@ export interface G9SyncEngineOptions {
   fetchKeysPerRequest?: number;
   /** Rows a reconciliation fetches before it applies them (ADR-0066). */
   reconcileApplyRows?: number;
-  /** A reconciliation that would fetch at least this many rows of one table hands them to a staged snapshot (ADR-0066). 0 = never. */
+  /**
+   * Repair or download (ADR-0066, ADR-0091): a reconciliation that would fetch at least this many rows - the subscription's TOTAL, every
+   * table - hands the subscription to the snapshot pull of the run; from 2,000 rows it also does when the device's measured repair cost
+   * (`ReconcileFetchPerKRow`) exceeds downloading every row of the subscription (`DownloadPerKRow` + `ApplyPerKRow`). 0 = never (and no
+   * cost decision). Default 100,000.
+   */
   reconcileSnapshotThreshold?: number;
   /**
    * When the server's epoch differs from the one the device last saw (its rows came from another database, or the database was

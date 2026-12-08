@@ -726,8 +726,9 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     moveOut: readonly string[],
     policy: G9EMoveOutPolicy,
     signal?: AbortSignal,
+    rowsApplied?: ((rows: number) => void) | null,
   ): Promise<G9ApplyReport> {
-    return apply.applyReconcile(this, subscriptionKey, table, fetchedFrames, addMembership, moveOut, policy, signal);
+    return apply.applyReconcile(this, subscriptionKey, table, fetchedFrames, addMembership, moveOut, policy, signal, rowsApplied);
   }
 
   // ================================================================ queries and maintenance

@@ -21,7 +21,7 @@ public sealed partial class G9CSyncEngine
 
     private async Task<G9CApplyReport> ReconcileSubscriptionAsync(G9CSyncSubscriptionRecord subscription, G9DtSubscriptionDefinition definition,
         IReadOnlyList<G9DtNegotiatedTable> negotiated, int serverMaxFetchKeys, ReconcileProgress? progress, CancellationToken ct, bool handOverAtOnce = false,
-        G9CApplyReport? into = null)
+        G9CApplyReport? into = null, IReadOnlyDictionary<string, double>? history = null)
     {
         // One report across the attempts of a retried reconciliation (1.5.29): the groups an interrupted attempt committed are applied rows too.
         into ??= new G9CApplyReport();
@@ -116,48 +116,44 @@ public sealed partial class G9CSyncEngine
         var handedToSnapshot = false;
         var fetchPerRequest = FetchKeysPerRequest(serverMaxFetchKeys);
         var mismatches = summary.Mismatched.Where(m => tables.Any(t => t.TableId == m.TableId)).ToList();
-        for (var tableIndex = 0; tableIndex < mismatches.Count; tableIndex++)
+
+        // 1. Compare every table first (1.5.33, ADR-0091): whether to repair or to download is decided for the WHOLE subscription.
+        var plans = new List<TablePlan>(mismatches.Count);
+        foreach (var mismatch in mismatches)
         {
-            var mismatch = mismatches[tableIndex];
             var table = tables.First(t => t.TableId == mismatch.TableId);
-            var tableStart = 0.25 + 0.75 * tableIndex / mismatches.Count;
-            var tableSpan = 0.75 / mismatches.Count;
             var server = serverRows.GetValueOrDefault(table.TableId) ?? new Dictionary<string, (long Version, long Hash)>(StringComparer.Ordinal);
             var buckets = mismatch.Buckets.ToHashSet();
             var local = await _store.ReadLocalEntriesAsync(subscription.Key, table, buckets, server.Keys, ct).ConfigureAwait(false);
-            var localByKey = new Dictionary<string, G9CLocalRowEntry>(StringComparer.Ordinal);
-            foreach (var entry in local) localByKey[entry.Key] = entry;
+            var plan = new TablePlan(mismatch, table);
+            foreach (var entry in local) plan.LocalByKey[entry.Key] = entry;
 
             // The work per BUCKET (ADR-0083): a group applies whole buckets, so a reconciliation interrupted after some groups finds those
             // buckets equal at its next digest and lists, compares and fetches only the rest.
-            var work = new SortedDictionary<int, BucketWork>();
-            BucketWork At(int bucket) => work.TryGetValue(bucket, out var w) ? w : work[bucket] = new BucketWork();
-            var fetchCount = 0;
-            var adoptCount = 0;
-            var moveOutCount = 0;
+            BucketWork At(int bucket) => plan.Work.TryGetValue(bucket, out var w) ? w : plan.Work[bucket] = new BucketWork();
             foreach (var (key, (_, hash)) in server)
             {
-                if (!localByKey.TryGetValue(key, out var entry))
+                if (!plan.LocalByKey.TryGetValue(key, out var entry))
                 {
                     At(G9CSyncDigest.GetBucket(key)).Fetch.Add(key);
-                    fetchCount++;
+                    plan.FetchCount++;
                 }
                 else if (entry.Dirty)
                 {
                     // A pending local change is never overwritten here; a row visible again still gets its membership back.
                     if (entry.Member) continue;
                     At(entry.Bucket).Adopt.Add(key);
-                    adoptCount++;
+                    plan.AdoptCount++;
                 }
                 else if (entry.Hash != hash)
                 {
                     At(entry.Bucket).Fetch.Add(key);
-                    fetchCount++;
+                    plan.FetchCount++;
                 }
                 else if (!entry.Member)
                 {
                     At(entry.Bucket).Adopt.Add(key);
-                    adoptCount++;
+                    plan.AdoptCount++;
                 }
             }
 
@@ -167,13 +163,46 @@ public sealed partial class G9CSyncEngine
                 // so the app stops showing them and the user's change survives - ADR-0026).
                 if (!entry.Member || !buckets.Contains(entry.Bucket) || server.ContainsKey(entry.Key)) continue;
                 At(entry.Bucket).MoveOut.Add(entry.Key);
-                moveOutCount++;
+                plan.MoveOutCount++;
             }
 
-            // A difference this large is a download, not a repair (ADR-0066) - the client's own rule, for a server that does not decide it
-            // (ADR-0083 makes it the fallback). What only a reconcile can do - memberships and move-outs - is done here, and the rows are
-            // left to a snapshot by clearing the cursor. Rows that are already right cost that snapshot nothing but the bytes.
-            if (_options.ReconcileSnapshotThreshold > 0 && fetchCount >= _options.ReconcileSnapshotThreshold)
+            plans.Add(plan);
+        }
+
+        // 2. A difference this large is a download, not a repair (ADR-0066, ADR-0091): the TOTAL to fetch across the subscription's tables,
+        // against what this device measured - a repair's ms per row against a pull's (download + apply) for every row of the subscription.
+        var totalFetch = plans.Sum(p => (long)p.FetchCount);
+        var subscriptionRows = request.Tables.Sum(d => d.Counts.Sum(c => (long)c));
+        var decision = DecideHandOver(totalFetch, subscriptionRows, history);
+        if (decision.HandOver && request.HandOver)
+        {
+            // The whole subscription waits for the snapshot of this run (the server's hand-over path, ADR-0083): every member row is
+            // marked unconfirmed, the snapshot confirms what it delivers, the rest is moved out after it.
+            progress?.Invoke(G9EReconcileStep.HandedOver, totalFetch, subscriptionRows, null, 1);
+            var marked = await _store.MarkForSnapshotAsync(subscription.Key, tables, ct).ConfigureAwait(false);
+            LogClientHandedOver(_logger, subscription.Key, totalFetch, subscriptionRows, (long)decision.RepairMs, (long)decision.DownloadMs, marked);
+            await _store.UpdateSubscriptionAsync(subscription.Key, new G9CSubscriptionUpdate
+            {
+                ClearCursor = true, State = G9ESubscriptionState.Active, ClearError = true, Reconciled = true
+            }, ct).ConfigureAwait(false);
+            return report;
+        }
+
+        var repairWatch = System.Diagnostics.Stopwatch.StartNew();
+        long repairedRows = 0;
+        for (var tableIndex = 0; tableIndex < plans.Count; tableIndex++)
+        {
+            var plan = plans[tableIndex];
+            var table = plan.Table;
+            var work = plan.Work;
+            var fetchCount = plan.FetchCount;
+            var localByKey = plan.LocalByKey;
+            var tableStart = 0.25 + 0.75 * tableIndex / plans.Count;
+            var tableSpan = 0.75 / plans.Count;
+
+            // A store that cannot be handed over (or an ephemeral subscription): what only a reconcile can do - memberships and
+            // move-outs - is done here, and the rows are left to a snapshot by clearing the cursor (the pre-1.5.25 path).
+            if (decision.HandOver && fetchCount > 0)
             {
                 var released = await _store.ApplyReconcileAsync(subscription.Key, table, [],
                         work.Values.SelectMany(w => w.Adopt).ToList(), work.Values.SelectMany(w => w.MoveOut).ToList(), definition.MoveOutPolicy, ct)
@@ -208,7 +237,17 @@ public sealed partial class G9CSyncEngine
                     progress, tableStart, tableSpan, ct).ConfigureAwait(false);
             }
 
-            LogReconciledTable(_logger, subscription.Key, table.Name, mismatch.Buckets.Count, fetchCount, adoptCount, moveOutCount);
+            repairedRows += fetchCount;
+            LogReconciledTable(_logger, subscription.Key, table.Name, plan.Mismatch.Buckets.Count, fetchCount, plan.AdoptCount, plan.MoveOutCount);
+        }
+
+        // What a repaired row costs on this device (ADR-0091): fetch + apply, learned like the other phases.
+        if (repairedRows >= ReconcileCostSampleRows)
+        {
+            await _store.RecordPhaseStatisticsAsync(new Dictionary<string, double>
+            {
+                [StatReconcileFetchPerKRow] = repairWatch.Elapsed.TotalMilliseconds / (repairedRows / 1000d)
+            }, CancellationToken.None).ConfigureAwait(false);
         }
 
         await _store.UpdateSubscriptionAsync(subscription.Key, handedToSnapshot
@@ -272,7 +311,13 @@ public sealed partial class G9CSyncEngine
         moveOut.AddRange(group.MoveOut);
         fetched += group.Fetch.Count;
         progress?.Invoke(G9EReconcileStep.Applying, applied, fetchTotal, table.Name, Fraction(fetched + applied));
-        report.Merge(await _store.ApplyReconcileAsync(subscription.Key, table, frames, group.Adopt, moveOut, definition.MoveOutPolicy, ct).ConfigureAwait(false));
+        // Rows applied inside the group's one transaction (1.5.33, ADR-0091): a 20,000-row group no longer holds the bar still.
+        var groupStart = applied;
+        var groupTotal = group.Fetch.Count;
+        report.Merge(await _store.ApplyReconcileAsync(subscription.Key, table, frames, group.Adopt, moveOut, definition.MoveOutPolicy,
+            new G9CInlineProgress<long>(rows =>
+                progress?.Invoke(G9EReconcileStep.Applying, groupStart + Math.Min(rows, groupTotal), fetchTotal, table.Name,
+                    Fraction(fetched + groupStart + Math.Min(rows, groupTotal)))), ct).ConfigureAwait(false));
         applied += group.Fetch.Count;
         progress?.Invoke(G9EReconcileStep.Applying, applied, fetchTotal, table.Name, Fraction(fetched + applied));
         return (fetched, applied);
@@ -281,6 +326,42 @@ public sealed partial class G9CSyncEngine
     /// <summary>Keys per FetchRows request: the option, within what the server announced (an older server announces nothing: 2,000).</summary>
     private int FetchKeysPerRequest(int serverMaxFetchKeys) =>
         Math.Max(1, Math.Min(_options.FetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : 2000));
+
+    /// <summary>Rows a repair must fetch before its cost is learned (<c>ReconcileFetchPerKRow</c>).</summary>
+    private const long ReconcileCostSampleRows = 500;
+
+    /// <summary>Below this many rows to fetch a repair is always cheaper than a download (the server's <c>ReconcileHandOverMinRows</c>).</summary>
+    private const long ReconcileHandOverFloor = 2_000;
+
+    private const string StatReconcileFetchPerKRow = "ReconcileFetchPerKRow";
+
+    /// <summary>
+    ///     Repair or download (ADR-0091): 0 = never hand over; at <see cref="G9CSyncEngineOptions.ReconcileSnapshotThreshold" /> rows to
+    ///     fetch (the subscription's total) always; from 2,000 rows when the predicted repair (rows × learned <c>ReconcileFetchPerKRow</c>,
+    ///     default 1,000 ms) costs more than downloading every row of the subscription (rows × learned <c>DownloadPerKRow</c> +
+    ///     <c>ApplyPerKRow</c>, defaults 350 + 250 ms).
+    /// </summary>
+    private (bool HandOver, double RepairMs, double DownloadMs) DecideHandOver(long totalFetch, long subscriptionRows, IReadOnlyDictionary<string, double>? history)
+    {
+        var threshold = _options.ReconcileSnapshotThreshold;
+        if (threshold <= 0 || totalFetch == 0) return (false, 0, 0);
+        history ??= new Dictionary<string, double>();
+        var repairMs = totalFetch / 1000d * History(history, StatReconcileFetchPerKRow, 1000);
+        var downloadMs = subscriptionRows / 1000d * (History(history, StatDownloadPerKRow, 350) + History(history, StatApplyPerKRow, 250));
+        var handOver = totalFetch >= threshold || (totalFetch >= ReconcileHandOverFloor && repairMs > downloadMs);
+        return (handOver, repairMs, downloadMs);
+    }
+
+    private sealed class TablePlan(G9DtTableBuckets mismatch, G9DtNegotiatedTable table)
+    {
+        public G9DtTableBuckets Mismatch { get; } = mismatch;
+        public G9DtNegotiatedTable Table { get; } = table;
+        public Dictionary<string, G9CLocalRowEntry> LocalByKey { get; } = new(StringComparer.Ordinal);
+        public SortedDictionary<int, BucketWork> Work { get; } = new();
+        public int FetchCount { get; set; }
+        public int AdoptCount { get; set; }
+        public int MoveOutCount { get; set; }
+    }
 
     private sealed class BucketWork
     {
@@ -307,6 +388,10 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20028, Level = LogLevel.Information,
         Message = "The server's epoch changed: {Subscription} handed over to a snapshot pull without a digest; {Marked} held rows wait for the snapshot to confirm them (marked in {Ms} ms)")]
     private static partial void LogHandedOverOnNewEpoch(ILogger logger, string subscription, long marked, long ms);
+
+    [LoggerMessage(EventId = 20036, Level = LogLevel.Information,
+        Message = "Reconciling {Subscription} would fetch {Rows} of its {SubscriptionRows} rows: a repair predicted at {RepairMs} ms against {DownloadMs} ms to download it; handed over to the snapshot pull of this run, {Marked} held rows wait for it to confirm them")]
+    private static partial void LogClientHandedOver(ILogger logger, string subscription, long rows, long subscriptionRows, long repairMs, long downloadMs, long marked);
 
     [LoggerMessage(EventId = 20033, Level = LogLevel.Information,
         Message = "Reconcile of {Subscription}: digest {DigestMs} ms, listing {ListingMs} ms ({Listed} keys); the server: start {StartMs} ms, digests {ServerDigestMs} ms " +

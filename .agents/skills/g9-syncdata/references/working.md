@@ -24,7 +24,7 @@ shortcut disagree, the rule wins.
 2. A test that fails without the change, on each side it touched (`testing.md`); the suites of what changed and its side
    effects are green — the full matrix only for releases and cross-cutting changes.
 3. `dotnet build G9SyncData.slnx` clean (warnings are errors, AOT and trim analyzers included).
-4. The knowledge: the reference that owns the topic, a decision row for a decision (`decisions-2.md`), a lesson for a
+4. The knowledge: the reference that owns the topic, a decision row for a decision (`decisions-3.md`), a lesson for a
    surprise (`lessons-3.md`), `node scripts/skills.mjs` green.
 5. Committed on `main` with a message another agent can follow; released when shipped code changed (`release.md`).
 
