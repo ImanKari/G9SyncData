@@ -743,8 +743,17 @@ export interface G9SyncClientStore {
   retryRejectedRows?(rows: readonly { tableId: number; key: string }[], signal?: AbortSignal): Promise<number>;
   /** `ResequencePendingAsync` (1.5.22, ADR-0080): new local sequences for these pending rows, in this order. Optional. */
   resequencePending?(rows: readonly { localTable: string; key: string }[], signal?: AbortSignal): Promise<number>;
-  /** Gives up the local change of rejected rows and takes the server's copy (LES-0070); run a forced reconcile after it. */
+  /**
+   * Gives up the local change of rejected rows and takes the server's copy (LES-0070). A row a persistent subscription holds waits at
+   * `server_ver = -1` for the next pulling run to fetch it by key (1.5.32, {@link readRevertedRows}); the holders of a row only an
+   * ephemeral subscription holds are marked NeedsReconcile.
+   */
   revertRejected(localTable: string | null, key: string | null, signal?: AbortSignal): Promise<number>;
+  /**
+   * `ReadRevertedRowsAsync` (1.5.32, ADR-0090): clean rows at `server_ver = -1`, once per persistent subscription holding each, in slot
+   * order; `table` is the server's name. Optional: without it a reverted row comes back through a reconcile.
+   */
+  readRevertedRows?(signal?: AbortSignal): Promise<{ subscriptionKey: string; table: string; key: string }[]>;
   markDirty(localTable: string, keys: readonly string[], signal?: AbortSignal): Promise<number>;
   /** `RefetchRowsAsync` (1.5.19): clean held rows get `server_ver = -1` and their subscriptions NeedsReconcile. Returns the rows marked. */
   refetchRows(localTable: string, keys: readonly string[] | null, signal?: AbortSignal): Promise<number>;

@@ -29,10 +29,9 @@ an `IG9SyncClientStore` and an `IG9SyncTransport`, and publishes progress, event
 | `SuppressBackground()` | disposable scope during which background runs are skipped |
 | `StartAutomaticSync(interval)` / `StopAutomaticSync()` | periodic background runs |
 | `GetPendingSummaryAsync()`, `GetRejectionsAsync()`, `RetryRejectedAsync()` | instant status reads — never wait for a running sync (P-20) |
-| `RevertRejectedAsync(localTable?, key?)` | give a refused change up for the server's copy: a row the server never had (version 0, no subscription) is removed; any other gets version -1 and its subscriptions `NeedsReconcile`, so their next sync brings the copy back (run one at once to show it; LES-0070) |
+| `RevertRejectedAsync(localTable?, key?)` | give a refused change up for the server's copy: a row the server never had (version 0, no subscription) is removed; any other gets version -1 and the next run that PULLS fetches it by key - any selection, even `Subscriptions = []`, push off - without reconciling its subscriptions (1.5.32, ADR-0090; LES-0070) |
 | `RefetchRowsAsync(table, keys?)` | the next sync fetches these rows again and overwrites their values: every CLEAN held row gets `server_ver = -1` and its subscriptions `NeedsReconcile`. For a server whose read of a column changed while the rows did not — a reconciliation compares (key, version), never values (1.5.19). Above the server's hand-over thresholds it re-downloads the whole subscription, every table (LES-0101); on a database created after the change it is not needed (LES-0100) |
 | `ReleaseUnclaimedRowsAsync(table, keys?, includePending)` | dispose rows NO subscription holds and the server never claimed (`server_ver = 0`: adopted, never confirmed), reason `Unclaimed`, capture off — nothing is uploaded. Left alone: confirmed rows, revoked/quarantined rows, ephemeral members, rows of a pending command, and pending OR refused changes unless `includePending` (then the policy decides — by default quarantined, the refusal with it: a refused row nobody holds can never be accepted). ⛔ A row the device created and has not uploaded yet looks like an adopted row with a pending change: pass `includePending` only with keys the app chose. Raises `RowsApplied` (1.5.19) |
-| TypeScript (`G9SyncEngine`) | `refetchRows(table, keys?)` / `releaseUnclaimedRows(table, keys?, includePending)` - the twins of the two rows above, from 1.5.20 (1.5.19 shipped them in .NET only, LES-0091) |
 | `ReadChangeFeedAsync(table, afterSequence)` | local change feed (downloaded and local edits) for UI/cache refresh |
 | `AdoptExistingRowsAsync()`, `MarkDirtyAsync(table, keys)` | migration helpers (`migrate-from-dotmim.md`) |
 | `GetHealthAsync()` | connection, queue, epoch, pending, subscriptions, recent runs |
@@ -102,7 +101,8 @@ keep them quick and pure.
    limit is rejected locally (`G9S-REJ-TOO-LARGE`) and counted in the run's rejections (ADR-0037).
 3. **Select** subscriptions and dependencies.
 4. **Reconcile** those that need it: server said so, definition/auth hash changed, `ForceReconcile`, adopted rows, or
-   `ReconcileEvery` elapsed.
+   `ReconcileEvery` elapsed. Then **reverted rows** (ADR-0090): clean rows at version -1 held by a persistent subscription not
+   reconciled now (nor NeedsReconcile/Failed) are fetched by key (FetchRows) and applied - one Reconciling slot, events 20034/20035.
 5. **Plan** the pull (or resume a staged pull younger than `StagedPullMaxAge`). The plan has exact row counts per part.
 6. **Download** chunks into staging; each chunk carries a resume point.
 7. **Apply** the staged pull atomically and store the new cursors in the same transaction.

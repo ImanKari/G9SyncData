@@ -109,6 +109,9 @@ internal static class SqliteSql
     /// </summary>
     public const string UnconfirmedIndex = "CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0";
 
+    /// <summary>Rows given up for the server's copy, fetched by key by the next run (1.5.32, ADR-0090; TypeScript <c>REVERTED_INDEX</c>).</summary>
+    public const string RevertedIndex = "CREATE INDEX IF NOT EXISTS g9_rows_reverted ON g9_rows (tid) WHERE server_ver = -1";
+
     /// <summary>Command mode (ADR-0025): local effects of a command being recorded.</summary>
     public const string CommandMode = "(SELECT applying FROM g9_ctx WHERE id = 1) = 2";
 

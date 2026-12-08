@@ -363,8 +363,10 @@ export class G9SyncEngine {
 
   /**
    * Gives up the local change of rejected rows and takes the server's copy (LES-0070, .NET `RevertRejectedAsync`): a row the server
-   * never had is removed locally, any other is fetched again by the next run with `forceReconcile` - run one after this. Nothing is
-   * uploaded. Omitted arguments widen the scope.
+   * never had is removed locally; any other is fetched again BY KEY by the next run that pulls (1.5.32, ADR-0090) - any selection,
+   * even none: `sync({ push: false, subscriptions: [] })` brings back just those rows, without reconciling their subscriptions. Only a
+   * row held by nothing but an ephemeral subscription still marks its holders NeedsReconcile. Nothing is uploaded. Omitted arguments
+   * widen the scope.
    */
   async revertRejected(localTable?: string | null, key?: string | null, signal?: AbortSignal): Promise<number> {
     await this.initialize(signal);
@@ -776,9 +778,12 @@ export class G9SyncEngine {
           const toReconcile = usable.filter((s) => needsReconcile(s, request, states, definitions, now));
           // A subscription handed over to the snapshot is swept after the apply: the bar keeps a tail of the Applying span for it.
           let handedOver = false;
-          tracker.expect(G9ESyncPhase.Reconciling, toReconcile.length * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
+          // Rows given up for the server's copy (1.5.32, ADR-0090) are fetched by key after the reconciliations: one more slot.
+          const hasReverted = typeof this._store.readRevertedRows === 'function' && (await this._store.readRevertedRows(ct)).length > 0;
+          const slots = toReconcile.length + (hasReverted ? 1 : 0);
+          tracker.expect(G9ESyncPhase.Reconciling, slots * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
+          if (slots > 0) tracker.enter(G9ESyncPhase.Reconciling, slots);
           if (toReconcile.length > 0) {
-            tracker.enter(G9ESyncPhase.Reconciling, toReconcile.length);
             let done = 0;
             for (const subscription of toReconcile) {
               try {
@@ -800,7 +805,7 @@ export class G9SyncEngine {
                       hello.maxFetchKeys ?? 0,
                       (step, stepDone, stepTotal, table, fraction) => {
                         if (step === G9EReconcileStep.HandedOver) handedOver = true;
-                        tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.length, table, subscription.key);
+                        tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / slots, table, subscription.key);
                       },
                       ct,
                       atOnce,
@@ -829,6 +834,16 @@ export class G9SyncEngine {
               }
               tracker.report(++done, -1, null, subscription.key);
             }
+          }
+          if (hasReverted) {
+            const reconciledKeys = new Set<string>(toReconcile.map((s) => s.key));
+            const report = await this._fetchRevertedRows(negotiated, definitions, states, reconciledKeys, hello.maxFetchKeys ?? 0, ct, (step, stepDone, stepTotal, table, key, fraction) =>
+              tracker.reportReconcile(step, stepDone, stepTotal, (toReconcile.length + fraction) / slots, table, key),
+            );
+            changes.merge(report);
+            reconciled += report.total;
+            if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
+            tracker.report(slots, -1, null, null);
           }
 
           // ------------------------------------------------------------ 5. plan (or resume a staged pull)
@@ -1463,6 +1478,121 @@ export class G9SyncEngine {
   }
 
   // ================================================================ reconciliation (D-07)
+
+  /**
+   * Rows given up for the server's copy (`revertRejected`, 1.5.32, ADR-0090), fetched BY KEY: each through the first persistent
+   * subscription holding it that this run did not reconcile and that is neither waiting for a reconcile nor failed. The rows come
+   * back through `applyReconcile` with their real version; a key the server no longer returns left that subscription and is moved out
+   * of it. No digest, no listing, no cursor change: the pull of the run brings everything else. A row with no such holder waits.
+   */
+  private async _fetchRevertedRows(
+    negotiated: G9DtNegotiatedTable[],
+    definitions: { [name: string]: G9DtSubscriptionDefinition },
+    states: { [key: string]: G9DtSubscriptionState },
+    reconciledKeys: ReadonlySet<string>,
+    serverMaxFetchKeys: number,
+    ct: AbortSignal,
+    progress: (step: G9EReconcileStep, done: number, total: number, table: string | null, subscriptionKey: string | null, fraction: number) => void,
+  ): Promise<G9ApplyReport> {
+    const report = new G9ApplyReport();
+    if (typeof this._store.readRevertedRows !== 'function') return report;
+    const started = Date.now();
+    const eligible = new Map<string, G9SyncSubscriptionRecord>();
+    for (const s of await this._store.getSubscriptions(ct)) {
+      if (s.ephemeral || reconciledKeys.has(s.key) || !definitions[s.name]) continue;
+      if (s.state === G9ESubscriptionState.NeedsReconcile || s.state === G9ESubscriptionState.Failed) continue;
+      const state = states[s.key];
+      if (!state || state.action === G9ESubscriptionAction.Unknown || state.action === G9ESubscriptionAction.InvalidParameters || state.action === G9ESubscriptionAction.Forbidden) continue;
+      eligible.set(s.key, s);
+    }
+    // subscription key -> server table name -> keys; each row once, through its first eligible holder (slot order).
+    const work = new Map<string, Map<string, string[]>>();
+    const seen = new Set<string>();
+    let total = 0;
+    for (const row of await this._store.readRevertedRows(ct)) {
+      const id = row.table.toLowerCase() + '\u0000' + row.key;
+      if (seen.has(id) || !eligible.has(row.subscriptionKey)) continue;
+      seen.add(id);
+      let tables = work.get(row.subscriptionKey);
+      if (!tables) work.set(row.subscriptionKey, (tables = new Map()));
+      let keys = tables.get(row.table);
+      if (!keys) tables.set(row.table, (keys = []));
+      keys.push(row.key);
+      total++;
+    }
+    if (total === 0) return report;
+
+    const fetchPerRequest = Math.max(1, Math.min(this._options.fetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : 2000));
+    let done = 0;
+    let left = 0;
+    for (const [subscriptionKey, tables] of work) {
+      const subscription = eligible.get(subscriptionKey) as G9SyncSubscriptionRecord;
+      const definition = definitions[subscription.name] as G9DtSubscriptionDefinition;
+      try {
+        for (const [tableName, keys] of tables) {
+          const table = negotiated.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+          if (!table || table.direction === G9ESyncDirection.UploadOnly) continue;
+          for (const page of chunked(keys, fetchPerRequest)) {
+            progress(G9EReconcileStep.Fetching, done, total, table.name, subscriptionKey, done / total);
+            const fetchRequest = {
+              clientId: this._clientId,
+              subscription: toSubscriptionRef(subscription),
+              tableId: table.tableId,
+              keys: page,
+              columns: table.columns.map((c) => c.name),
+              frameVersion: this._options.maxFrameVersion,
+            };
+            let frames: Uint8Array[] = [];
+            let returned = new Set<string>();
+            for (let failures = 0; ; failures++) {
+              try {
+                frames = [];
+                returned = new Set<string>();
+                await this._ensureConnected(ct);
+                for await (const chunk of this._watch(this._transport.fetchRows(fetchRequest, ct))) {
+                  if (chunk.isFinal || !chunk.payload) continue;
+                  frames.push(chunk.payload);
+                  const reader = await openRowBatch(chunk.payload, { maxBodyBytes: this._options.maxDecodedFrameBytes });
+                  while (reader.nextSection()) {
+                    while (reader.readRow()) returned.add(reader.key);
+                  }
+                }
+                break;
+              } catch (exception) {
+                if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
+                  this._log('warning', 20013, `Transient failure fetching reverted rows, retry ${failures + 1}: ${messageOf(exception)}`);
+                  await this._backoffWait(exception, failures, ct);
+                  continue;
+                }
+                throw exception;
+              }
+            }
+            // A key the server did not return is no longer this subscription's: it leaves it (another holder may keep the row).
+            const moveOut = page.filter((k) => !returned.has(k));
+            left += moveOut.length;
+            progress(G9EReconcileStep.Applying, done, total, table.name, subscriptionKey, done / total);
+            report.merge(await this._store.applyReconcile(subscriptionKey, table, frames, [], moveOut, definition.moveOutPolicy, ct));
+            done += page.length;
+            progress(G9EReconcileStep.Applying, done, total, table.name, subscriptionKey, done / total);
+          }
+        }
+      } catch (exception) {
+        if (isSyncException(exception) && !exception.retryable && exception.code !== G9SyncErrorCodes.Canceled) {
+          // The rows stay at version -1 and are tried again by the next run. Not a problem of the subscription: a problem would
+          // keep it out of this run's pull.
+          this._log('warning', 20035, `Fetching reverted rows through ${subscriptionKey} failed (${exception.code}); they are tried again by the next run: ${exception.message}`);
+        } else {
+          throw exception;
+        }
+      }
+    }
+    this._log(
+      'information',
+      20034,
+      `Fetched ${done} reverted row(s) by key through ${work.size} subscription(s) in ${Date.now() - started} ms; ${left} no longer in the subscription they were fetched through`,
+    );
+    return report;
+  }
 
   private async _reconcileSubscription(
     subscription: G9SyncSubscriptionRecord,

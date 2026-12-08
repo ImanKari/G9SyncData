@@ -76,6 +76,7 @@ import {
   keyExpression,
   METADATA,
   UNCONFIRMED_INDEX,
+  REVERTED_INDEX,
   modelHash,
   quote,
 } from './sql.js';
@@ -196,7 +197,8 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
               'ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL',
           );
         }
-        await connection.exec(UNCONFIRMED_INDEX);
+        // One round trip for both partial indexes (the reverted one is 1.5.32, ADR-0090): provisioning counts bridge calls.
+        await connection.exec(UNCONFIRMED_INDEX + '; ' + REVERTED_INDEX);
         if ((await meta(connection, 'client_id')) === null) await setMeta(connection, 'client_id', newGuid());
         if ((await meta(connection, 'next_batch_id')) === null) await setMeta(connection, 'next_batch_id', '1');
         await this._verifyIncarnation(connection);
@@ -812,6 +814,10 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
   revertRejected(localTable: string | null, key: string | null): Promise<number> {
     return revocation.revertRejected(this, localTable, key);
+  }
+
+  readRevertedRows(): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
+    return revocation.readRevertedRows(this);
   }
 
   markDirty(localTable: string, keys: readonly string[]): Promise<number> {

@@ -435,9 +435,13 @@ export async function revertRejected(store: StoreInternals, localTable: string |
           await connection.exec('UPDATE g9_clock SET seq = seq + 1 WHERE id = 1');
           continue;
         }
+        // 1.5.32 (ADR-0090): a row a persistent subscription holds is fetched BY KEY by the next pulling run (`readRevertedRows`), so
+        // its holders are not reconciled - a reconcile of a farm cost minutes for one row. Only a row nothing but an ephemeral
+        // subscription holds (a shared bit, no subscription to fetch it through) still marks its holders NeedsReconcile.
         await connection.exec(
           'DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; ' +
-            'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> slot) & 1) = 1; ' +
+            'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> slot) & 1) = 1 ' +
+            'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
             'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk',
           { $t: tid, $pk: pk, $needs: G9ESubscriptionState.NeedsReconcile },
         );
@@ -446,6 +450,28 @@ export async function revertRejected(store: StoreInternals, localTable: string |
       return rows.length;
     }),
   );
+}
+
+/**
+ * `ReadRevertedRowsAsync` (1.5.32, ADR-0090): the rows waiting for the server's copy - clean (no pending change, no refusal; a
+ * reverted local delete is included, it comes back) at `server_ver = -1` - once per PERSISTENT subscription holding each, in slot
+ * order, with the table's server name. The engine fetches them by key through a holder it is not reconciling. Served by the partial
+ * index `g9_rows_reverted`.
+ */
+export async function readRevertedRows(store: StoreInternals): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
+  store.ensureInitialized();
+  const rows = await store
+    .reader()
+    .query(
+      'SELECT s.key, r.tid, r.pk FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 ' +
+        'WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 ORDER BY r.tid, r.pk, s.slot',
+    );
+  const result: { subscriptionKey: string; table: string; key: string }[] = [];
+  for (const r of rows) {
+    const table = byTid(store, asNumber(r[1]));
+    if (table) result.push({ subscriptionKey: asString(r[0]), table: table.model.serverName, key: asString(r[2]) });
+  }
+  return result;
 }
 
 /** Canonical keys of `keys` (a GUID key in any spelling finds its row), distinct, as JSON pages of 5000; `[null]` = the whole table. */

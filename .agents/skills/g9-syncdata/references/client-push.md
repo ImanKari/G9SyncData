@@ -41,8 +41,8 @@
   count makes a refusal invisible — read `GetRejectionsAsync()` too and show it.
 - `RevertRejectedAsync(localTable?, key?)` (LES-0070), one transaction with `g9_ctx.applying = 1` (nothing is captured): a refused row
   the server never had (`server_ver = 0 AND subs = 0`, the same rule as a key change) is removed locally like a server delete; any
-  other row gets `dirty = 0`, `dirty_mask = 0`, `rejected = 0`, `server_ver = -1`, loses its `g9_rejections` row, and every
-  subscription whose slot bit is in its `subs` becomes `NeedsReconcile`. The reconcile digest hashes (key, server version), not
-  content. ⛔ Not `server_ver = 0`: a server reports 0 for every row unchanged since its tracking began (`coalesce(k.ver, 0)`), so
+  other row gets `dirty = 0`, `dirty_mask = 0`, `rejected = 0`, `server_ver = -1` and loses its `g9_rejections` row; the next
+  pulling run fetches it BY KEY (1.5.32, ADR-0090, `client-engine.md` run step 4). Only a row no PERSISTENT subscription holds marks
+  its (ephemeral) holders `NeedsReconcile`. The reconcile digest hashes (key, server version), not content. ⛔ Not `server_ver = 0`: a server reports 0 for every row unchanged since its tracking began (`coalesce(k.ver, 0)`), so
   0 would leave the hash equal and the refused values on the device for good (1.5.3, found on the emulator). -1 is never issued;
   the apply of the fetched row writes the real version back.

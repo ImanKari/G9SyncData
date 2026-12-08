@@ -313,9 +313,10 @@ public sealed partial class G9CSyncEngine : IAsyncDisposable
 
     /// <summary>
     ///     Gives up the local change of rejected rows and takes the server's copy (LES-0070): a row the server never had is removed
-    ///     locally; any other is fetched again by the next sync of the subscriptions holding it (they are marked
-    ///     <see cref="G9ESubscriptionState.NeedsReconcile" />, so it survives being offline) - run one after this to see it at once.
-    ///     Nothing is uploaded. Null arguments widen the scope.
+    ///     locally; any other waits at version -1 (it survives being offline) and the next run that pulls fetches it BY KEY, whatever
+    ///     it selects - <c>new G9CSyncRequest { Push = false, Subscriptions = [] }</c> brings back just those rows, without reconciling
+    ///     their subscriptions (1.5.32, ADR-0090). Only a row held by nothing but an ephemeral subscription still marks its holders
+    ///     <see cref="G9ESubscriptionState.NeedsReconcile" />. Nothing is uploaded. Null arguments widen the scope.
     /// </summary>
     public async Task<int> RevertRejectedAsync(string? localTable = null, string? key = null, CancellationToken cancellationToken = default)
     {

@@ -93,6 +93,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                 }
 
                 Exec(connection, transaction, SqliteSql.UnconfirmedIndex);
+                Exec(connection, transaction, SqliteSql.RevertedIndex);
 
                 if (Meta(connection, transaction, "client_id") is null) SetMeta(connection, transaction, "client_id", Guid.NewGuid().ToString("D"));
                 if (Meta(connection, transaction, "next_batch_id") is null) SetMeta(connection, transaction, "next_batch_id", "1");

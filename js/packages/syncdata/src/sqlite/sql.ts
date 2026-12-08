@@ -45,6 +45,8 @@ export const COMMAND_MODE = '(SELECT applying FROM g9_ctx WHERE id = 1) = 2';
  * end of the snapshot pull. Created after the migration that adds the column.
  */
 export const UNCONFIRMED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0';
+/** Rows given up for the server's copy, fetched by key by the next run (1.5.32, ADR-0090; .NET `SqliteSql.RevertedIndex`). */
+export const REVERTED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_reverted ON g9_rows (tid) WHERE server_ver = -1';
 
 export const METADATA = `CREATE TABLE IF NOT EXISTS g9_meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_clock (id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);

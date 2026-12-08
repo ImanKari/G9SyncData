@@ -2,6 +2,21 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.32
+
+- **Taking the server's copy of one refused row costs that row** (ADR-0090, LES-0102; .NET and TypeScript). `RevertRejectedAsync` /
+  `revertRejected` used to mark every subscription holding the row `NeedsReconcile`; a field report reverted one row of a large farm
+  and the sync that followed reconciled five subscriptions: 145,542 rows applied in 663 s, `downloaded 0`, the bar flat at the end.
+  The reconciliation runs before the pull, so it fetched key by key every row the server had changed since the device's cursor -
+  it did not rewrite rows it already held, it did the pull's work slowly. Now the row stays at version -1 and the next run that
+  pulls - whatever it selects, even `Subscriptions = []` with push off - fetches it BY KEY through one subscription holding it
+  (FetchRows), applies it with its real version, and moves it out of that subscription when the server no longer returns it. No
+  digest, no listing, no cursor change; the pull brings everything else as a delta. Progress: one Reconciling slot with
+  `ReconcileStep` Fetching/Applying and row counts; log events 20034 (rows, subscriptions, ms) and 20035 (a failure, retried by the
+  next run). A row held only by an ephemeral subscription keeps the old path. New on both stores: `ReadRevertedRowsAsync` /
+  `readRevertedRows` (a default-empty interface member; a custom store keeps the reconcile path) and the partial index
+  `g9_rows_reverted`. `RefetchRowsAsync` is unchanged.
+
 ## 1.5.31
 
 - **A reconciliation says where its time went** (ADR-0089, LES-0099). A field report saw a reconcile listing take ~20 s with the

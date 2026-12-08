@@ -57,8 +57,9 @@ Group dependents: a refused child whose parent is refused too goes inside the pa
   refusal BEFORE it pushes, so offline it would turn into a merely pending change. Report the result on the card from the
   list read right after the push.
 - **Take the server's version** — `RevertRejectedAsync(...)`: a row the server never had is removed; any other gets version
-  −1 (never issued) and its holding subscriptions `NeedsReconcile`; sync only those, push off. Offline the revert stands and
-  the copy comes with the next sync. A reverted row no subscription holds comes back only when one covering it pulls — say
+  −1 (never issued) and the next sync that pulls fetches it by key (1.5.32): run one with push off and no subscription
+  (`Subscriptions = []` / `subscriptions: []`) - seconds, not a reconcile of the farm. Offline the revert stands and the copy
+  comes with the next sync. A reverted row no subscription holds comes back only when one covering it pulls — say
   so instead of claiming it was replaced. Ask with a countdown; say what is lost; it cannot be undone.
 - A refused NEW row often has companions that exist only for it (its attribute values, grafts, the placement of a new tree):
   collect them while they are still pending-new and remove them in one transaction with the revert, or they stay pending

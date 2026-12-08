@@ -672,6 +672,30 @@ public sealed partial class G9CSqliteSyncStore
         }
     }
 
+    /// <summary>
+    ///     The rows waiting for the server's copy (1.5.32, ADR-0090): clean (no pending change, no refusal; a reverted local delete is
+    ///     included, it comes back) at <c>server_ver = -1</c>, once per PERSISTENT subscription holding each, in slot order, with the
+    ///     table's server name. Served by the partial index <c>g9_rows_reverted</c>.
+    /// </summary>
+    public async Task<IReadOnlyList<(string SubscriptionKey, string Table, string Key)>> ReadRevertedRowsAsync(CancellationToken cancellationToken)
+    {
+        EnsureInitialized();
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = Command(connection, null,
+            "SELECT s.key, r.tid, r.pk FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 " +
+            "WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 ORDER BY r.tid, r.pk, s.slot");
+        using var reader = command.ExecuteReader();
+        var rows = new List<(string, string, string)>();
+        while (reader.Read())
+        {
+            var tid = reader.GetInt64(1);
+            var table = _byLocal.Values.FirstOrDefault(t => t.Tid == tid);
+            if (table is not null) rows.Add((reader.GetString(0), table.Model.ServerName, reader.GetString(2)));
+        }
+
+        return rows;
+    }
+
     public async Task<int> RevertRejectedAsync(string? localTable, string? key, CancellationToken cancellationToken)
     {
         EnsureInitialized();
@@ -721,13 +745,15 @@ public sealed partial class G9CSqliteSyncStore
 
                 // The digest hashes (key, server_ver), not the values, and a server reports version 0 for every row unchanged
                 // since its tracking began — so "forget the version" (0) would leave the hash EQUAL and the local values in place
-                // for good (LES-0070, found on the emulator). -1 is a version no server issues: the hash differs, the reconcile
-                // fetches the row, and the apply writes the server's values and its real version. The subscriptions holding the
-                // row are marked NeedsReconcile, so that happens on their next sync of any kind, not only a forced one.
+                // for good (LES-0070, found on the emulator). -1 is a version no server issues. Since 1.5.32 (ADR-0090) a row a
+                // persistent subscription holds is fetched BY KEY by the next pulling run (ReadRevertedRowsAsync) and its holders are
+                // NOT reconciled - a reconcile of a large farm cost minutes for one row. Only a row nothing but an ephemeral
+                // subscription holds (a shared bit, no subscription to fetch it through) still marks its holders NeedsReconcile.
                 Exec(connection, transaction,
                     "DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; " +
                     "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk; " +
-                    "UPDATE g9_subscriptions SET state = $needs WHERE ((($subs >> slot) & 1) = 1)",
+                    "UPDATE g9_subscriptions SET state = $needs WHERE ((($subs >> slot) & 1) = 1) " +
+                    "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((($subs >> p.slot) & 1) = 1))",
                     ("$t", tid), ("$pk", rowKey), ("$subs", subs), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             }
 

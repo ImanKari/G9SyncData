@@ -111,9 +111,10 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
         Assert.Equal(0L, Convert.ToInt64(await client.ScalarAsync("SELECT COUNT(*) FROM Pot WHERE Id = $p0", Key(inserted)), System.Globalization.CultureInfo.InvariantCulture));
 
         Assert.Equal(-1L, Convert.ToInt64(await client.ScalarAsync("SELECT server_ver FROM g9_rows WHERE pk = $p0", Key(existing)), System.Globalization.CultureInfo.InvariantCulture));
-        Assert.Contains(await client.Engine.GetSubscriptionsAsync(), s => s.State == G9ESubscriptionState.NeedsReconcile);
+        // Fetched by key by the next pulling run (ADR-0090): no subscription waits for a reconcile.
+        Assert.DoesNotContain(await client.Engine.GetSubscriptionsAsync(), s => s.State == G9ESubscriptionState.NeedsReconcile);
 
-        // An ordinary sync - not a forced one: the mark survives being offline until the next run of the subscription.
+        // An ordinary sync - not a forced one: the mark (version -1) survives being offline until the next run.
         await client.SyncOkAsync();
         Assert.Equal("P00001", await client.ScalarAsync("SELECT Code FROM Pot WHERE Id = $p0", Key(existing)));
         Assert.Equal(serverVersion, Convert.ToInt64(await client.ScalarAsync("SELECT server_ver FROM g9_rows WHERE pk = $p0", Key(existing)), System.Globalization.CultureInfo.InvariantCulture));

@@ -255,11 +255,20 @@ public interface IG9SyncClientStore : IAsyncDisposable
     /// <summary>
     ///     Gives up the local change of rejected rows and takes the server's copy instead (LES-0070). A row the server never had
     ///     (<c>server_ver = 0</c> and held by no subscription) is removed locally; any other drops its pending change and gets
-    ///     <c>server_ver = -1</c>, a version no server issues, and the subscriptions holding it become
-    ///     <see cref="G9ESubscriptionState.NeedsReconcile" />: their next sync fetches the server's copy. Nothing is uploaded either
-    ///     way. Null arguments widen the scope.
+    ///     <c>server_ver = -1</c>, a version no server issues: the next pulling run fetches it by key (1.5.32,
+    ///     <see cref="ReadRevertedRowsAsync" />); the holders of a row only an ephemeral subscription holds (or, in a store without
+    ///     <see cref="ReadRevertedRowsAsync" />, every holder) become <see cref="G9ESubscriptionState.NeedsReconcile" />. Nothing is
+    ///     uploaded either way. Null arguments widen the scope.
     /// </summary>
     Task<int> RevertRejectedAsync(string? localTable, string? key, CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Rows given up for the server's copy (1.5.32, ADR-0090): clean rows at <c>server_ver = -1</c>, once per persistent
+    ///     subscription holding each, in slot order; <c>Table</c> is the server's name. The engine fetches them by key. A store without
+    ///     it returns none, and its reverted rows come back through a reconcile.
+    /// </summary>
+    Task<IReadOnlyList<(string SubscriptionKey, string Table, string Key)>> ReadRevertedRowsAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<(string SubscriptionKey, string Table, string Key)>>([]);
 
     /// <summary>
     ///     Has the next sync fetch these rows again (all of a table, or the given keys) and overwrite their local values with the

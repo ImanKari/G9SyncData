@@ -72,9 +72,10 @@ public sealed class KeptConflictTests(ITestOutputHelper output)
         Assert.Equal("field", await client.ScalarAsync("SELECT Note FROM Pot WHERE Id = $p0", Key(pot)));
         Assert.Equal("G9S-CON-SERVER-WINS", Assert.Single(await client.Engine.GetRejectionsAsync()).Code);
 
-        // «The server's version»: the device's change is given up and the server's copy comes with the subscription's next sync.
+        // «The server's version»: the device's change is given up and the server's copy comes, by key, with the next sync (ADR-0090):
+        // no subscription is sent to a reconciliation for it.
         Assert.Equal(1, await client.Engine.RevertRejectedAsync());
-        Assert.Contains(await client.Engine.GetSubscriptionsAsync(), s => s.State == G9ESubscriptionState.NeedsReconcile);
+        Assert.DoesNotContain(await client.Engine.GetSubscriptionsAsync(), s => s.State == G9ESubscriptionState.NeedsReconcile);
         await client.SyncOkAsync();
         Assert.Equal("office", await client.ScalarAsync("SELECT Note FROM Pot WHERE Id = $p0", Key(pot)));
         Assert.Empty(await client.Engine.GetRejectionsAsync());

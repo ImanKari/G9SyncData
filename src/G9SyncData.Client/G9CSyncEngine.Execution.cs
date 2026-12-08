@@ -193,10 +193,13 @@ public sealed partial class G9CSyncEngine
                 var toReconcile = usable.Where(s => NeedsReconcile(s, request, states, definitions, now)).ToList();
                 // A subscription handed over to the snapshot is swept after the apply: the bar keeps a tail of the Applying span for it.
                 var handedOver = false;
-                tracker.Expect(G9ESyncPhase.Reconciling, toReconcile.Count * History(history, StatReconcilePerSubscription, 2500));
+                // Rows given up for the server's copy (1.5.32, ADR-0090) are fetched by key after the reconciliations: one more slot.
+                var hasReverted = (await _store.ReadRevertedRowsAsync(ct).ConfigureAwait(false)).Count > 0;
+                var slots = toReconcile.Count + (hasReverted ? 1 : 0);
+                tracker.Expect(G9ESyncPhase.Reconciling, slots * History(history, StatReconcilePerSubscription, 2500));
+                if (slots > 0) tracker.Enter(G9ESyncPhase.Reconciling, slots);
                 if (toReconcile.Count > 0)
                 {
-                    tracker.Enter(G9ESyncPhase.Reconciling, toReconcile.Count);
                     var done = 0;
                     foreach (var subscription in toReconcile)
                     {
@@ -220,7 +223,7 @@ public sealed partial class G9CSyncEngine
                                         (step, stepDone, stepTotal, table, fraction) =>
                                         {
                                             if (step == G9EReconcileStep.HandedOver) handedOver = true;
-                                            tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / toReconcile.Count, table, subscription.Key);
+                                            tracker.ReportReconcile(step, stepDone, stepTotal, (index + fraction) / slots, table, subscription.Key);
                                         }, ct, atOnce, report).ConfigureAwait(false);
                                     break;
                                 }
@@ -246,6 +249,18 @@ public sealed partial class G9CSyncEngine
 
                         tracker.Report(++done, subscriptionKey: subscription.Key);
                     }
+                }
+
+                if (hasReverted)
+                {
+                    var reconciledKeys = toReconcile.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
+                    var report = await FetchRevertedRowsAsync(negotiated, definitions, states, reconciledKeys, hello.MaxFetchKeys,
+                        (step, stepDone, stepTotal, table, key, fraction) =>
+                            tracker.ReportReconcile(step, stepDone, stepTotal, (toReconcile.Count + fraction) / slots, table, key), ct).ConfigureAwait(false);
+                    changes.Merge(report);
+                    reconciled += report.Total;
+                    if (report.Total > 0) RaiseRowsApplied(report, G9ESyncPhase.Reconciling);
+                    tracker.Report(slots);
                 }
 
                 // ------------------------------------------------------------ 5. plan (or resume a staged pull)
