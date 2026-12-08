@@ -19,6 +19,13 @@ its tests run it. The library's side of a release: `.agents/skills/g9-syncdata/r
    needs both sides falls back for an older peer (an older client keeps the old answer, an older server is never sent new
    fields).
 
+## An app update that changes a synced table's columns
+
+A device that lost the answer to its last push gets the server's STORED answer on its next sync, encoded under the model of the
+batch. From 1.5.34 the device fetches those rows again by key when the width changed (event 20129, ADR-0092); before, every sync
+failed with `the frame has N columns, M were negotiated` until the device was reset. Ship the app update on 1.5.34+ before (or
+with) a model change, and keep the client id across it: a new client id makes the server judge the lost batch again.
+
 ## Removing a table or a subscription from the model (1.5.30, ADR-0088)
 
 Taking a table out of the model stops syncing it; it does NOT remove its capture. The server keeps its triggers (every

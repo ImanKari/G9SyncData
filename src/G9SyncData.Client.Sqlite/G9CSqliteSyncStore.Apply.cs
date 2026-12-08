@@ -601,7 +601,7 @@ public sealed partial class G9CSqliteSyncStore
         public void Dispose() => Exec(connection, null, "PRAGMA synchronous = " + previous.ToString(CultureInfo.InvariantCulture));
     }
 
-    private void ApplyFrame(ApplyContext context, byte[] frame, string? subscriptionKey)
+    private void ApplyFrame(ApplyContext context, byte[] frame, string? subscriptionKey, ReplayedAnswer? replay = null)
     {
         var slot = -1;
         var ephemeral = false;
@@ -623,6 +623,9 @@ public sealed partial class G9CSqliteSyncStore
             var rowsBefore = context.Rows;
             switch (reader.Op)
             {
+                case G9ERowBatchOp.Upsert when replay is not null && !MatchesNegotiation(reader, table):
+                    RefetchReplayedRows(context, reader, table, replay);
+                    break;
                 case G9ERowBatchOp.Upsert:
                     ApplyUpserts(context, reader, table, slot, ephemeral ? subscriptionKey : null);
                     break;
@@ -644,6 +647,59 @@ public sealed partial class G9CSqliteSyncStore
             context.AddTableTime(table.Model.LocalName, context.Rows - rowsBefore, Stopwatch.GetElapsedTime(sectionStarted));
         }
     }
+
+    /// <summary>
+    ///     The push batch whose stored answer the server replayed (<c>AlreadyApplied</c>): its id, its highest local sequence, and the rows
+    ///     whose canonical values could not be read (<see cref="RefetchReplayedRows" />).
+    /// </summary>
+    private sealed class ReplayedAnswer(long batchId, long maxSequence)
+    {
+        public long BatchId { get; } = batchId;
+        public long MaxSequence { get; } = maxSequence;
+        public HashSet<(long Tid, string Key)> Unread { get; } = [];
+    }
+
+    /// <summary>Whether an upsert section is encoded in the table's CURRENT negotiation: the same column count and, in order, the same types.</summary>
+    private static bool MatchesNegotiation(G9CRowBatchReader reader, LocalTable table)
+    {
+        var columns = table.Negotiated!.Columns;
+        if (reader.ColumnCount != columns.Count) return false;
+        for (var i = 0; i < columns.Count; i++)
+        {
+            if (reader.ColumnTypes[i] != columns[i].Type) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     A replayed answer's canonical rows in a width this negotiation no longer has (ADR-0092): the batch was applied on the server,
+    ///     only these VALUES cannot be read. Each row the batch carried (local sequence up to the batch's) is settled as a revert is
+    ///     (ADR-0090): clean, server version -1, so this run's by-key fetch brings the server's values in the current width; a row only
+    ///     ephemeral subscriptions hold marks them NeedsReconcile. A row edited after the batch stays pending. A conflict the device lost
+    ///     on such a row is kept by <c>KeepLostConflicts</c> without comparing values it does not have.
+    /// </summary>
+    private void RefetchReplayedRows(ApplyContext context, G9CRowBatchReader reader, LocalTable table, ReplayedAnswer replay)
+    {
+        var rows = 0;
+        while (reader.ReadRow())
+        {
+            Exec(context.Connection, context.Transaction,
+                "UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 " +
+                "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 " +
+                "AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); " +
+                "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk AND local_seq <= $m",
+                ("$t", table.Tid), ("$pk", reader.Key), ("$m", replay.MaxSequence), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
+            replay.Unread.Add((table.Tid, reader.Key));
+            rows++;
+        }
+
+        LogReplayedAnswerRefetched(_logger, replay.BatchId, table.Model.LocalName, reader.ColumnCount, table.Negotiated!.Columns.Count, rows);
+    }
+
+    [LoggerMessage(EventId = 20129, Level = LogLevel.Warning,
+        Message = "Push batch {BatchId} was already applied, but the replayed answer's {Table} rows are encoded in {FrameColumns} columns and {Negotiated} are negotiated now (the model changed since the batch was sent): {Rows} row(s) are fetched again by key")]
+    private static partial void LogReplayedAnswerRefetched(ILogger logger, long batchId, string table, int frameColumns, int negotiated, int rows);
 
     /// <summary>
     ///     The row path of a download: one prepared upsert and one metadata upsert per row, bound by position straight from the frame -

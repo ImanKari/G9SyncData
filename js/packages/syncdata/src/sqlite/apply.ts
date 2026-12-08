@@ -11,7 +11,7 @@ import { G9SyncErrorCodes, G9SyncException } from '../abstractions/errors.js';
 import { G9Long } from '../abstractions/long.js';
 import { createSlicer, delay } from '../internal/abort.js';
 import { G9EApplyStep } from '../client/progress.js';
-import { G9ApplyReport, G9ERevocationReason, REASON_TABLE_NOT_EMPTY, type G9ApplyProgress, type G9ApplySlice } from '../client/storeTypes.js';
+import { G9ApplyReport, G9ERevocationReason, G9ESubscriptionState, REASON_TABLE_NOT_EMPTY, type G9ApplyProgress, type G9ApplySlice } from '../client/storeTypes.js';
 import { G9EPullPartKind, type G9DtBackfillRequest, type G9DtNegotiatedTable, type G9DtPullPlan } from '../protocol/dtos.js';
 import { G9ERowBatchOp, G9RowBatchFormatError } from '../protocol/rowBatch/format.js';
 import { openRowBatch, type G9RowBatchReader } from '../protocol/rowBatch/reader.js';
@@ -331,7 +331,13 @@ export async function downloadDurability(store: StoreInternals, connection: G9Sq
 }
 
 /** Applies one frame (`ApplyFrame`). */
-export async function applyFrame(store: StoreInternals, context: ApplyContext, frame: Uint8Array, subscriptionKey: string | null): Promise<void> {
+export async function applyFrame(
+  store: StoreInternals,
+  context: ApplyContext,
+  frame: Uint8Array,
+  subscriptionKey: string | null,
+  replay: ReplayedAnswer | null = null,
+): Promise<void> {
   let slot = -1;
   let ephemeral = false;
   let policy: G9EMoveOutPolicy = G9EMoveOutPolicy.Delete;
@@ -351,7 +357,8 @@ export async function applyFrame(store: StoreInternals, context: ApplyContext, f
     const rowsBefore = context.rows;
     switch (reader.op) {
       case G9ERowBatchOp.Upsert:
-        await applyUpserts(store, context, reader, table, slot, ephemeral ? subscriptionKey : null);
+        if (replay !== null && !matchesNegotiation(reader, table)) await refetchReplayedRows(store, context, reader, table, replay);
+        else await applyUpserts(store, context, reader, table, slot, ephemeral ? subscriptionKey : null);
         break;
       case G9ERowBatchOp.Backfill:
         await applyBackfill(store, context, reader, table);
@@ -368,6 +375,51 @@ export async function applyFrame(store: StoreInternals, context: ApplyContext, f
     }
     context.addTableTime(table.model.localName, context.rows - rowsBefore, Date.now() - started);
   }
+}
+
+/**
+ * The push batch whose stored answer the server replayed (`alreadyApplied`): its id, its highest local sequence, and the rows whose
+ * canonical values could not be read (`refetchReplayedRows`; key `tid:pk`).
+ */
+export interface ReplayedAnswer {
+  batchId: number;
+  maxSequence: number;
+  unread: Set<string>;
+}
+
+/** Whether an upsert section is encoded in the table's CURRENT negotiation: the same column count and, in order, the same types. */
+function matchesNegotiation(reader: G9RowBatchReader, table: LocalTable): boolean {
+  const columns = (table.negotiated as G9DtNegotiatedTable).columns;
+  if (reader.columnCount !== columns.length) return false;
+  return columns.every((column, i) => reader.columnTypes[i] === column.type);
+}
+
+/**
+ * A replayed answer's canonical rows in a width this negotiation no longer has (ADR-0092): the batch was applied on the server, only
+ * these VALUES cannot be read. Each row the batch carried (local sequence up to the batch's) is settled as a revert is (ADR-0090):
+ * clean, server version -1, so this run's by-key fetch brings the server's values in the current width; a row only ephemeral
+ * subscriptions hold marks them NeedsReconcile. A row edited after the batch stays pending. A conflict the device lost on such a row is
+ * kept by `keepLostConflicts` without comparing values it does not have. Twin of .NET `RefetchReplayedRows`.
+ */
+async function refetchReplayedRows(store: StoreInternals, context: ApplyContext, reader: G9RowBatchReader, table: LocalTable, replay: ReplayedAnswer): Promise<void> {
+  let rows = 0;
+  while (reader.readRow()) {
+    await context.queue(
+      'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 ' +
+        'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 ' +
+        'AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
+        'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk AND local_seq <= $m',
+      { $t: table.tid, $pk: reader.key, $m: replay.maxSequence, $needs: G9ESubscriptionState.NeedsReconcile },
+    );
+    replay.unread.add(`${table.tid}:${reader.key}`);
+    rows++;
+  }
+  const negotiated = (table.negotiated as G9DtNegotiatedTable).columns.length;
+  store.log(
+    'warning',
+    20129,
+    `Push batch ${replay.batchId} was already applied, but the replayed answer's ${table.model.localName} rows are encoded in ${reader.columnCount} columns and ${negotiated} are negotiated now (the model changed since the batch was sent): ${rows} row(s) are fetched again by key`,
+  );
 }
 
 /** The download row path (`ApplyUpserts`): a guarded upsert and a metadata upsert per row, batched. */

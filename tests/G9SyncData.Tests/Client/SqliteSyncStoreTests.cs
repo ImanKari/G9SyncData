@@ -147,6 +147,115 @@ public sealed class SqliteSyncStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_replayed_answer_in_an_older_width_is_fetched_again_by_key_instead_of_failing_every_sync()
+    {
+        // ADR-0092: the answer to a batch was lost, the app was updated (a column added), and the server replayed the stored answer -
+        // its canonical rows in the OLD width. Every sync failed ("the frame has 2 columns, 3 were negotiated") and the device was stuck.
+        var hello = Hello();
+        await _store.SaveHelloAsync(hello, CancellationToken.None);
+        var subscription = await _store.EnsureSubscriptionAsync("pots", new G9CSyncParameters(), false, null, false, CancellationToken.None);
+        var settled = Guid.NewGuid();
+        var editedAfter = Guid.NewGuid();
+        var current = Guid.NewGuid();
+        foreach (var id in new[] { settled, editedAfter, current })
+        {
+            await ExecAsync("INSERT INTO Pot (Id, Code, Status, Note) VALUES ($p0, 'A', 1, 'mine')", Key(id));
+            await MarkSyncedAsync(id);
+            await ExecAsync("UPDATE g9_rows SET subs = 1 << (SELECT slot FROM g9_subscriptions WHERE key = $p1) WHERE pk = $p0", Key(id), subscription.Key);
+            await ExecAsync("UPDATE Pot SET Status = 2 WHERE Id = $p0", Key(id));
+        }
+
+        var batch = await _store.BuildPushBatchAsync(hello.Tables, 100, long.MaxValue, CancellationToken.None);
+        Assert.Equal(3, batch!.RowCount);
+        await ExecAsync("UPDATE Pot SET Note = 'later' WHERE Id = $p0", Key(editedAfter));
+
+        using var writer = new G9CRowBatchWriter();
+        writer.BeginSection(G9ERowBatchOp.Upsert, 1, G9ESyncColumnType.Guid, [G9ESyncColumnType.String, G9ESyncColumnType.String]);
+        foreach (var id in new[] { settled, editedAfter })
+        {
+            writer.BeginRow(id, 20);
+            writer.WriteString("old");
+            writer.WriteString("OLD");
+            writer.EndRow();
+        }
+
+        writer.EndSection();
+        writer.BeginSection(G9ERowBatchOp.Upsert, 1, G9ESyncColumnType.Guid, [G9ESyncColumnType.String, G9ESyncColumnType.String, G9ESyncColumnType.Int32]);
+        writer.BeginRow(current, 21);
+        writer.WriteString("server");
+        writer.WriteString("S");
+        writer.WriteInt32(3);
+        writer.EndRow();
+        writer.EndSection();
+        var oldWidth = writer.ToFrame();
+        G9DtPushResult Answer(bool replayed) => new()
+        {
+            BatchId = batch.BatchId,
+            AlreadyApplied = replayed,
+            Accepted = [new G9DtAcceptedRows { TableId = 1, Keys = [Key(settled), Key(editedAfter), Key(current)], Versions = [20, 20, 21] }],
+            CanonicalFrames = [oldWidth]
+        };
+
+        // A FRESH answer in a width this negotiation does not have is still a protocol error, and leaves the batch in flight.
+        await Assert.ThrowsAsync<FormatException>(() => _store.ApplyPushResultAsync(batch, Answer(false), CancellationToken.None));
+
+        var report = await _store.ApplyPushResultAsync(batch, Answer(true), CancellationToken.None);
+
+        Assert.Equal(3, report.Accepted);
+        Assert.Equal((0, 0L, -1L), await RowStateAsync(settled));
+        Assert.Equal("mine|A|2", await ScalarAsync("SELECT Note || '|' || Code || '|' || Status FROM Pot WHERE Id = $p0", Key(settled)));
+        var (dirty, _, version) = await RowStateAsync(editedAfter);
+        Assert.Equal(1, dirty);
+        Assert.Equal(20, version);
+        Assert.Equal((0, 0L, 21L), await RowStateAsync(current));
+        Assert.Equal("server|S|3", await ScalarAsync("SELECT Note || '|' || Code || '|' || Status FROM Pot WHERE Id = $p0", Key(current)));
+        var reverted = Assert.Single(await _store.ReadRevertedRowsAsync(CancellationToken.None));
+        Assert.Equal((subscription.Key, "farm.Pot", Key(settled)), reverted);
+        Assert.Equal(1, (await _store.GetPendingSummaryAsync(CancellationToken.None)).TotalRows);
+    }
+
+    [Fact]
+    public async Task A_conflict_lost_on_a_row_of_a_replayed_answer_in_an_older_width_is_kept_whole()
+    {
+        // ADR-0092 with KeepLostConflicts: the device never reads the server's values for that row, so it must not compare against its own
+        // (they would all be "the same value" and the change would vanish at the by-key fetch); every lost column is kept, none named.
+        await _store.DisposeAsync();
+        _store = new G9CSqliteSyncStore(new G9CSqliteSyncStoreOptions { DatabasePath = _path, KeepLostConflicts = true });
+        await _store.InitializeAsync(Model, CancellationToken.None);
+        var hello = Hello();
+        await _store.SaveHelloAsync(hello, CancellationToken.None);
+        var pot = Guid.NewGuid();
+        await ExecAsync("INSERT INTO Pot (Id, Code, Status, Note) VALUES ($p0, 'A', 1, 'mine')", Key(pot));
+        await MarkSyncedAsync(pot);
+        await ExecAsync("UPDATE Pot SET Status = 2 WHERE Id = $p0", Key(pot));
+        var batch = await _store.BuildPushBatchAsync(hello.Tables, 100, long.MaxValue, CancellationToken.None);
+
+        using var writer = new G9CRowBatchWriter();
+        writer.BeginSection(G9ERowBatchOp.Upsert, 1, G9ESyncColumnType.Guid, [G9ESyncColumnType.String, G9ESyncColumnType.String]);
+        writer.BeginRow(pot, 20);
+        writer.WriteString("office");
+        writer.WriteString("A");
+        writer.EndRow();
+        writer.EndSection();
+        var report = await _store.ApplyPushResultAsync(batch!, new G9DtPushResult
+        {
+            BatchId = batch!.BatchId,
+            AlreadyApplied = true,
+            Conflicts = [new G9DtRowConflict { TableId = 1, Key = Key(pot), Code = G9SyncErrorCodes.ConflictServerWins, ServerChangedMask = -1 }],
+            CanonicalFrames = [writer.ToFrame()]
+        }, CancellationToken.None);
+
+        Assert.Equal(1, report.ConflictsKept);
+        Assert.Equal(0, report.ConflictsSameValue);
+        Assert.Equal("mine|A|2", await ScalarAsync("SELECT Note || '|' || Code || '|' || Status FROM Pot WHERE Id = $p0", Key(pot)));
+        Assert.Equal(1L, await ScalarAsync("SELECT rejected FROM g9_rows WHERE pk = $p0", Key(pot)));
+        var rejection = Assert.Single(await _store.GetRejectionsAsync(CancellationToken.None));
+        Assert.Equal("Status", rejection.Column);
+        Assert.Null(rejection.Details);
+        Assert.Empty(await _store.ReadRevertedRowsAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Rows_marked_dirty_together_each_get_their_own_push_sequence()
     {
         // LES-0039: marked rows shared one local sequence, and the server stages a push by sequence - a push of two of them failed (23505).

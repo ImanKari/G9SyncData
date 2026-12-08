@@ -478,7 +478,11 @@ public sealed partial class G9CSqliteSyncStore
     ///     code, the lost columns and the server's values for them. The operator decides: <c>RetryRejectedAsync</c> sends it again on top
     ///     of the server's version (no longer a conflict, so the device's values win), <c>RevertRejectedAsync</c> takes the server's.
     /// </summary>
-    private static void KeepLostConflicts(ApplyContext context, List<LostConflict> lost)
+    /// <param name="context">The apply of the push result.</param>
+    /// <param name="lost">The conflicts the device may have lost, read before the apply.</param>
+    /// <param name="unread">Rows of a replayed answer whose canonical values were not applied (ADR-0092): the device does not know the
+    /// server's values, so every lost column is kept and none is reported as the server's.</param>
+    private static void KeepLostConflicts(ApplyContext context, List<LostConflict> lost, HashSet<(long Tid, string Key)>? unread)
     {
         var (connection, transaction) = (context.Connection, context.Transaction);
         foreach (var item in lost)
@@ -510,7 +514,8 @@ public sealed partial class G9CSqliteSyncStore
                 // A column the server already holds with the device's own value lost nothing (the reference app's night lab 2026-10-27: two devices
                 // of one user saved the same two observations in the same second; the second got «2 changes refused» for values the
                 // server already had). Only the columns whose values differ are kept; when none does, the row is simply in sync.
-                var differing = lostColumns.Where(c => !SameValue(table.Model.Columns[c.Index].Type, item.Values[c.Name], now.GetValueOrDefault(c.Name))).ToArray();
+                var unknown = unread?.Contains((table.Tid, item.Key)) == true;
+                var differing = unknown ? lostColumns : lostColumns.Where(c => !SameValue(table.Model.Columns[c.Index].Type, item.Values[c.Name], now.GetValueOrDefault(c.Name))).ToArray();
                 if (lostColumns.Length > 0 && differing.Length == 0)
                 {
                     context.Report.ConflictsSameValue++;
@@ -522,7 +527,7 @@ public sealed partial class G9CSqliteSyncStore
                 if (columns.Length > 0)
                 {
                     columnNames = string.Join(',', columns);
-                    serverValues = SerializeValues(columns.ToDictionary(c => c, c => now.GetValueOrDefault(c), StringComparer.OrdinalIgnoreCase));
+                    serverValues = unknown ? null : SerializeValues(columns.ToDictionary(c => c, c => now.GetValueOrDefault(c), StringComparer.OrdinalIgnoreCase));
                     Exec(connection, transaction,
                         $"UPDATE {table.Quoted} SET {string.Join(", ", columns.Select((c, i) => SqliteSql.Quote(c) + " = $v" + i.ToString(CultureInfo.InvariantCulture)))} " +
                         $"WHERE {table.KeyQuoted} = $k",
@@ -788,8 +793,11 @@ public sealed partial class G9CSqliteSyncStore
             }
 
             context.Report.Conflicts = result.Conflicts.Count;
-            foreach (var frame in result.CanonicalFrames) ApplyFrame(context, frame, subscriptionKey: null);
-            KeepLostConflicts(context, lost);
+            // A replayed answer (AlreadyApplied) was encoded when the batch was first sent - possibly under an older model. A section whose
+            // columns no longer match this negotiation is not applied; its rows are fetched again by key instead (ADR-0092, LES-0103).
+            var replay = result.AlreadyApplied ? new ReplayedAnswer(batch.BatchId, batch.MaxSequence) : null;
+            foreach (var frame in result.CanonicalFrames) ApplyFrame(context, frame, subscriptionKey: null, replay);
+            KeepLostConflicts(context, lost, replay?.Unread);
             SettleMergeBases(connection, transaction, batch, result);
 
             EndApply(context);

@@ -438,9 +438,12 @@ export async function applyPushResult(store: StoreInternals, batch: G9PushBatch,
 
       context.report.conflicts = result.conflicts.length;
       await context.flush();
-      for (const frame of result.canonicalFrames) await applyFrame(store, context, frame, null);
+      // A replayed answer (alreadyApplied) was encoded when the batch was first sent - possibly under an older model. A section whose
+      // columns no longer match this negotiation is not applied; its rows are fetched again by key instead (ADR-0092, LES-0103).
+      const replay = result.alreadyApplied ? { batchId: batch.batchId, maxSequence: batch.maxSequence, unread: new Set<string>() } : null;
+      for (const frame of result.canonicalFrames) await applyFrame(store, context, frame, null, replay);
       await context.flush();
-      await keepLostConflicts(store, context, lost);
+      await keepLostConflicts(store, context, lost, replay?.unread ?? null);
       await settleMergeBases(store, context, batch, result);
 
       await endApply(context);
@@ -605,7 +608,8 @@ function instant(text: string): [number, number] | null {
 }
 
 /** Twin of .NET KeepLostConflicts: the device's lost values back over the canonical rows, parked as rejections (LES-0072). */
-async function keepLostConflicts(store: StoreInternals, context: Awaited<ReturnType<typeof beginApply>>, lost: LostConflict[]): Promise<void> {
+/** `unread`: rows of a replayed answer whose canonical values were not applied (ADR-0092) - every lost column is kept, none reported as the server's. */
+async function keepLostConflicts(store: StoreInternals, context: Awaited<ReturnType<typeof beginApply>>, lost: LostConflict[], unread: Set<string> | null): Promise<void> {
   const connection = context.connection;
   for (const item of lost) {
     const table = item.table;
@@ -626,7 +630,8 @@ async function keepLostConflicts(store: StoreInternals, context: Awaited<ReturnT
     } else {
       const lostColumns = table.model.columns.map((c, i) => ({ name: c.name, i })).filter((c) => item.lostMask.testBit(c.i) && c.name in item.values);
       // LES-0085: a column the server already holds with the device's own value lost nothing; when none differs, the row is in sync.
-      const differing = lostColumns.filter((c) => !sameValue(item.values[c.name], now[c.name], table.model.columns[c.i]?.type));
+      const unknown = unread?.has(`${table.tid}:${item.key}`) === true;
+      const differing = unknown ? lostColumns : lostColumns.filter((c) => !sameValue(item.values[c.name], now[c.name], table.model.columns[c.i]?.type));
       if (lostColumns.length > 0 && differing.length === 0) {
         context.report.conflictsSameValue++;
         continue;
@@ -637,7 +642,7 @@ async function keepLostConflicts(store: StoreInternals, context: Awaited<ReturnT
         columnNames = columns.join(',');
         const server: { [column: string]: unknown } = {};
         for (const column of columns) server[column] = now[column] ?? null;
-        serverValues = serializeValues(server);
+        serverValues = unknown ? null : serializeValues(server);
         const params: { [name: string]: G9SqlValue } = { $k: key };
         columns.forEach((column, i) => (params['$v' + i] = item.values[column] as G9SqlValue));
         await connection.exec(`UPDATE ${table.quoted} SET ${columns.map((c, i) => quote(c) + ' = $v' + i).join(', ')} WHERE ${table.keyQuoted} = $k`, params);

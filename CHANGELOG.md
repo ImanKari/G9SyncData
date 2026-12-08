@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.34
+
+- **An app update no longer sticks a device whose last push answer was lost** (ADR-0092, LES-0103; .NET and TypeScript). A device
+  pushed a batch under an older model, the answer was lost, the app was updated (a synced column added) keeping its database and
+  client id; the server replays the batch's stored answer, whose canonical rows are in the OLD width, and every sync failed with
+  `<Table>: the frame has 9 columns, 10 were negotiated` - pending rows stuck for good. Now a replayed answer's section that does
+  not match the current negotiation (column count or types) is not applied: its rows are marked for a by-key fetch (`server_ver = -1`,
+  ADR-0090) that the same run performs, bringing the server's values in the current width. Warning event **20129** names the batch,
+  the table, both widths and the row count. With `KeepLostConflicts`, a conflict the device lost on such a row is kept with every lost
+  column and no server values (`details` null). A fresh answer in another width is still an error. Device-side only: no server
+  upgrade is needed, and the server's stored answers are unchanged.
+
 ## 1.5.33
 
 - **A large reconciliation downloads when this device repairs slowly** (ADR-0091; .NET and TypeScript). A field reconcile repaired

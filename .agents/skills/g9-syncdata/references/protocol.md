@@ -102,7 +102,8 @@ the commands' rows. A push may carry commands and no row frames.
 ### Push idempotency
 
 The server stores the last applied `BatchId` and its result per client in the same transaction as the apply. A request
-with `BatchId <= last` is not applied again: for `== last` the stored result is replayed with `AlreadyApplied = true`.
+with `BatchId <= last` is not applied again: for `== last` the stored result is replayed with `AlreadyApplied = true`. The replay is the bytes stored at the time, so its
+canonical frames may be in an older width after an app update; the client fetches those rows by key instead (ADR-0092).
 The client reuses a batch id until the batch is acknowledged (`client-sqlite.md`).
 
 ## Cursor

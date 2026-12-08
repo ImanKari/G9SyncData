@@ -16,7 +16,9 @@
   this order, after everything queued, in one transaction - rows of the batch in flight included since 1.5.23.
 - The acknowledgement clears `dirty` only for rows with `local_seq <= MaxSequence`; a row edited meanwhile stays dirty.
   Rejections set `rejected = 1` (until the row is edited again, `RetryRejectedAsync` or `RevertRejectedAsync`). Canonical rows from
-  the server are applied. A rejection-cap result (ADR-0078) goes through the same method: it names refusals only, so they are
+  the server are applied - except, in a REPLAYED answer (`AlreadyApplied`), a section encoded under an older negotiation (1.5.34,
+  ADR-0092): its rows get `server_ver = -1` (clean) and this run fetches them by key; event 20129. A lost conflict on such a row is
+  kept with all its lost columns and no server values. A rejection-cap result (ADR-0078) goes through the same method: it names refusals only, so they are
   parked and every other row of the batch stays pending for the next batch.
 - `RetryRejectedRowsAsync((tableId, key)[])` (1.5.22, ADR-0080): clears exactly these rejections - by SERVER table id, as a push
   result names them - in one transaction, keeping each row's `local_seq` (the engine's second push round sends them at the head of
