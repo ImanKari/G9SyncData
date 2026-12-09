@@ -221,6 +221,33 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
+    public async Task Rows_written_alone_save_only_themselves_not_every_row_loaded_or_written_before_them()
+    {
+        // A replant: every update repoints an indexed column, so each is written ALONE (ADR-0079), one SaveChanges per row. Until 1.5.36
+        // the writer loaded every existing row of the call into ONE change tracker up front and kept every written row in it, so each
+        // SaveChanges ran DetectChanges and the application's save logic (stamps, the audit trail's scan) over all of them: O(n²),
+        // 20-40 ms a row in the reference app's 2,000-row pushes. Now a row is tracked only while its own run is written (ADR-0095).
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        const int count = 400;
+        await harness.InsertPotsAsync(site, count);
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+        var pots = await harness.PotIdsAsync(site);
+        for (var i = 0; i < count; i++) await client.ExecAsync("UPDATE Pot SET Code = $p1 WHERE Id = $p0", Key(pots[i]), $"MOVED-{i:000}");
+
+        AuditInterceptor.ResetTracked(harness);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await client.SyncOkAsync();
+        output.WriteLine($"{count} updates written alone: {watch.ElapsedMilliseconds} ms, at most {AuditInterceptor.MaxTracked(harness)} rows tracked by one SaveChanges");
+
+        Assert.Equal("audited:MOVED-399", await harness.ScalarServerAsync<string>("""SELECT "Note" FROM farm."Pot" WHERE "Id" = $1""", pots[count - 1]));
+        Assert.Equal((long)count, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = $1 AND "Code" LIKE 'MOVED-%'""", site));
+        Assert.Equal(1, AuditInterceptor.MaxTracked(harness));
+        Assert.Equal(0, FailureCounter.Seen(harness));
+    }
+
+    [PostgresFact]
     public async Task Rows_claiming_a_value_the_server_already_holds_fail_alone_without_bisecting_the_push()
     {
         // A field push: 1,063 placements, 4 claiming a pot already taken - bisection rewrote the good halves again and again,
@@ -423,6 +450,12 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     {
         private int _deletes;
         private int _saves;
+        private int _maxTracked;
+
+        /// <summary>The most rows one SaveChanges saw in its change tracker since <see cref="ResetTracked" />.</summary>
+        public static int MaxTracked(SyncHarness harness) => harness.Services.GetRequiredService<AuditInterceptor>()._maxTracked;
+
+        public static void ResetTracked(SyncHarness harness) => harness.Services.GetRequiredService<AuditInterceptor>()._maxTracked = 0;
 
         public static int DeletesSeen(SyncHarness harness) => harness.Services.GetRequiredService<AuditInterceptor>()._deletes;
 
@@ -436,6 +469,9 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
             {
                 Interlocked.Increment(ref _saves);
             }
+
+            var tracked = eventData.Context!.ChangeTracker.Entries<FarmPot>().Count();
+            if (tracked > _maxTracked) _maxTracked = tracked;
 
             foreach (var entry in eventData.Context!.ChangeTracker.Entries<FarmPot>())
             {

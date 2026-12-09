@@ -80,7 +80,11 @@ public sealed partial class G9SyncHub : G9AHubBase<G9SyncHub, IG9SyncHubListener
         }
         catch (OperationCanceledException) when (aborted.IsCancellationRequested)
         {
-            throw;
+            // The caller is gone (an app killed mid-push, a lost network): its work was rolled back and nobody will read an answer.
+            // Rethrown, SignalR's dispatcher logged «Failed to invoke hub method» at Error for what is a normal end (ADR-0096). The
+            // answer below goes to a closed connection; a device that comes back resends the batch and the ledger answers it.
+            LogAbandoned(_logger, method, Context.ConnectionId);
+            return default!;
         }
         catch (Exception ex)
         {
@@ -139,4 +143,7 @@ public sealed partial class G9SyncHub : G9AHubBase<G9SyncHub, IG9SyncHubListener
 
     [LoggerMessage(EventId = 21102, Level = LogLevel.Error, Message = "G9Sync {Method} failed for {ConnectionId}")]
     private static partial void LogFailed(ILogger logger, Exception exception, string method, string connectionId);
+
+    [LoggerMessage(EventId = 21103, Level = LogLevel.Warning, Message = "G9Sync {Method} for {ConnectionId} ended unfinished: the connection closed while it ran")]
+    private static partial void LogAbandoned(ILogger logger, string method, string connectionId);
 }

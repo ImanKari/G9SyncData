@@ -79,7 +79,9 @@ The engine receives `Context.User` in `G9CSyncCaller` and resolves the auth cont
 
 A `G9CSyncException` becomes `HubException("[G9S|{code}|{0|1}] {message}")` (`G9SyncHubErrors.Format`); any other
 exception is logged and sent as `G9S-SRV-ERROR` (retryable) without internals. Streams are guarded the same way, and
-capture everything they need before the hub instance is released.
+capture everything they need before the hub instance is released. A unary call (Hello, Push, PlanPull) cancelled because its
+connection closed (an app killed mid-push) logs Warning **21103** and returns null to the closed connection: rethrown, SignalR's
+dispatcher logged «Failed to invoke hub method» at Error for a normal end (ADR-0096, `SignalRErrorPathTests.A_push_cut_off_*`).
 
 ### Pokes
 

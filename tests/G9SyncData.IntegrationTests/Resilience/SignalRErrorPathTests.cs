@@ -1,4 +1,9 @@
+using System.Collections.Concurrent;
 using G9SyncData.Client.Runs;
+using G9SyncData.Server.Model;
+using G9SyncData.Server.Pipeline;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using G9SyncData.Client.SignalR;
 using G9SyncData.IntegrationTests.Infrastructure;
 using Microsoft.AspNetCore.Builder;
@@ -93,6 +98,80 @@ public sealed class SignalRErrorPathTests(ITestOutputHelper output)
         Assert.True(result.Error!.Retryable);
         Assert.DoesNotContain(ThrowingPotValidator.Message, result.Error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(nameof(InvalidOperationException), result.Error.ToString(), StringComparison.Ordinal);
+    }
+
+    [PostgresFact]
+    public async Task A_push_cut_off_by_its_device_ends_with_a_warning_not_an_error()
+    {
+        // An app killed mid-push (the reference app's QA, 2026-12-09): the hub rethrew the cancellation and SignalR's dispatcher logged
+        // «Failed to invoke hub method 'Push'» at Error. A caller that is gone is a normal end: a warning, and nothing rethrown (ADR-0096).
+        var logs = new CapturingLoggerProvider();
+        await using var harness = await SyncHarness.CreateAsync(output, transport: SyncTransportKind.SignalR, server: s =>
+        {
+            s.Services.AddSingleton<ILoggerProvider>(logs);
+            s.AddValidator<HangingPotValidator>();
+        });
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await using var client = await harness.CreateClientAsync(configure: o => (o.MaxRetries, o.RetryBaseDelay) = (0, TimeSpan.FromMilliseconds(20)));
+        await client.Engine.SubscribeAsync("sites");
+        await client.Engine.SubscribeAsync("site-pots", SitePots(site));
+        await client.SyncOkAsync();
+        await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, 'X', 0, 0)", Key(Guid.NewGuid()), Key(site));
+
+        HangingPotValidator.Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = client.SyncAsync();
+        await HangingPotValidator.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await ((G9CSignalRSyncTransport)client.Transport).DisposeAsync();   // the device is gone
+        _ = await run;
+
+        for (var i = 0; i < 100 && !logs.Has(LogLevel.Warning, 21103); i++) await Task.Delay(100);
+        Assert.True(logs.Has(LogLevel.Warning, 21103), "The hub did not report the abandoned push.");
+        await Task.Delay(500);   // the dispatcher logs after the hub method returns
+        Assert.Empty(logs.AtLeast(LogLevel.Error));
+        Assert.Equal(0L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Code" = 'X'"""));
+    }
+
+    /// <summary>Holds a push until its caller is gone.</summary>
+    private sealed class HangingPotValidator : IG9UploadValidator
+    {
+        public static TaskCompletionSource Entered { get; set; } = new();
+
+        public bool AppliesTo(G9CSyncServerTable table) => table.LogicalName == "farm.Pot";
+
+        public async ValueTask ValidateAsync(G9CUploadStepContext context, CancellationToken cancellationToken)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+    }
+
+    /// <summary>Every server log line at Warning or above, from every category (SignalR's own included).</summary>
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        private readonly ConcurrentQueue<(string Category, LogLevel Level, int EventId, string Text)> _lines = new();
+
+        public bool Has(LogLevel level, int eventId) => _lines.Any(l => l.Level == level && l.EventId == eventId);
+
+        public IReadOnlyList<string> AtLeast(LogLevel level) => _lines.Where(l => l.Level >= level).Select(l => $"{l.Category} {l.EventId}: {l.Text}").ToList();
+
+        public ILogger CreateLogger(string categoryName) => new Logger(this, categoryName);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Logger(CapturingLoggerProvider owner, string category) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (IsEnabled(logLevel)) owner._lines.Enqueue((category, logLevel, eventId.Id, formatter(state, exception) + (exception is null ? "" : " " + exception.GetType().Name)));
+            }
+        }
     }
 
     [PostgresFact]

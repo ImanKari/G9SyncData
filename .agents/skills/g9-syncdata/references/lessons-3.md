@@ -1,4 +1,4 @@
-# Lessons LES-0071 … LES-0105
+# Lessons LES-0071 … LES-0106
 
 Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed cost. How lessons are written: `lessons.md`.
 
@@ -39,3 +39,4 @@ Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed c
 | 0103 | Whatever the server STORES and replays later (a push answer, a pull token) was encoded under the model of its time: check it against the current negotiation before decoding it. A frame carries column types, not names - compare count and types, and when they differ fetch the values again instead of failing (ADR-0092) | an app update that added a synced column stuck every device whose last push answer had been lost: the replayed answer failed every sync |
 | 0104 | A learned "ms per row" from runs of any size is mostly their fixed cost: learn the fixed part and the rate apart, and check a learned rate against one large real run before a decision weighs it | 5,737 rows in 21.3 s taught 3,552 ms per 1,000; the 477,512-row snapshot applied at ≈185, and the repair-or-download rule kept repairing (ADR-0093) |
 | 0105 | Bisection costs log₂(n) rewrites of the GOOD rows per bad row: when a cheap query can name the rows likely to fail, write them alone first and keep bisection for what it misses | 4 taken pots in 1,063 rows: 27 failed SaveChanges, 42 s (ADR-0094) |
+| 0106 | An ORM unit of work costs per TRACKED entity, not per changed one: when a writer saves in many small steps, clear what it no longer needs between them, or every step pays for all the earlier ones | the EF writer's rows written alone rescanned every row of the call: 400 rows 2.05 s → 0.70 s with a trivial interceptor, far more under an app's audit trail (ADR-0095) |

@@ -11,8 +11,8 @@ using Microsoft.Extensions.DependencyInjection;
 namespace G9SyncData.Server.EfCore;
 
 /// <summary>
-///     Writes uploaded rows through the application's <see cref="DbContext" /> (ADR-0025 row path): entities are loaded and
-///     tracked, only the columns the conflict policy decided to apply are set, and <c>SaveChangesAsync</c> runs — so the
+///     Writes uploaded rows through the application's <see cref="DbContext" /> (ADR-0025 row path): entities are loaded, attached
+///     when their row is written (each SaveChanges tracks only its own rows, ADR-0095), only the columns the conflict policy decided to apply are set, and <c>SaveChangesAsync</c> runs — so the
 ///     application's SaveChanges override, interceptors, audit stamping and validation apply to device writes exactly as to
 ///     writes made by the application itself.
 ///     <para>
@@ -91,12 +91,17 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
             ? new G9COrderedSegments(indexes)
             : null;
 
+        // The existing rows are loaded UNTRACKED and each is attached only when its row is written; every intermediate SaveChanges
+        // clears the tracker. A SaveChanges runs DetectChanges and the application's save logic (stamps, an audit trail's scan) over
+        // EVERYTHING tracked: until 1.5.36 that was every row of the call, loaded up front, plus every row already written - so a
+        // call whose rows are written alone (a replant: each update repoints an indexed column) cost O(n²), 20-40 ms a row at
+        // 2,000 rows in the reference app (ADR-0095). Now one SaveChanges sees its own run and nothing else.
         foreach (var row in rows)
         {
             var step = segments?.Add(row);
             if (step == G9COrderedSegments.Step.NewRun || (step == G9COrderedSegments.Step.Alone && segments!.Pending > 0))
             {
-                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
                 if (step == G9COrderedSegments.Step.Alone) segments!.Written();
             }
 
@@ -121,16 +126,24 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
             }
             else
             {
+                // Attach walks the graph (owned JSON documents included) as Unchanged; Apply then marks only the written columns.
+                db.Attach(entity);
                 Apply(plan, db.Entry(entity), row);
             }
 
             // Written alone, in its place: an ordered table without index metadata, or a row that may touch a value it does not name.
             if (context.Ordered && (segments is null || step == G9COrderedSegments.Step.Alone))
             {
-                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
             }
         }
 
+        await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes what is tracked and forgets it, so the next SaveChanges scans only its own rows (ADR-0095).</summary>
+    private static async Task SaveRunAsync(DbContext db, CancellationToken cancellationToken)
+    {
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         db.ChangeTracker.Clear();
     }
@@ -384,7 +397,8 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
             var filter = Expression.Lambda<Func<TEntity, bool>>(contains, row);
 
             var getter = Key.GetGetter();
-            foreach (var entity in await db.Set<TEntity>().IgnoreQueryFilters().Where(filter).ToListAsync(cancellationToken).ConfigureAwait(false))
+            // Untracked: the writer attaches each entity when its row is written (ADR-0095).
+            foreach (var entity in await db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking().Where(filter).ToListAsync(cancellationToken).ConfigureAwait(false))
             {
                 result[getter.GetClrValue(entity)!] = entity;
             }

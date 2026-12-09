@@ -2,6 +2,19 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.36
+
+- **Rows written alone through EF Core no longer rescan every row before them** (ADR-0095, LES-0106; `G9SyncData.Server.EfCore`).
+  On an ordered table (ADR-0079) a row that writes an indexed column, such as a replant repointing a placement, is its own SaveChanges.
+  The writer kept every existing row of the call (loaded up front) and every row already written in ONE change tracker. Each
+  SaveChanges then ran DetectChanges and the application's save logic (stamps, an audit trail's scan) over all of them: O(n²), 20-40 ms
+  a row in 2,000-row pushes. Existing rows are now loaded untracked and attached when written, and the tracker is cleared after every
+  intermediate SaveChanges. Same writes, same order, same SaveChanges logic. 400 such rows with a trivial interceptor: 2.05 s → 0.70 s.
+  Server-side only.
+- **A push cut off by its device ends with a warning, not an error** (ADR-0096; `G9SyncData.Server.SignalR`). A unary hub call
+  (Hello, Push, PlanPull) cancelled because its connection closed now logs Warning **21103** and returns quietly. Before, the
+  rethrown cancellation made SignalR log «Failed to invoke hub method» at Error. Server-side only.
+
 ## 1.5.35
 
 - **The repair-or-download rule learns real per-row rates** (ADR-0093, LES-0104; .NET and TypeScript). A device's download and apply

@@ -85,6 +85,11 @@ DISTINCT - read at startup by `ReadUniqueIndexesAsync`) and writes RUNS (`G9COrd
 `SaveChanges`, a second claim of a value in the next run, an update writing an indexed or predicate column (a release it cannot name)
 alone in its place. `UniqueIndexes` is null - strictly one `SaveChanges` per row, as until 1.5.21 - when `OrderedApply(true)` was set
 explicitly or an index has an expression.
+⛔ **One SaveChanges tracks only its own run** (ADR-0095, 1.5.36): the EF writer loads existing rows untracked, attaches each when its
+row is written and clears the tracker after every intermediate SaveChanges. DetectChanges and the app's save logic (stamps, an audit
+trail's scan) run over everything tracked, so a tracker holding the whole call made rows written alone O(n²): a replant of 2,000
+placements took 20-40 ms a row. Test: `EfCoreRowWriterTests.Rows_written_alone_save_only_themselves_*` (400 rows: 2.05 s → 0.70 s).
+The writer's own cost for 2,000 plain inserts is ~0.36 ms a row for the whole sync; more than that is the app's SaveChanges logic.
 
 **Commands** (ADR-0025, `G9CPostgresSyncStore.Commands.cs`) run between step 2 and step 3: outcomes already in
 `g9sync.commands (client_id, command_id, …, status, code, message, result, executed_at)` are returned as stored; every other command
