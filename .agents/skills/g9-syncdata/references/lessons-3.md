@@ -1,4 +1,4 @@
-# Lessons LES-0071 … LES-0106
+# Lessons LES-0071 … LES-0108
 
 Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed cost. How lessons are written: `lessons.md`.
 
@@ -40,3 +40,5 @@ Load, concurrency, conflicts, the Dotmim cut-over, copies and the push's fixed c
 | 0104 | A learned "ms per row" from runs of any size is mostly their fixed cost: learn the fixed part and the rate apart, and check a learned rate against one large real run before a decision weighs it | 5,737 rows in 21.3 s taught 3,552 ms per 1,000; the 477,512-row snapshot applied at ≈185, and the repair-or-download rule kept repairing (ADR-0093) |
 | 0105 | Bisection costs log₂(n) rewrites of the GOOD rows per bad row: when a cheap query can name the rows likely to fail, write them alone first and keep bisection for what it misses | 4 taken pots in 1,063 rows: 27 failed SaveChanges, 42 s (ADR-0094) |
 | 0106 | An ORM unit of work costs per TRACKED entity, not per changed one: when a writer saves in many small steps, clear what it no longer needs between them, or every step pays for all the earlier ones | the EF writer's rows written alone rescanned every row of the call: 400 rows 2.05 s → 0.70 s with a trivial interceptor, far more under an app's audit trail (ADR-0095) |
+| 0107 | A "quiet" return of null from a shared guard changes the contract of EVERY caller of that guard: read each one for code after the call that uses the answer, and test the case per method, not once for the guard | 1.5.36 tested the abandoned Push only; Hello read `result.Error` after the same guard and threw a NullReferenceException at Error - the line the change was meant to remove (ADR-0096, fixed in 1.5.37) |
+| 0108 | Cancelling a run while it PUSHES wastes the batch, it does not stop it: the server finishes and commits it, the device never applies the answer, and the next run sends the whole body again to be answered «already applied». Pre-empt a run after its push, not during it | the reference app's person-started runs pre-empted the automatic run mid-push (`G9S-CANCELED … Pushing`): every first 2,000-row batch was applied once and uploaded twice |

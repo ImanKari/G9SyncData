@@ -64,6 +64,10 @@ one), and `pg_ctl -w start` from a tool that waits for the child's output pipe h
 launch it detached with a log file. Without `-E UTF8` Windows makes a WIN1252 cluster and the Persian keys of
 `KeyTypesEndToEndTests` fail with `22P05`; and `pg_isready` on a port proves nothing about WHOSE server it is (15433 can be a
 password-protected Docker one: the suite then skips everything - `Get-NetTCPConnection -LocalPort` names the owner).
+⛔ On a Windows workstation the full suite against a local cluster gives a few random database timeouts (`Timeout during reading
+attempt`, a different 4-12 tests each run) - the released 1.5.35 failed 9 the same way on 2026-12-09. Before blaming a change, re-run
+the failed tests alone and run the previous tag's suite on the same server; drop the `g9t_%` databases the failures leave (psql on
+Windows ends `-At` lines with `\r`: `tr -d '\r'` before reusing a name).
 
 ## Coverage
 

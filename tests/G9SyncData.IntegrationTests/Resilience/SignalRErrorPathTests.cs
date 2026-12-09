@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using G9SyncData.Client.Runs;
+using G9SyncData.Protocol;
+using G9SyncData.Server.Auth;
 using G9SyncData.Server.Model;
 using G9SyncData.Server.Pipeline;
 using Microsoft.Extensions.DependencyInjection;
@@ -130,6 +132,46 @@ public sealed class SignalRErrorPathTests(ITestOutputHelper output)
         await Task.Delay(500);   // the dispatcher logs after the hub method returns
         Assert.Empty(logs.AtLeast(LogLevel.Error));
         Assert.Equal(0L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Code" = 'X'"""));
+    }
+
+    [PostgresFact]
+    public async Task A_hello_cut_off_by_its_device_ends_with_a_warning_not_an_error()
+    {
+        // 1.5.36 ended an abandoned Hello quietly in the guard and then dereferenced the null answer in Hello itself: a
+        // NullReferenceException logged «Failed to invoke hub method 'Hello'» at Error (the reference app's device, app killed mid-sync).
+        var logs = new CapturingLoggerProvider();
+        await using var harness = await SyncHarness.CreateAsync(output, transport: SyncTransportKind.SignalR, server: s =>
+        {
+            s.Services.AddSingleton<ILoggerProvider>(logs);
+            s.AddConnectGate<HangingConnectGate>();
+        });
+        await using var client = await harness.CreateClientAsync(configure: o => (o.MaxRetries, o.RetryBaseDelay) = (0, TimeSpan.FromMilliseconds(20)));
+        await client.Engine.SubscribeAsync("sites");
+
+        HangingConnectGate.Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = client.SyncAsync();
+        await HangingConnectGate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await ((G9CSignalRSyncTransport)client.Transport).DisposeAsync();   // the device is gone while Hello runs
+        _ = await run;
+
+        for (var i = 0; i < 100 && !logs.Has(LogLevel.Warning, 21103); i++) await Task.Delay(100);
+        Assert.True(logs.Has(LogLevel.Warning, 21103), "The hub did not report the abandoned Hello.");
+        await Task.Delay(500);   // the dispatcher logs after the hub method returns
+        Assert.Empty(logs.AtLeast(LogLevel.Error));
+    }
+
+    /// <summary>Holds a Hello until its caller is gone (armed by setting <see cref="Entered" />).</summary>
+    private sealed class HangingConnectGate : IG9SyncConnectGate
+    {
+        public static TaskCompletionSource? Entered { get; set; }
+
+        public async ValueTask<G9DtSyncError?> CheckAsync(G9CSyncCaller caller, G9DtHelloRequest request, CancellationToken cancellationToken)
+        {
+            if (Entered is not { } entered) return null;
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return null;
+        }
     }
 
     /// <summary>Holds a push until its caller is gone.</summary>

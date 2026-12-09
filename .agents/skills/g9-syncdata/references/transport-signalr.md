@@ -81,7 +81,9 @@ A `G9CSyncException` becomes `HubException("[G9S|{code}|{0|1}] {message}")` (`G9
 exception is logged and sent as `G9S-SRV-ERROR` (retryable) without internals. Streams are guarded the same way, and
 capture everything they need before the hub instance is released. A unary call (Hello, Push, PlanPull) cancelled because its
 connection closed (an app killed mid-push) logs Warning **21103** and returns null to the closed connection: rethrown, SignalR's
-dispatcher logged «Failed to invoke hub method» at Error for a normal end (ADR-0096, `SignalRErrorPathTests.A_push_cut_off_*`).
+dispatcher logged «Failed to invoke hub method» at Error for a normal end (ADR-0096, `SignalRErrorPathTests.A_push_cut_off_*`,
+`A_hello_cut_off_*`). ⛔ A hub method that uses the guarded answer must check it for null first: 1.5.36's Hello read `result.Error`
+and threw a NullReferenceException (fixed in 1.5.37); Hello's group joining, after the guard, ends the same quiet way.
 
 ### Pokes
 

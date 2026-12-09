@@ -38,11 +38,25 @@ public sealed partial class G9SyncHub : G9AHubBase<G9SyncHub, IG9SyncHubListener
         IReadOnlyList<G9DtNegotiatedTable> negotiated = [];
         var result = await GuardAsync(G9SyncProtocol.Methods.Hello, ct => _engine.HelloAsync(CreateCaller(), request, tables => negotiated = tables, ct))
             .ConfigureAwait(false);
+
+        // Null: the connection closed while Hello ran (ADR-0096) - no groups to join, nobody to answer. Until 1.5.37 this line
+        // dereferenced it and the NullReferenceException brought back the very Error the quiet end removes.
+        if (result is null) return result!;
         if (_options.EnablePokes && result.Error is null)
         {
-            foreach (var table in negotiated.Where(t => t.Direction != G9ESyncDirection.UploadOnly))   // nothing to download, nothing to poke
+            var aborted = Context.ConnectionAborted;
+            try
             {
-                await Groups.AddToGroupAsync(Context.ConnectionId, G9SyncProtocol.TableGroup(table.Name), Context.ConnectionAborted).ConfigureAwait(false);
+                foreach (var table in negotiated.Where(t => t.Direction != G9ESyncDirection.UploadOnly))   // nothing to download, nothing to poke
+                {
+                    await Groups.AddToGroupAsync(Context.ConnectionId, G9SyncProtocol.TableGroup(table.Name), aborted).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (aborted.IsCancellationRequested)
+            {
+                // Closed after the engine answered, while the groups were joined: the same quiet end as inside the guard.
+                LogAbandoned(_logger, G9SyncProtocol.Methods.Hello, Context.ConnectionId);
+                return null!;
             }
         }
 

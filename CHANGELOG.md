@@ -2,6 +2,14 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.37
+
+- **A Hello cut off by its device no longer throws after the quiet end** (ADR-0096, LES-0107; `G9SyncData.Server.SignalR`). 1.5.36
+  ended an abandoned call with Warning 21103 and a null answer. Hello then read `result.Error` and threw a NullReferenceException,
+  and SignalR logged «Failed to invoke hub method 'Hello'» at Error. Seen on a device killed mid-sync. Hello now checks for the null
+  answer. A connection that closes while Hello joins its poke groups ends the same quiet way. Push and PlanPull were not affected.
+  Server-side only.
+
 ## 1.5.36
 
 - **Rows written alone through EF Core no longer rescan every row before them** (ADR-0095, LES-0106; `G9SyncData.Server.EfCore`).
