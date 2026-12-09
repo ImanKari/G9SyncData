@@ -11,8 +11,8 @@ using Microsoft.Extensions.DependencyInjection;
 namespace G9SyncData.Server.EfCore;
 
 /// <summary>
-///     Writes uploaded rows through the application's <see cref="DbContext" /> (ADR-0025 row path): entities are loaded, attached
-///     when their row is written (each SaveChanges tracks only its own rows, ADR-0095), only the columns the conflict policy decided to apply are set, and <c>SaveChangesAsync</c> runs — so the
+///     Writes uploaded rows through the application's <see cref="DbContext" /> (ADR-0025 row path): entities are loaded and tracked
+///     one run at a time, just before the run is written (each SaveChanges tracks only its own rows, ADR-0095), only the columns the conflict policy decided to apply are set, and <c>SaveChangesAsync</c> runs — so the
 ///     application's SaveChanges override, interceptors, audit stamping and validation apply to device writes exactly as to
 ///     writes made by the application itself.
 ///     <para>
@@ -76,69 +76,78 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
         var plan = Plan(db.Model, context.Table, problems)
                    ?? throw new G9CSyncException(G9SyncErrorCodes.ModelInvalid, string.Join("; ", problems));
 
-        var existing = await plan.LoadAsync(db, rows.Where(r => r.Exists || r.Op == G9ERowWriteOp.Delete).Select(r => plan.ConvertKey(r.KeyValue)).ToList(),
-            cancellationToken).ConfigureAwait(false);
-
         // An ordered table is written in device order (G9CRowWriteContext.Ordered): EF sorts one SaveChanges by its own rules, and a
         // partial unique index (a release by a flag, a claim by an insert) is invisible to them. Until 1.5.22 that meant one
-        // SaveChanges PER ROW - a round trip each, and DetectChanges plus the context's SaveChanges logic over every row tracked so
-        // far, so n rows cost O(n²): 1,243 placements of one bulk planting. Now rows that touch distinct values of the table's unique
-        // indexes are written together (G9COrderedSegments, ADR-0079); a row that may touch a value it does not name is written alone,
-        // in its place. Without index metadata (OrderedApply(true), an expression index) every row is still written alone.
-        // A delete never claims a unique value, but in a call that also upserts it may release one: such a mixed call stays strict.
+        // SaveChanges PER ROW. Now rows that touch distinct values of the table's unique indexes are written together
+        // (G9COrderedSegments, ADR-0079); a row that may touch a value it does not name is written alone, in its place. Without index
+        // metadata (OrderedApply(true), an expression index) every row is still written alone. A delete never claims a unique value,
+        // but in a call that also upserts it may release one: such a mixed call stays strict.
         var segments = context.Ordered && context.UniqueIndexes is { } indexes
                        && !(rows.Any(r => r.Op == G9ERowWriteOp.Delete) && rows.Any(r => r.Op == G9ERowWriteOp.Upsert))
             ? new G9COrderedSegments(indexes)
             : null;
 
-        // The existing rows are loaded UNTRACKED and each is attached only when its row is written; every intermediate SaveChanges
-        // clears the tracker. A SaveChanges runs DetectChanges and the application's save logic (stamps, an audit trail's scan) over
-        // EVERYTHING tracked: until 1.5.36 that was every row of the call, loaded up front, plus every row already written - so a
-        // call whose rows are written alone (a replant: each update repoints an indexed column) cost O(n²), 20-40 ms a row at
-        // 2,000 rows in the reference app (ADR-0095). Now one SaveChanges sees its own run and nothing else.
+        // The rows are cut into RUNS first - each run is one SaveChanges - and every run loads its own existing rows TRACKED just
+        // before it is written, then the tracker is cleared (ADR-0095). A SaveChanges runs DetectChanges and the application's save
+        // logic (stamps, an audit trail's scan) over EVERYTHING tracked: until 1.5.35 that was every row of the call, loaded up front,
+        // plus every row already written, so rows written alone (a replant: each update repoints an indexed column) cost O(n²), 20-40
+        // ms a row at 2,000 rows in the reference app. 1.5.36-1.5.37 loaded untracked and attached later, which loses the SHADOW
+        // ordinal keys EF gives the items of an owned JSON collection (OwnsMany(...).ToJson()): every update or delete of such a row
+        // failed (LES-0109). Loading per run keeps both: a tracking query, and a tracker holding one run.
+        var runs = new List<List<G9CRowWrite>>();
+        var run = new List<G9CRowWrite>();
         foreach (var row in rows)
         {
             var step = segments?.Add(row);
             if (step == G9COrderedSegments.Step.NewRun || (step == G9COrderedSegments.Step.Alone && segments!.Pending > 0))
             {
-                await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
+                runs.Add(run);
+                run = [];
                 if (step == G9COrderedSegments.Step.Alone) segments!.Written();
             }
 
-            var key = plan.ConvertKey(row.KeyValue);
-            existing.TryGetValue(key, out var entity);
-            if (row.Op == G9ERowWriteOp.Delete)
-            {
-                if (entity is not null) db.Remove(entity);
-                continue;
-            }
-
-            if (entity is null)
-            {
-                entity = plan.CreateInstance();
-                db.Entry(entity).Property(plan.Key.Name).CurrentValue = key;
-
-                // Add, not Entry(entity).State = Added: Add walks the graph, so owned instances the constructor created (a JSON
-                // document's default, e.g. the reference server's AttachmentCount) are tracked and saved with the row. Setting the state tracks
-                // the root only, and the owned column is written as NULL (LES-0034).
-                db.Add(entity);
-                Apply(plan, db.Entry(entity), row);
-            }
-            else
-            {
-                // Attach walks the graph (owned JSON documents included) as Unchanged; Apply then marks only the written columns.
-                db.Attach(entity);
-                Apply(plan, db.Entry(entity), row);
-            }
+            run.Add(row);
 
             // Written alone, in its place: an ordered table without index metadata, or a row that may touch a value it does not name.
             if (context.Ordered && (segments is null || step == G9COrderedSegments.Step.Alone))
             {
-                await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
+                runs.Add(run);
+                run = [];
             }
         }
 
-        await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
+        runs.Add(run);
+        foreach (var batch in runs)
+        {
+            if (batch.Count == 0) continue;
+            var existing = await plan.LoadAsync(db, batch.Where(r => r.Exists || r.Op == G9ERowWriteOp.Delete).Select(r => plan.ConvertKey(r.KeyValue)).ToList(),
+                cancellationToken).ConfigureAwait(false);
+            foreach (var row in batch)
+            {
+                var key = plan.ConvertKey(row.KeyValue);
+                existing.TryGetValue(key, out var entity);
+                if (row.Op == G9ERowWriteOp.Delete)
+                {
+                    if (entity is not null) db.Remove(entity);
+                    continue;
+                }
+
+                if (entity is null)
+                {
+                    entity = plan.CreateInstance();
+                    db.Entry(entity).Property(plan.Key.Name).CurrentValue = key;
+
+                    // Add, not Entry(entity).State = Added: Add walks the graph, so owned instances the constructor created (a JSON
+                    // document's default, e.g. the reference server's AttachmentCount) are tracked and saved with the row. Setting the state
+                    // tracks the root only, and the owned column is written as NULL (LES-0034).
+                    db.Add(entity);
+                }
+
+                Apply(plan, db.Entry(entity), row);
+            }
+
+            await SaveRunAsync(db, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Writes what is tracked and forgets it, so the next SaveChanges scans only its own rows (ADR-0095).</summary>
@@ -397,8 +406,8 @@ public sealed class G9CEfCoreRowWriter<TContext> : IG9RowWriter
             var filter = Expression.Lambda<Func<TEntity, bool>>(contains, row);
 
             var getter = Key.GetGetter();
-            // Untracked: the writer attaches each entity when its row is written (ADR-0095).
-            foreach (var entity in await db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking().Where(filter).ToListAsync(cancellationToken).ConfigureAwait(false))
+            // Tracked: a tracking query sets the shadow ordinal keys of owned JSON collection items (LES-0109). Loaded per run (ADR-0095).
+            foreach (var entity in await db.Set<TEntity>().IgnoreQueryFilters().Where(filter).ToListAsync(cancellationToken).ConfigureAwait(false))
             {
                 result[getter.GetClrValue(entity)!] = entity;
             }

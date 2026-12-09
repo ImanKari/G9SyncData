@@ -87,6 +87,39 @@ public sealed class EfCoreJsonAndComplexWriteTests(ITestOutputHelper output)
         Assert.Equal(1, await harness.ScalarServerAsync<int>("""SELECT ("Tally"->>'Total')::int FROM farm."Pot" WHERE "Id" = $1""", fine));
     }
 
+    [PostgresFact]
+    public async Task Rows_with_an_owned_json_collection_are_updated_and_deleted_through_the_applications_context()
+    {
+        // 1.5.36 (ADR-0095 as first written) loaded existing rows AsNoTracking and attached them later: the items of an owned JSON
+        // collection (OwnsMany(...).ToJson(), the reference app's task check list) are keyed by a synthesized SHADOW ordinal that only
+        // a tracking query sets, so every update or delete of such a row failed the whole push, retried for ever. Rows are now loaded
+        // TRACKED, per run, just before they are written.
+        var saved = new SavedTallies();
+        await using var harness = await CreateHarnessAsync(saved);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        var edited = Guid.NewGuid();
+        var deleted = Guid.NewGuid();
+        const string seed = """
+            INSERT INTO farm."Pot" ("Id", "SiteId", "Code", "Status", "Tally")
+            VALUES ($1, $2, $3, 0, '{"Total": 1, "Tags": [], "Notes": [{"Text": "first"}, {"Text": "second"}]}')
+            """;
+        await harness.ExecServerAsync(seed, edited, site, "EDIT-ME");
+        await harness.ExecServerAsync(seed, deleted, site, "DELETE-ME");
+        await using var client = await SubscribedClientAsync(harness, site);
+
+        await client.ExecAsync("UPDATE Pot SET Dimensions_Width = 7 WHERE Id = $p0", Key(edited));
+        await client.ExecAsync("""UPDATE Pot SET Tally = '{"Total":2,"Tags":[],"Notes":[{"Text":"only"}]}' WHERE Id = $p0""", Key(edited));
+        await client.ExecAsync("DELETE FROM Pot WHERE Id = $p0", Key(deleted));
+        await client.SyncOkAsync();
+
+        Assert.Equal(7, await harness.ScalarServerAsync<int>("""SELECT "Dimensions_Width" FROM farm."Pot" WHERE "Id" = $1""", edited));
+        Assert.Equal("only", await harness.ScalarServerAsync<string>("""SELECT "Tally"->'Notes'->0->>'Text' FROM farm."Pot" WHERE "Id" = $1""", edited));
+        Assert.Equal(1, await harness.ScalarServerAsync<int>("""SELECT jsonb_array_length("Tally"->'Notes') FROM farm."Pot" WHERE "Id" = $1""", edited));
+        Assert.Equal(0L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = $1""", deleted));
+        Assert.Equal(0, (await client.Engine.GetPendingSummaryAsync()).TotalRows);
+    }
+
     // ================================================================ fixture
 
     private Task<SyncHarness> CreateHarnessAsync(SavedTallies saved) => SyncHarness.CreateAsync(output,
@@ -185,7 +218,11 @@ internal sealed class JsonFarmDbContext(DbContextOptions<JsonFarmDbContext> opti
         {
             pot.ToTable("Pot");
             pot.Property(p => p.Weight).HasColumnType("numeric(18,4)");
-            pot.OwnsOne(p => p.Tally, tally => tally.ToJson());
+            pot.OwnsOne(p => p.Tally, tally =>
+            {
+                tally.ToJson();
+                tally.OwnsMany(t => t.Notes);   // an owned collection: EF keys its items by a SHADOW ordinal held only by the change tracker
+            });
             pot.Navigation(p => p.Tally).IsRequired();
             pot.ComplexProperty(p => p.Dimensions);
         });
@@ -217,6 +254,12 @@ internal sealed class JsonPotTally
 {
     public int Total { get; set; }
     public List<string> Tags { get; set; } = [];
+    public List<JsonPotNote> Notes { get; set; } = [];
+}
+
+internal sealed class JsonPotNote
+{
+    public string Text { get; set; } = "";
 }
 
 internal sealed class JsonPotDimensions
