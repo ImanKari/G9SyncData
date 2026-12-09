@@ -152,6 +152,75 @@ public sealed class G9CSyncRun
     internal CancellationTokenSource Cancellation { get; }
     internal bool Preempted { get; set; }
 
+    private readonly Lock _holdGate = new();
+    private int _holds;
+    private bool _preemptPending;
+
+    /// <summary>
+    ///     Pre-empts the run for a higher-priority one (1.5.39, ADR-0097): at once, unless a push batch is in flight - then when that
+    ///     batch's answer has been applied. Cancelled mid-push, the batch was committed by the server, never applied here, and sent
+    ///     again whole by the next run only to be answered «already applied» (the reference app: 2,000 rows applied in 35 s, uploaded twice).
+    /// </summary>
+    internal void Preempt()
+    {
+        lock (_holdGate)
+        {
+            Preempted = true;
+            if (_holds > 0)
+            {
+                _preemptPending = true;
+                _ = CancelIfStillPendingAsync();
+                return;
+            }
+        }
+
+        Cancel();   // outside the lock: cancellation runs callbacks synchronously (LES-0036)
+    }
+
+    /// <summary>
+    ///     How long a pre-emption waits for a push batch in flight. A batch whose answer never comes (a dead link the transport has not
+    ///     noticed yet) must not hold a person's run for the whole push timeout.
+    /// </summary>
+    internal static TimeSpan PreemptionGrace { get; set; } = TimeSpan.FromMinutes(2);
+
+    private async Task CancelIfStillPendingAsync()
+    {
+        await Task.Delay(PreemptionGrace).ConfigureAwait(false);
+        bool cancel;
+        lock (_holdGate)
+        {
+            cancel = _preemptPending;
+            _preemptPending = false;
+        }
+
+        if (cancel) Cancel();
+    }
+
+    /// <summary>Defers pre-emption (never an explicit <see cref="Cancel" />) until the returned scope is disposed.</summary>
+    internal PreemptionHold HoldPreemption()
+    {
+        lock (_holdGate) _holds++;
+        return new PreemptionHold(this);
+    }
+
+    private void ReleaseHold()
+    {
+        bool cancel;
+        lock (_holdGate)
+        {
+            _holds--;
+            cancel = _holds == 0 && _preemptPending;
+            if (cancel) _preemptPending = false;
+        }
+
+        if (cancel) Cancel();
+    }
+
+    internal readonly struct PreemptionHold(G9CSyncRun run) : IDisposable
+    {
+        public void Dispose() => run.ReleaseHold();
+    }
+
     public IAsyncEnumerable<G9DtSyncProgress> ReadProgressAsync(CancellationToken cancellationToken = default) =>
         _progress.Reader.ReadAllAsync(cancellationToken);
 

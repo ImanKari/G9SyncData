@@ -666,6 +666,10 @@ public sealed partial class G9CSyncEngine
                     .ToList(),
                 FrameVersion = _options.MaxFrameVersion
             };
+            // From the send to the applied answer, a pre-emption waits (ADR-0097): the server commits a batch it has received, so a run
+            // cancelled here only makes the next run upload the whole batch again to be answered «already applied». An explicit
+            // cancel still stops at once. Released at the end of this iteration, before the next batch is built.
+            using var preemptionHold = Volatile.Read(ref _current)?.HoldPreemption();
             G9DtPushResult result;
             try
             {

@@ -248,12 +248,12 @@ export class G9SyncEngine {
     const current = this._current;
     let preempted: G9SyncRun | null = null;
     if (current !== null && current.request.priority === G9ESyncPriority.Background && resolved.priority > G9ESyncPriority.Background) {
-      current.preempted = true;
+      // preempt() sets `preempted`; a push batch in flight defers the cancel until its answer is applied (ADR-0097).
       preempted = current;
     }
     this._signal();
     if (preempted) {
-      preempted.cancel();
+      preempted.preempt();
       this._log('information', 20001, `Background run ${preempted.runId} pre-empted by run ${run.runId}`);
     }
     return run;
@@ -1175,89 +1175,99 @@ export class G9SyncEngine {
     const targetRows = Math.max(1, serverMaxRows > 0 ? Math.min(wantedRows, serverMaxRows) : wantedRows);
     let batchRows = targetRows;
     const batchBytes = serverMaxBytes > 0 ? Math.floor(serverMaxBytes * 0.9) : Number.MAX_SAFE_INTEGER;
-    for (;;) {
-      const batch = await this._store.buildPushBatch(negotiated, batchRows, batchBytes, ct);
-      if (!batch) break;
-      rejected += batch.rejectedLocally;
-      if (batch.rowCount === 0 && batch.commands.length === 0) break; // only rows that can never be uploaded were left
+    // A pre-emption waits from a batch's send to its applied answer (ADR-0097, twin of the .NET push loop); released before the next
+    // batch is built, and when the loop ends.
+    let releaseHold: () => void = () => undefined;
+    try {
+      for (;;) {
+        releaseHold();
+        releaseHold = () => undefined;
+        const batch = await this._store.buildPushBatch(negotiated, batchRows, batchBytes, ct);
+        if (!batch) break;
+        rejected += batch.rejectedLocally;
+        if (batch.rowCount === 0 && batch.commands.length === 0) break; // only rows that can never be uploaded were left
 
-      const request: G9DtPushRequest = {
-        clientId: this._clientId,
-        batchId: batch.batchId,
-        subscriptions: references,
-        tables: batch.tables.slice(),
-        commands: batch.commands.slice(),
-        // Canonical rows come back in the columns the DEVICE holds (LES-0035).
-        heldTables: negotiated
-          .filter((t) => batch.commands.length > 0 || batch.tables.some((p) => p.tableId === t.tableId))
-          .map((t) => ({ tableId: t.tableId, columns: t.columns.map((c) => c.name) })),
-        frameVersion: this._options.maxFrameVersion,
-      };
-      let result: G9DtPushResult;
-      try {
-        result = await this._withRetry((token) => this._transport.push(request, toChunks(batch), token), ct);
-        if (result.error && result.error.code === G9SyncErrorCodes.RejectTooMany && result.rejections.length > 0) {
-          // Rolled back for the rejection cap AND the refused rows named (ADR-0078, 1.5.22): park exactly those, send the rest at once.
-          const parked = await this._store.applyPushResult(batch, result, ct);
-          if (parked.rejected > 0) {
-            rejected += parked.rejected;
+        const request: G9DtPushRequest = {
+          clientId: this._clientId,
+          batchId: batch.batchId,
+          subscriptions: references,
+          tables: batch.tables.slice(),
+          commands: batch.commands.slice(),
+          // Canonical rows come back in the columns the DEVICE holds (LES-0035).
+          heldTables: negotiated
+            .filter((t) => batch.commands.length > 0 || batch.tables.some((p) => p.tableId === t.tableId))
+            .map((t) => ({ tableId: t.tableId, columns: t.columns.map((c) => c.name) })),
+          frameVersion: this._options.maxFrameVersion,
+        };
+        releaseHold = this._current?.holdPreemption() ?? releaseHold;
+        let result: G9DtPushResult;
+        try {
+          result = await this._withRetry((token) => this._transport.push(request, toChunks(batch), token), ct);
+          if (result.error && result.error.code === G9SyncErrorCodes.RejectTooMany && result.rejections.length > 0) {
+            // Rolled back for the rejection cap AND the refused rows named (ADR-0078, 1.5.22): park exactly those, send the rest at once.
+            const parked = await this._store.applyPushResult(batch, result, ct);
+            if (parked.rejected > 0) {
+              rejected += parked.rejected;
+              this._log(
+                'warning',
+                20031,
+                `Push batch ${batch.batchId} of ${batch.rowCount} rows was rolled back for too many rejections; parked the ${parked.rejected} refused row(s) the server named and sending the rest again`,
+              );
+              if (deferred) {
+                if (waiting.length > 0) cureSeen = true;
+                for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
+              }
+              continue;
+            }
+          }
+          if (result.error) throw syncErrorToException(result.error);
+        } catch (exception) {
+          if (isSyncException(exception) && exception.code === G9SyncErrorCodes.RejectTooMany && batchRows > 1 && batch.rowCount > 1) {
+            // The server rolled the WHOLE push back for too many rejections and (before 1.5.22) did not say which (ADR-0063): halve
+            // and resend the smaller prefix under the same batch id. The SLOW path: every halving is a full push rolled back.
+            batchRows = Math.max(1, Math.floor(Math.min(batchRows, batch.rowCount) / 2));
             this._log(
               'warning',
-              20031,
-              `Push batch ${batch.batchId} of ${batch.rowCount} rows was rolled back for too many rejections; parked the ${parked.rejected} refused row(s) the server named and sending the rest again`,
+              20023,
+              `Push batch ${batch.batchId} of ${batch.rowCount} rows was rolled back for too many rejections; sending it again as ${batchRows} rows so the valid rows get through`,
             );
-            if (deferred) {
-              if (waiting.length > 0) cureSeen = true;
-              for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
-            }
             continue;
           }
+          throw exception;
         }
-        if (result.error) throw syncErrorToException(result.error);
-      } catch (exception) {
-        if (isSyncException(exception) && exception.code === G9SyncErrorCodes.RejectTooMany && batchRows > 1 && batch.rowCount > 1) {
-          // The server rolled the WHOLE push back for too many rejections and (before 1.5.22) did not say which (ADR-0063): halve
-          // and resend the smaller prefix under the same batch id. The SLOW path: every halving is a full push rolled back.
-          batchRows = Math.max(1, Math.floor(Math.min(batchRows, batch.rowCount) / 2));
-          this._log(
-            'warning',
-            20023,
-            `Push batch ${batch.batchId} of ${batch.rowCount} rows was rolled back for too many rejections; sending it again as ${batchRows} rows so the valid rows get through`,
-          );
-          continue;
+
+        const report = await this._store.applyPushResult(batch, result, ct);
+        changes.merge(report);
+        if (report.upserts + report.deletes > 0) this._raiseRowsApplied(report, G9ESyncPhase.Pushing);
+        pushed += batch.rowCount + batch.commands.length;
+        // What the server TOOK (its acknowledgement), not "sent minus refused": a row refused on the device (too large) is in
+        // `rejected` but was never sent (LES-0071).
+        accepted += report.accepted + report.commandsCompleted;
+        // A conflict the device lost is kept on it as a rejection (LES-0072): refused work the operator must decide on.
+        rejected += result.rejections.length + report.conflictsKept;
+        conflicts += result.conflicts.length;
+        tracker.report(pushedBefore + pushed);
+        this._log(
+          'debug',
+          20014,
+          `Pushed batch ${batch.batchId}: ${batch.rowCount} rows, ${result.rejections.length} rejected, ${result.conflicts.length} conflicts, replayed ${result.alreadyApplied}`,
+        );
+        if (deferred) {
+          // A batch after curable refusals may have carried what they lacked (ADR-0080).
+          if (waiting.length > 0) cureSeen = true;
+          for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
         }
-        throw exception;
-      }
 
-      const report = await this._store.applyPushResult(batch, result, ct);
-      changes.merge(report);
-      if (report.upserts + report.deletes > 0) this._raiseRowsApplied(report, G9ESyncPhase.Pushing);
-      pushed += batch.rowCount + batch.commands.length;
-      // What the server TOOK (its acknowledgement), not "sent minus refused": a row refused on the device (too large) is in
-      // `rejected` but was never sent (LES-0071).
-      accepted += report.accepted + report.commandsCompleted;
-      // A conflict the device lost is kept on it as a rejection (LES-0072): refused work the operator must decide on.
-      rejected += result.rejections.length + report.conflictsKept;
-      conflicts += result.conflicts.length;
-      tracker.report(pushedBefore + pushed);
-      this._log(
-        'debug',
-        20014,
-        `Pushed batch ${batch.batchId}: ${batch.rowCount} rows, ${result.rejections.length} rejected, ${result.conflicts.length} conflicts, replayed ${result.alreadyApplied}`,
-      );
-      if (deferred) {
-        // A batch after curable refusals may have carried what they lacked (ADR-0080).
-        if (waiting.length > 0) cureSeen = true;
-        for (const r of result.rejections) if (mayBeCuredByLaterRows(r)) waiting.push({ tableId: r.tableId, key: r.key });
+        if (report.accepted + report.rejected + report.conflicts + report.commandsCompleted === 0 && !result.alreadyApplied) {
+          this._log('warning', 20015, `Push batch ${batch.batchId} changed no row state; stopping the push loop for this run`);
+          break;
+        }
+        if (batch.rowCount < batchRows && batch.commands.length < batchRows && !batch.truncated && !result.alreadyApplied) break;
+        // After a split: grow back towards the normal size.
+        if (batchRows < targetRows) batchRows = Math.min(targetRows, batchRows * 2);
       }
-
-      if (report.accepted + report.rejected + report.conflicts + report.commandsCompleted === 0 && !result.alreadyApplied) {
-        this._log('warning', 20015, `Push batch ${batch.batchId} changed no row state; stopping the push loop for this run`);
-        break;
-      }
-      if (batch.rowCount < batchRows && batch.commands.length < batchRows && !batch.truncated && !result.alreadyApplied) break;
-      // After a split: grow back towards the normal size.
-      if (batchRows < targetRows) batchRows = Math.min(targetRows, batchRows * 2);
+    } finally {
+      releaseHold();
     }
     if (deferred && cureSeen) {
       const seen = new Set<string>();

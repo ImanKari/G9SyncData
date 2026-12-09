@@ -80,9 +80,9 @@ keep them quick and pure.
 - `G9CSyncRequest`: `Subscriptions` (keys or names; null = all, background skips `Heavy`), `Push`, `Pull`,
   `ForceReconcile`, `Priority`, `PostSteps`, `Progress`, `CancellationToken`.
 - Priorities `UserInteractive > Foreground > Background`. A higher-priority request **pre-empts** a running background
-  run at the next safe point; applies are atomic, so pre-emption never leaves half-applied data. The pre-empted run ends
-  `Canceled` and its request is **queued again** behind the new run (ADR-0020); a staged pull it left is resumed by
-  whichever run plans next.
+  run at the next safe point (applies are atomic); it ends `Canceled` and is **queued again** behind the new run (ADR-0020),
+  a staged pull it left is resumed by the next run that plans. ⛔ **Never inside a push batch** (1.5.39, ADR-0097): send →
+  applied answer it waits (≤ 2 min), else the next run uploads the batch again. An explicit cancel stops at once.
 - Every run is a `G9Sync.Run` activity and feeds the `G9SyncData.Client` meter (`observability.md`).
 - **Locking rule (LES-0036):** nothing that runs other code — `CancellationTokenSource.Cancel()`, events, progress callbacks — is
   invoked while the queue lock is held. `Run` decides the pre-emption under the lock and cancels after releasing it; `QueuedRuns` is a

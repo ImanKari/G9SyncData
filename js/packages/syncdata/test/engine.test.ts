@@ -157,6 +157,41 @@ describe('G9SyncEngine (scripted transport)', () => {
     expect(result.error?.code).toBe(G9SyncErrorCodes.Canceled);
   });
 
+  it('pre-empts a background run only after its push batch is answered, so the batch is sent once (ADR-0097)', async () => {
+    // A user run that arrived while a background run's push was in flight cancelled it there: the server had committed the batch,
+    // the device never applied the answer, and the next run uploaded the whole batch again (the reference app: 2,000 rows twice).
+    const { engine, transport, exec } = await setup();
+    const key = '6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b';
+    await exec(`INSERT INTO Note (Id, Text) VALUES ('${key}', 'held')`);
+    let answer: () => void = () => undefined;
+    let pushEntered = false;
+    transport.pushScript = async () => {
+      pushEntered = true;
+      await new Promise<void>((resolve) => (answer = resolve)); // the server committed; its answer is on the way
+      return {
+        batchId: 1,
+        alreadyApplied: false,
+        accepted: [{ tableId: 1, keys: [key], versions: [5], deleted: [false] }],
+        rejections: [],
+        conflicts: [],
+        canonicalFrames: [],
+        commandResults: [],
+        error: null,
+      };
+    };
+    const background = engine.run({ priority: G9ESyncPriority.Background });
+    while (!pushEntered) await new Promise((r) => setTimeout(r, 1));
+    const user = engine.run({ priority: G9ESyncPriority.UserInteractive });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(background.cancellation.signal.aborted).toBe(false); // held while the batch is in flight
+    answer();
+
+    expect((await background.completion).outcome).toBe(G9ESyncOutcome.Canceled); // pre-empted after its batch
+    expect((await user.completion).isSuccess).toBe(true);
+    expect(transport.calls.filter((c) => c === 'push')).toHaveLength(1); // uploaded ONCE
+    expect((await engine.getPendingSummary()).totalRows).toBe(0);
+  });
+
   it('a failed push does not cost the pull: the pull runs, then the run reports the push failure', async () => {
     const { engine, transport, exec } = await setup();
     await exec("INSERT INTO Note (Id, Text) VALUES ('6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b', 'pending')");

@@ -86,6 +86,47 @@ public sealed class EngineBehaviourTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
+    public async Task A_user_run_preempts_a_background_run_only_after_its_push_batch_is_answered_so_the_batch_is_sent_once()
+    {
+        // ADR-0097: a user run that arrived while a background run's push was in flight cancelled it there. The server had committed
+        // the batch; the device never applied the answer, so the next run uploaded the whole batch again to be told «already applied»
+        // (the reference app: 2,000 rows applied in 35 s, then sent again). The pre-emption now waits for the batch's answer.
+        await using var harness = await SyncHarness.CreateAsync(output);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await using var client = await harness.CreateClientAsync();
+        await client.Engine.SubscribeAsync("sites");
+        await client.Engine.SubscribeAsync("site-pots", TestSchema.SitePots(site));
+        await client.SyncOkAsync();
+        var pot = Guid.NewGuid();
+        await client.ExecAsync("INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, 'HELD', 0, 0)", TestSchema.Key(pot), TestSchema.Key(site));
+
+        using var answered = new ManualResetEventSlim();
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.InMemory.PushResultFilter = result =>
+        {
+            committed.TrySetResult();               // the server has committed the batch; its answer is on the way
+            answered.Wait(TimeSpan.FromSeconds(30));
+            return result;
+        };
+        var pushesBefore = client.InMemory.CallCount(G9ETransportOperation.Push);
+
+        var background = client.Engine.Run(new G9CSyncRequest { Priority = G9ESyncPriority.Background });
+        await committed.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        var user = client.Engine.Run(new G9CSyncRequest { Priority = G9ESyncPriority.UserInteractive, Subscriptions = ["sites"] });
+        answered.Set();
+
+        Assert.Equal(G9ESyncOutcome.Canceled, (await background.Completion.WaitAsync(TimeSpan.FromSeconds(30))).Outcome);   // pre-empted after its batch
+        Assert.True((await user.Completion.WaitAsync(TimeSpan.FromSeconds(30))).IsSuccess);
+        client.InMemory.PushResultFilter = null;
+        await Wait.UntilAsync(() => !client.Engine.IsRunning && client.Engine.QueuedRuns == 0, TimeSpan.FromSeconds(60), "every queued run finished");
+
+        Assert.Equal(1, client.InMemory.CallCount(G9ETransportOperation.Push) - pushesBefore);   // the batch was uploaded ONCE
+        Assert.Equal(0, (await client.Engine.GetPendingSummaryAsync()).TotalRows);
+        Assert.Equal(1L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Id" = $1""", pot));
+    }
+
+    [PostgresFact]
     public async Task Preempting_a_run_cancels_it_outside_the_queue_lock()
     {
         // LES-0036: preemption cancelled the background run while holding the queue lock. Cancellation runs the token's callbacks on

@@ -157,7 +157,7 @@ public sealed partial class G9CSyncEngine : IAsyncDisposable
             var current = _current;
             if (current is not null && current.Request.Priority == G9ESyncPriority.Background && request.Priority > G9ESyncPriority.Background)
             {
-                current.Preempted = true;
+                // Preempt() below sets Preempted; a push batch in flight defers the cancel until its answer is applied (ADR-0097).
                 preempted = current;
             }
 
@@ -168,7 +168,7 @@ public sealed partial class G9CSyncEngine : IAsyncDisposable
         // a callback that waits for a lock the run thread holds while it asks the engine for state would otherwise deadlock (LES-0036).
         if (preempted is not null)
         {
-            preempted.Cancel();
+            preempted.Preempt();
             LogPreempted(_logger, preempted.RunId, run.RunId);
         }
 

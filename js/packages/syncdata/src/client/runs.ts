@@ -221,6 +221,46 @@ export class G9SyncRun {
     this.cancellation.abort();
   }
 
+  private _holds = 0;
+  private _preemptPending = false;
+
+  /**
+   * @internal Pre-empts the run for a higher-priority one (1.5.39, ADR-0097): at once, unless a push batch is in flight - then when
+   * that batch's answer has been applied, or after {@link preemptionGraceMs}. Cancelled mid-push, the batch was committed by the server,
+   * never applied here, and sent again whole by the next run only to be answered «already applied». Twin of .NET `G9CSyncRun.Preempt`.
+   */
+  preempt(): void {
+    this.preempted = true;
+    if (this._holds === 0) {
+      this.cancel();
+      return;
+    }
+    this._preemptPending = true;
+    setTimeout(() => {
+      if (!this._preemptPending) return;
+      this._preemptPending = false;
+      this.cancel();
+    }, G9SyncRun.preemptionGraceMs);
+  }
+
+  /** @internal How long a pre-emption waits for a push batch in flight: a dead link must not hold a person's run for the push timeout. */
+  static preemptionGraceMs = 120000;
+
+  /** @internal Defers pre-emption (never an explicit {@link cancel}) until the returned function is called. */
+  holdPreemption(): () => void {
+    this._holds++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._holds--;
+      if (this._holds === 0 && this._preemptPending) {
+        this._preemptPending = false;
+        this.cancel();
+      }
+    };
+  }
+
   /** Subscribes to progress samples; returns the unsubscribe function. */
   onProgress(listener: (progress: G9DtSyncProgress) => void): () => void {
     this._listeners.push(listener);

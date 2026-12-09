@@ -2,6 +2,16 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.39
+
+- **A higher-priority run no longer pre-empts a background run in the middle of a push batch** (ADR-0097, LES-0108; .NET and
+  TypeScript). The engine cancelled the background run at once. If a push batch was in flight, the server had already committed it,
+  but the device never applied the answer, so the next run uploaded the whole batch again to be answered «already applied». The
+  reference app saw 2,000 rows applied in 35 s and then sent again. The pre-emption now waits from the batch's send to its applied
+  answer (at most 2 minutes, so a dead link cannot hold a person's run for the push timeout), then cancels the run as before. Between
+  batches is a safe point, so a long multi-batch push still yields after the batch in flight. An explicit cancel still stops at once.
+  Client-side only.
+
 ## 1.5.38
 
 - **Fix for a regression in 1.5.36 and 1.5.37: an update or delete of a row with an owned JSON collection failed its whole push**

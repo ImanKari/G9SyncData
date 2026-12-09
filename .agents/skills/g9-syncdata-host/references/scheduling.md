@@ -29,7 +29,8 @@ The engine's own suppression is `engine.SuppressBackground()` (a disposable).
   otherwise notice requests a recount at once, or a silent refresh uploads it before the pending indicator ever shows.
 - Pending work is tracked per ROW, not per subscription: never derive a per-scope pending count.
 - A heavy subscription (every user with an avatar) yields to any user-started sync and resumes behind it, a bounded number
-  of times. A pre-empted background run is queued again by the engine (ADR-0020).
+  of times. A pre-empted background run is queued again by the engine (ADR-0020). Since 1.5.39 the engine never pre-empts a
+  run inside a push batch (ADR-0097): an app need not defer its own pre-emption for that.
 
 ## Exclusive sessions
 

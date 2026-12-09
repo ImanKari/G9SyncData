@@ -52,6 +52,7 @@ The requirement map: each behaviour and the test that holds it. Read it before c
 | `A_user_run_preempts_a_background_run_which_is_queued_again` | pre-emption, re-queue (ADR-0020) |
 | `Status_reads_answer_during_a_run_and_identical_queued_requests_coalesce` | P-20 status reads, coalescing |
 | `Preempting_a_run_cancels_it_outside_the_queue_lock` | a cancellation callback that re-enters the engine completes (LES-0036; failed with a 5 s timeout before) |
+| `A_user_run_preempts_a_background_run_only_after_its_push_batch_is_answered_so_the_batch_is_sent_once` | no pre-emption inside a push batch (ADR-0097; 2 pushes of one batch before) |
 | **SignalRTransportTests** (each over JSON and MessagePack, ADR-0039) | |
 | `A_device_downloads_and_uploads_over_a_real_signalr_connection` | SignalR transport, streams both ways, reconciliation |
 | `A_server_refusal_reaches_the_client_with_its_stable_code` | error envelope through `HubException` |
