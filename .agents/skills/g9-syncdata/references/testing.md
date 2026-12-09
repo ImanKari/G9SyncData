@@ -55,13 +55,15 @@ dotnet test tests/G9SyncData.IntegrationTests
 Creating a local disposable server (Windows, PostgreSQL binaries at `D:\Apps\pgsql\bin`):
 
 ```powershell
-& D:\Apps\pgsql\bin\initdb.exe -D $env:LOCALAPPDATA\g9sync-pg -U postgres -A trust
+& D:\Apps\pgsql\bin\initdb.exe -D $env:LOCALAPPDATA\g9sync-pg -U postgres -A trust -E UTF8 --locale=C
 Start-Process D:\Apps\pgsql\bin\pg_ctl.exe -ArgumentList "-D $env:LOCALAPPDATA\g9sync-pg -o `"-p 15433`" -l $env:LOCALAPPDATA\g9sync-pg.log start" -WindowStyle Hidden
 & D:\Apps\pgsql\bin\pg_isready.exe -h localhost -p 15433
 ```
 Two traps: Windows reserves port ranges (check `netsh interface ipv4 show excludedportrange protocol=tcp`; 55433 was inside
 one), and `pg_ctl -w start` from a tool that waits for the child's output pipe hangs even though the server started —
-launch it detached with a log file.
+launch it detached with a log file. Without `-E UTF8` Windows makes a WIN1252 cluster and the Persian keys of
+`KeyTypesEndToEndTests` fail with `22P05`; and `pg_isready` on a port proves nothing about WHOSE server it is (15433 can be a
+password-protected Docker one: the suite then skips everything - `Get-NetTCPConnection -LocalPort` names the owner).
 
 ## Coverage
 
