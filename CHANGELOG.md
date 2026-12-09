@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.38
+
+- **Fix for a regression in 1.5.36 and 1.5.37: an update or delete of a row with an owned JSON collection failed its whole push**
+  (ADR-0095 corrected, LES-0109; `G9SyncData.Server.EfCore`). Do not use 1.5.36 or 1.5.37 with `WriteThroughEfCore` on an entity that
+  has an owned JSON collection (`OwnsMany(...).ToJson()`). To speed up rows written alone, the writer had loaded existing rows
+  untracked and attached them later. EF keys owned-collection items by a shadow ordinal that only a tracking query sets, so
+  SaveChanges threw «The value of shadow key property '…__synthesizedOrdinal' is unknown». The push failed as a server error and the
+  device retried it for ever. Found by the reference app's end-to-end suite (a task's check list). The writer now cuts the rows into
+  runs first, loads each run's existing rows with a tracking query just before writing it, and clears the tracker after it. Each
+  SaveChanges still sees only its own rows, so a replant stays linear. A row written alone now costs one load query more than in
+  1.5.36. Server-side only.
+
 ## 1.5.37
 
 - **A Hello cut off by its device no longer throws after the quiet end** (ADR-0096, LES-0107; `G9SyncData.Server.SignalR`). 1.5.36
