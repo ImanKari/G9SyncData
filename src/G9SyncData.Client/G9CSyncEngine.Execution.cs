@@ -16,8 +16,6 @@ public sealed partial class G9CSyncEngine
     private const string StatConnecting = "Connecting";
     private const string StatPlanning = "Planning";
     private const string StatPushPerKRow = "PushPerKRow";
-    private const string StatDownloadPerKRow = "DownloadPerKRow";
-    private const string StatApplyPerKRow = "ApplyPerKRow";
     private const string StatReconcilePerSubscription = "ReconcilePerSubscription";
 
     private async Task ExecuteRunAsync(G9CSyncRun run)
@@ -334,8 +332,8 @@ public sealed partial class G9CSyncEngine
                         synced.AddRange(plan.Cursors.Select(c => c.Key));
                         var fileParts = plan.Parts.Count(p => p.Kind == G9EPullPartKind.SnapshotFile);
                         if (fileParts > 0) LogSnapshotFilesPlanned(_logger, fileParts, plan.Parts.Where(p => p.Kind == G9EPullPartKind.SnapshotFile).Sum(p => p.Rows));
-                        tracker.Expect(G9ESyncPhase.Downloading, Math.Max(200, plan.TotalRows / 1000d * History(history, StatDownloadPerKRow, 350)));
-                        tracker.Expect(G9ESyncPhase.Applying, Math.Max(100, plan.TotalRows / 1000d * History(history, StatApplyPerKRow, 250)));
+                        tracker.Expect(G9ESyncPhase.Downloading, Math.Max(200, DownloadCost.Expected(history, plan.TotalRows)));
+                        tracker.Expect(G9ESyncPhase.Applying, Math.Max(100, ApplyCost.Expected(history, plan.TotalRows)));
 
                         // ------------------------------------------------------------ 6. download (resumable)
                         tracker.Enter(G9ESyncPhase.Downloading, plan.TotalRows, plan.EstimatedBytes);
@@ -964,14 +962,12 @@ public sealed partial class G9CSyncEngine
         if (durations.TryGetValue(nameof(G9ESyncPhase.Connecting), out var connecting)) samples[StatConnecting] = connecting;
         if (durations.TryGetValue(nameof(G9ESyncPhase.Planning), out var planning)) samples[StatPlanning] = planning;
         if (result.Pushed >= 100 && durations.TryGetValue(nameof(G9ESyncPhase.Pushing), out var pushingMs)) samples[StatPushPerKRow] = pushingMs / (result.Pushed / 1000d);
-        if (result.Downloaded >= 500 && durations.TryGetValue(nameof(G9ESyncPhase.Downloading), out var downloadingMs))
+        // A fixed part and a rate, learned apart (1.5.35, ADR-0093): they are what the repair-or-download rule weighs.
+        if (result.Downloaded > 0)
         {
-            samples[StatDownloadPerKRow] = downloadingMs / (result.Downloaded / 1000d);
-        }
-
-        if (result.Downloaded >= 500 && durations.TryGetValue(nameof(G9ESyncPhase.Applying), out var applyingMs))
-        {
-            samples[StatApplyPerKRow] = applyingMs / (result.Downloaded / 1000d);
+            var history = await _store.GetPhaseStatisticsAsync(CancellationToken.None).ConfigureAwait(false);
+            if (durations.TryGetValue(nameof(G9ESyncPhase.Downloading), out var downloadingMs)) DownloadCost.Sample(samples, history, result.Downloaded, downloadingMs);
+            if (durations.TryGetValue(nameof(G9ESyncPhase.Applying), out var applyingMs)) ApplyCost.Sample(samples, history, result.Downloaded, applyingMs);
         }
 
         if (durations.TryGetValue(nameof(G9ESyncPhase.Reconciling), out var reconcilingMs) && reconciledRows >= 0 && run.Request.Pull)

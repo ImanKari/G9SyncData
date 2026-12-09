@@ -221,6 +221,43 @@ public sealed class EfCoreRowWriterTests(ITestOutputHelper output)
     }
 
     [PostgresFact]
+    public async Task Rows_claiming_a_value_the_server_already_holds_fail_alone_without_bisecting_the_push()
+    {
+        // A field push: 1,063 placements, 4 claiming a pot already taken - bisection rewrote the good halves again and again,
+        // 27 failed SaveChanges and 42 s. Since 1.5.35 (ADR-0094) such rows are found before the write and written alone, in their
+        // place: one failed statement each, the runs between them one SaveChanges each.
+        await using var harness = await CreateHarnessAsync();
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 3);
+        var released = Guid.NewGuid();
+        await harness.InsertPotAsync(released, site, "GONE", isDeleted: true);   // outside the partial index: claims nothing
+        await using var client = await harness.CreateSubscribedClientAsync(site);
+
+        const int count = 300;
+        var taken = new List<Guid>();
+        const string insert = "INSERT INTO Pot (Id, SiteId, Code, Status, IsDeleted) VALUES ($p0, $p1, $p2, 0, 0)";
+        for (var i = 0; i < count; i++)
+        {
+            var id = Guid.NewGuid();
+            var code = i switch { 40 => "P00001", 150 => "P00002", 260 => "P00003", 200 => "GONE", _ => $"NEW-{i:000}" };
+            if (code.StartsWith('P')) taken.Add(id);
+            await client.ExecAsync(insert, Key(id), Key(site), code);
+        }
+
+        var saves = AuditInterceptor.SavesSeen(harness);
+        var result = await client.SyncAsync();
+
+        Assert.True(result.Outcome == G9ESyncOutcome.CompletedWithRejections, SyncClient.Describe(result));
+        var rejections = await client.Engine.GetRejectionsAsync();
+        Assert.Equal(taken.Select(Key).Order(), rejections.Select(r => r.Key).Order());
+        Assert.All(rejections, r => Assert.Equal(("23505", "UX_Pot_SiteId_Code"), (r.SqlState, r.Constraint)));
+        Assert.Equal((long)count - 3 + 4, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "SiteId" = $1""", site));
+        Assert.Equal(3, FailureCounter.Seen(harness));
+        Assert.True(AuditInterceptor.SavesSeen(harness) - saves <= 8, $"{AuditInterceptor.SavesSeen(harness) - saves} SaveChanges");
+    }
+
+    [PostgresFact]
     public async Task Two_new_rows_claiming_one_value_are_written_apart_so_only_the_second_is_refused()
     {
         // Rows that claim the SAME value of a unique index never share a unit of work: the first is written, the second fails alone.

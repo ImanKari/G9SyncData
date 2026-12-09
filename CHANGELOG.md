@@ -2,6 +2,23 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.35
+
+- **The repair-or-download rule learns real per-row rates** (ADR-0093, LES-0104; .NET and TypeScript). A device's download and apply
+  cost was one number per phase, ms / rows of every pull from 500 rows - mostly the fixed part of small pulls: a field tablet learned
+  an apply of 3,552 ms per 1,000 rows while its 477,512-row snapshot applied at about 185, so ADR-0091 predicted a download at
+  ~1,165 s against ~114 s real and kept repairing large differences key by key. Each phase now learns a fixed part (from pulls under
+  20,000 rows: `DownloadFixedMs`, `ApplyFixedMs`) and a rate (from pulls of 20,000+: `DownloadRatePerKRow`, `ApplyRatePerKRow`);
+  progress and the rule expect fixed + rows × rate. The old `DownloadPerKRow` / `ApplyPerKRow` are no longer read: a device uses
+  the defaults until its next pull of each size. The by-key fetch of reverted rows (ADR-0090) now records `ReconcileFetchPerKRow`
+  like a repair does; both from 2,000 rows (was 500). Device-side only.
+- **A push with a few rows claiming a taken unique value is no longer slow on the server** (ADR-0094, LES-0105; PostgreSQL store).
+  1,063 rows with 4 violating a unique index took 42 s: bisection rewrote the good halves with 27 failed SaveChanges. Before the
+  apply, the store now finds the upserts that claim a value of a unique index (plain columns; partial predicates honoured) already
+  held by a row the push does not touch, plus any row an earlier attempt of the same push isolated, and writes each ALONE in its
+  place; the rows between them go as one set each. Same writes, same order, same outcome: one failed statement per such row. Debug
+  event **22017**. Server-side only.
+
 ## 1.5.34
 
 - **An app update no longer sticks a device whose last push answer was lost** (ADR-0092, LES-0103; .NET and TypeScript). A device

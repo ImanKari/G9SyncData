@@ -428,6 +428,7 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
                 Columns = reader.GetFieldValue<string[]>(1),
                 HasExpression = reader.GetBoolean(2),
                 NullsNotDistinct = reader.GetBoolean(4),
+                Predicate = predicate,
                 PredicateColumns = PredicateColumns(predicate, tableColumns)
             });
         }

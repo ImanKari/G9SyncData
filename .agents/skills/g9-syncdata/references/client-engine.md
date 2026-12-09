@@ -149,8 +149,8 @@ throws for any other direction.
    equal gain **membership**; member rows the server no longer lists are **moved out**. Work is grouped by WHOLE buckets in bucket
    order (`ReconcileApplyRows`), one FetchRows per `FetchKeysPerRequest` keys (capped at Hello's `MaxFetchKeys`); each group
    applies in its own transaction (Applying reports every 1,000 rows inside it), so a cut run keeps the repaired buckets. **The client
-   decides too** after comparing EVERY table (ADR-0091): at `ReconcileSnapshotThreshold` total rows, or from 2,000 when they cost more
-   by its learned `ReconcileFetchPerKRow` than the whole subscription by `DownloadPerKRow` + `ApplyPerKRow`, it hands over (20036).
+   decides too** after comparing EVERY table (ADR-0091): at `ReconcileSnapshotThreshold` total rows, or from 2,000 when they cost more by
+   `ReconcileFetchPerKRow` than the whole subscription by fixed + rate of download and apply (ADR-0093, `progress.md`), it hands over (20036).
 5. Progress reports `ReconcileStep` (Digesting, Listing, Fetching, Applying, HandedOver) with real row counts (`progress.md`).
 
 ## Subscriptions on the device

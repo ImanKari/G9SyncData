@@ -478,9 +478,15 @@ public sealed partial class G9CPostgresSyncStore
             };
         }
 
+        // Rows that will most likely fail are written alone, in their place (1.5.35, ADR-0094): a unique value already held by a row
+        // this push does not touch, or a row an earlier attempt of this push isolated. Bisection found 4 such rows of 1,063 with 27
+        // failed SaveChanges and 42 s of re-writing the good halves; alone they cost one failed write each.
+        var suspects = staged.Deletes ? [] : await FindUniqueSuspectsAsync(connection, transaction, table, columns, stage, ct).ConfigureAwait(false);
+        if (isolated.TryGetValue(table.TableId, out var failedBefore)) suspects.UnionWith(failedBefore.Keys);
+
         try
         {
-            await ApplyIsolatedAsync(state, rows, ct).ConfigureAwait(false);
+            await ApplyAroundSuspectsAsync(state, rows, suspects, ct).ConfigureAwait(false);
             if (state.Failures.Count > 0)
             {
                 if (!isolated.TryGetValue(table.TableId, out var seen)) isolated[table.TableId] = seen = [];
@@ -895,6 +901,81 @@ public sealed partial class G9CPostgresSyncStore
         var staged = alias + "." + column.Db!.Quoted;
         if (column.Model.WriteSql is not null) return "(" + G9CSqlTemplate.BindValue(column.Model.WriteSql, staged) + ")";
         return string.Equals(column.StagingTypeName, column.Db.TypeName, StringComparison.Ordinal) ? staged : staged + "::" + column.Db.DbType;
+    }
+
+    /// <summary>
+    ///     Applies the rows in device order with every suspect written alone, in its place, and the runs between them as one set each:
+    ///     the same writes in the same order as one set, so the database still decides every row; only the round trips change.
+    /// </summary>
+    private async Task ApplyAroundSuspectsAsync(ApplyState state, List<ApplyRow> rows, HashSet<long> suspects, CancellationToken ct)
+    {
+        if (suspects.Count == 0 || !rows.Exists(r => suspects.Contains(r.Seq)))
+        {
+            await ApplyIsolatedAsync(state, rows, ct).ConfigureAwait(false);
+            return;
+        }
+
+        LogSuspectsAlone(_logger, rows.Count(r => suspects.Contains(r.Seq)), state.Table.Model.LogicalName);
+        var run = new List<ApplyRow>();
+        foreach (var row in rows)
+        {
+            if (!suspects.Contains(row.Seq))
+            {
+                run.Add(row);
+                continue;
+            }
+
+            await ApplyIsolatedAsync(state, run, ct).ConfigureAwait(false);
+            run = [];
+            await ApplyIsolatedAsync(state, [row], ct).ConfigureAwait(false);
+        }
+
+        await ApplyIsolatedAsync(state, run, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     The staged upserts that claim a value of a unique index (beyond the key, on plain columns) that a row this push does not
+    ///     touch already holds - as the row will be after its write: a column the update does not write keeps its current value. Only a
+    ///     hint for <see cref="ApplyAroundSuspectsAsync" />, never a refusal: a row writer or a trigger may release the value first, and
+    ///     the database judges the row as always. The row's own side of a partial predicate is not evaluated (a superset is harmless);
+    ///     the holder's is. An index with a column the push does not carry is skipped.
+    /// </summary>
+    private async Task<HashSet<long>> FindUniqueSuspectsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table, PgBoundColumn[] columns,
+        string stage, CancellationToken ct)
+    {
+        var suspects = new HashSet<long>();
+        var key = table.Key.Quoted;
+        foreach (var index in table.UniqueIndexes)
+        {
+            if (index.HasExpression || index.Columns.Count == 0) continue;
+            var positions = index.Columns.Select(c => Array.FindIndex(columns, b => b.Db is not null && string.Equals(b.Db.DbName, c, StringComparison.Ordinal))).ToArray();
+            if (positions.Any(i => i < 0 || i >= 63)) continue;
+
+            var seen = positions.Concat(index.PredicateColumns
+                    .Select(c => Array.FindIndex(columns, b => b.Db is not null && string.Equals(b.Db.DbName, c, StringComparison.Ordinal)))
+                    .Where(i => i is >= 0 and < 63))
+                .Aggregate(0L, (m, i) => m | (1L << i));
+            var compare = index.NullsNotDistinct ? "IS NOT DISTINCT FROM" : "=";
+            var match = string.Join(" AND ", positions.Select(i =>
+            {
+                var column = columns[i];
+                var image = $"CASE WHEN NOT s.g9_exists OR (s.g9_apply_mask & {PgNames.Bits(i)}) <> 0 THEN {ValueExpression(column, "s")} ELSE t.{column.Db!.Quoted} END";
+                return $"p.{column.Db!.Quoted} {compare} {image}";
+            }));
+            var predicate = string.IsNullOrWhiteSpace(index.Predicate) ? "" : $" AND ({index.Predicate})";
+            await using var command = Command(connection, transaction, $"""
+                SELECT s.g9_seq
+                  FROM {stage} AS s LEFT JOIN {table.BaseName} AS t ON t.{key} = s.g9_key
+                 WHERE s.g9_action = 1 AND s.g9_op = 1 AND NOT s.g9_noop AND (NOT s.g9_exists OR (s.g9_apply_mask & {seen}) <> 0)
+                   AND EXISTS (SELECT 1 FROM {table.BaseName} AS p
+                                WHERE {match} AND p.{key} <> s.g9_key{predicate}
+                                  AND NOT EXISTS (SELECT 1 FROM {stage} AS o WHERE o.g9_key = p.{key} AND o.g9_action = 1))
+                """);
+            await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false)) suspects.Add(reader.GetInt64(0));
+        }
+
+        return suspects;
     }
 
     private async Task ApplyIsolatedAsync(ApplyState state, List<ApplyRow> rows, CancellationToken ct)
@@ -1358,6 +1439,10 @@ public sealed partial class G9CPostgresSyncStore
     [LoggerMessage(EventId = 22012, Level = LogLevel.Warning,
         Message = "Comparing uploaded values of {Table} with the stored row failed ({SqlState}); its conflicts are judged without it")]
     private static partial void LogHeldValuesSkipped(ILogger logger, string table, string sqlState);
+
+    [LoggerMessage(EventId = 22017, Level = LogLevel.Debug,
+        Message = "{Count} row(s) of {Table} claim a unique value already held or failed before in this push; each is written alone, in device order")]
+    private static partial void LogSuspectsAlone(ILogger logger, int count, string table);
 
     private sealed class PushWork
     {

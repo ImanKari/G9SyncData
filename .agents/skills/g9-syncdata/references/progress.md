@@ -56,9 +56,15 @@ never published after a newer one (.NET publishes outside its lock).
 | Key | Meaning |
 |---|---|
 | `Connecting`, `Planning` | milliseconds |
-| `PushPerKRow`, `DownloadPerKRow`, `ApplyPerKRow` | milliseconds per 1000 rows |
+| `PushPerKRow` | milliseconds per 1000 rows |
+| `DownloadFixedMs`, `ApplyFixedMs` | a phase's fixed part, ms: learned from pulls under 20,000 rows (time beyond rows × rate, never < 0) |
+| `DownloadRatePerKRow`, `ApplyRatePerKRow` | ms per 1000 rows: learned only from pulls of 20,000+ rows (time beyond the fixed part, ≥ a tenth) |
+| `ReconcileFetchPerKRow` | ms per 1000 rows a repair or a by-key fetch of 2,000+ rows took (fetch + apply) |
 | `ReconcilePerSubscription` | milliseconds |
 | `PostStep:{name}` | milliseconds per post step |
+
+A phase is expected to take fixed + rows / 1000 × rate (ADR-0093; `G9CSyncEngine.Cost.cs`, TS `js/packages/syncdata/src/client/phaseCost.ts`). The pre-1.5.35
+`DownloadPerKRow` / `ApplyPerKRow` mixed both - mostly the fixed part of small runs - and are left in `g9_stats` unread.
 
 ## Post steps
 

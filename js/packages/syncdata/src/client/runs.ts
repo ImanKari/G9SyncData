@@ -314,8 +314,8 @@ export interface G9SyncEngineOptions {
   /**
    * Repair or download (ADR-0066, ADR-0091): a reconciliation that would fetch at least this many rows - the subscription's TOTAL, every
    * table - hands the subscription to the snapshot pull of the run; from 2,000 rows it also does when the device's measured repair cost
-   * (`ReconcileFetchPerKRow`) exceeds downloading every row of the subscription (`DownloadPerKRow` + `ApplyPerKRow`). 0 = never (and no
-   * cost decision). Default 100,000.
+   * (`ReconcileFetchPerKRow`) exceeds downloading every row of the subscription (a download's and an apply's measured fixed part plus
+   * rows × their measured rates, ADR-0093). 0 = never (and no cost decision). Default 100,000.
    */
   reconcileSnapshotThreshold?: number;
   /**

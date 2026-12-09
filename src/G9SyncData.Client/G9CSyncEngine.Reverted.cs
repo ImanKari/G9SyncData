@@ -124,6 +124,15 @@ public sealed partial class G9CSyncEngine
         }
 
         LogRevertedRowsFetched(_logger, done, work.Count, (long)started.Elapsed.TotalMilliseconds, left);
+        // A by-key fetch is a repair's fetch + apply: it teaches the repair's cost too (1.5.35, ADR-0093; 22,835 rows in 31.5 s taught nothing).
+        if (done >= ReconcileCostSampleRows)
+        {
+            await _store.RecordPhaseStatisticsAsync(new Dictionary<string, double>
+            {
+                [StatReconcileFetchPerKRow] = started.Elapsed.TotalMilliseconds / (done / 1000d)
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+
         return report;
     }
 

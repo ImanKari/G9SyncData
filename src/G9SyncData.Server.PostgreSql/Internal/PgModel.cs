@@ -100,6 +100,10 @@ internal sealed class PgUniqueIndex
     public required string Name { get; init; }
     public required IReadOnlyList<string> Columns { get; init; }
     public required IReadOnlyList<string> PredicateColumns { get; init; }
+
+    /// <summary>The partial predicate as <c>pg_get_expr</c> prints it (unqualified columns of the table), or empty.</summary>
+    public string Predicate { get; init; } = "";
+
     public required bool HasExpression { get; init; }
     public required bool NullsNotDistinct { get; init; }
 }

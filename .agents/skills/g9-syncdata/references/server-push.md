@@ -23,6 +23,9 @@ One `READ COMMITTED` transaction per push:
 4. Apply is set-based (delete → update of only dirty columns → insert), or row-by-row in device order for tables with extra
    unique indexes or `OrderedApply(true)`. When a statement fails, the staged set is **bisected under savepoints** until the
    failing rows are isolated; they become rejections with their real SQLSTATE, constraint and column, and the rest applies.
+   Rows likely to fail are written ALONE first, in their place (ADR-0094, `FindUniqueSuspectsAsync`): an upsert claiming a value
+   of a plain-column unique index that a row the push does not touch holds (the holder's partial predicate checked), or a row an
+   earlier attempt of the push isolated; the runs between them are one set each. A hint only - the database still judges every row.
 5. Accepted keys with their new versions; canonical frames for conflicted or transformed rows.
 6. Post-write authorisation, ONCE every table is applied (LES-0062): every staged upsert must end inside a writable scope.
    A row's scope may run through a row of a later table (a new tree is in the farm through the placement planted with it),

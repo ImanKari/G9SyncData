@@ -79,6 +79,31 @@ public sealed class ReconcileCostTests(ITestOutputHelper output)
         Assert.NotEmpty(inside);
     }
 
+    [PostgresFact]
+    public async Task Small_pulls_teach_the_fixed_part_and_a_by_key_fetch_teaches_the_repair_cost()
+    {
+        // ADR-0093 (1.5.35): runs under 20,000 rows teach only a phase's fixed part, never its rate, and the old per-row keys are
+        // not written any more; a by-key fetch of reverted rows (ADR-0090) records what a repaired row costs, as a repair does.
+        await using var harness = await SeededAsync();
+        await using var client = await harness.CreateSubscribedClientAsync(Site);
+        await client.SyncOkAsync();
+        var learned = await client.Store.GetPhaseStatisticsAsync(CancellationToken.None);
+        Assert.Contains("DownloadFixedMs", learned.Keys);
+        Assert.Contains("ApplyFixedMs", learned.Keys);
+        Assert.DoesNotContain(learned.Keys, k => k is "DownloadRatePerKRow" or "ApplyRatePerKRow" or "DownloadPerKRow" or "ApplyPerKRow");
+
+        await client.Store.RecordPhaseStatisticsAsync(new Dictionary<string, double> { ["ReconcileFetchPerKRow"] = 50_000 }, CancellationToken.None);
+        await client.ExecAsync("UPDATE g9_rows SET server_ver = -1 WHERE pk IN (SELECT Id FROM Pot WHERE Code > 'P09600')");
+        var fetches = client.InMemory.CallCount(G9ETransportOperation.FetchRows);
+        var revert = await client.SyncOkAsync(new G9CSyncRequest { Push = false });
+
+        Assert.True(client.InMemory.CallCount(G9ETransportOperation.FetchRows) > fetches, "fetched by key");
+        Assert.Equal(2_400, revert.Changes.Upserts);
+        var after = (await client.Store.GetPhaseStatisticsAsync(CancellationToken.None))["ReconcileFetchPerKRow"];
+        output.WriteLine($"ReconcileFetchPerKRow after the by-key fetch: {after:N0}");
+        Assert.True(after < 50_000 * 0.71, $"{after}");
+    }
+
     private readonly Guid Site = Guid.NewGuid();
 
     private async Task<SyncHarness> SeededAsync()

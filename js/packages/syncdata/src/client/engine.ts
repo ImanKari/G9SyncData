@@ -8,6 +8,7 @@ import { G9SyncParameters, compareOrdinal } from '../abstractions/parameters.js'
 import type { G9Long } from '../abstractions/long.js';
 import { createSlicer, delay, linkSignals, onAbort } from '../internal/abort.js';
 import { sha256, toHex } from '../internal/sha256.js';
+import { APPLY_COST, DOWNLOAD_COST, RECONCILE_COST_SAMPLE_ROWS, STAT_RECONCILE_FETCH_PER_K_ROW, decideHandOver, expectedMs, sampleCost } from './phaseCost.js';
 import { utf8Encode } from '../internal/utf8.js';
 import {
   G9EPullPartKind,
@@ -82,15 +83,7 @@ import type { G9SyncTransport } from './transport.js';
 const STAT_CONNECTING = 'Connecting';
 const STAT_PLANNING = 'Planning';
 const STAT_PUSH_PER_K_ROW = 'PushPerKRow';
-const STAT_DOWNLOAD_PER_K_ROW = 'DownloadPerKRow';
-const STAT_APPLY_PER_K_ROW = 'ApplyPerKRow';
 const STAT_RECONCILE_PER_SUBSCRIPTION = 'ReconcilePerSubscription';
-/** What a repaired row costs on this device, fetch + apply (ADR-0091). */
-const STAT_RECONCILE_FETCH_PER_K_ROW = 'ReconcileFetchPerKRow';
-/** Rows a repair must fetch before its cost is learned. */
-const RECONCILE_COST_SAMPLE_ROWS = 500;
-/** Below this many rows to fetch a repair is always cheaper than a download (the server's `ReconcileHandOverMinRows`). */
-const RECONCILE_HANDOVER_FLOOR = 2000;
 
 interface QueuedRun {
   run: G9SyncRun;
@@ -921,8 +914,8 @@ export class G9SyncEngine {
               if (fileParts.length > 0) {
                 this._log('information', 20025, `The pull carries ${fileParts.length} snapshot file(s) for ${fileParts.reduce((sum, p) => sum + p.rows, 0)} row(s)`);
               }
-              tracker.expect(G9ESyncPhase.Downloading, Math.max(200, (plan.totalRows / 1000) * historyOf(history, STAT_DOWNLOAD_PER_K_ROW, 350)));
-              tracker.expect(G9ESyncPhase.Applying, Math.max(100, (plan.totalRows / 1000) * historyOf(history, STAT_APPLY_PER_K_ROW, 250)));
+              tracker.expect(G9ESyncPhase.Downloading, Math.max(200, expectedMs(DOWNLOAD_COST, history, plan.totalRows)));
+              tracker.expect(G9ESyncPhase.Applying, Math.max(100, expectedMs(APPLY_COST, history, plan.totalRows)));
 
               // ------------------------------------------------------------ 6. download (resumable)
               tracker.enter(G9ESyncPhase.Downloading, plan.totalRows, plan.estimatedBytes);
@@ -1468,10 +1461,14 @@ export class G9SyncEngine {
     if (planning !== undefined) samples[STAT_PLANNING] = planning;
     const pushingMs = durations[phaseName(G9ESyncPhase.Pushing)];
     if (result.pushed >= 100 && pushingMs !== undefined) samples[STAT_PUSH_PER_K_ROW] = pushingMs / (result.pushed / 1000);
-    const downloadingMs = durations[phaseName(G9ESyncPhase.Downloading)];
-    if (result.downloaded >= 500 && downloadingMs !== undefined) samples[STAT_DOWNLOAD_PER_K_ROW] = downloadingMs / (result.downloaded / 1000);
-    const applyingMs = durations[phaseName(G9ESyncPhase.Applying)];
-    if (result.downloaded >= 500 && applyingMs !== undefined) samples[STAT_APPLY_PER_K_ROW] = applyingMs / (result.downloaded / 1000);
+    // A fixed part and a rate, learned apart (1.5.35, ADR-0093): they are what the repair-or-download rule weighs.
+    if (result.downloaded > 0) {
+      const history = await this._store.getPhaseStatistics();
+      const downloadingMs = durations[phaseName(G9ESyncPhase.Downloading)];
+      if (downloadingMs !== undefined) sampleCost(DOWNLOAD_COST, samples, history, result.downloaded, downloadingMs);
+      const applyingMs = durations[phaseName(G9ESyncPhase.Applying)];
+      if (applyingMs !== undefined) sampleCost(APPLY_COST, samples, history, result.downloaded, applyingMs);
+    }
     const reconcilingMs = durations[phaseName(G9ESyncPhase.Reconciling)];
     if (reconcilingMs !== undefined && reconciledRows >= 0 && run.request.pull) {
       samples[STAT_RECONCILE_PER_SUBSCRIPTION] = reconcilingMs / Math.max(1, result.subscriptions.length);
@@ -1598,20 +1595,9 @@ export class G9SyncEngine {
       20034,
       `Fetched ${done} reverted row(s) by key through ${work.size} subscription(s) in ${Date.now() - started} ms; ${left} no longer in the subscription they were fetched through`,
     );
+    // A by-key fetch is a repair's fetch + apply: it teaches the repair's cost too (1.5.35, ADR-0093; 22,835 rows in 31.5 s taught nothing).
+    if (done >= RECONCILE_COST_SAMPLE_ROWS) await this._store.recordPhaseStatistics({ [STAT_RECONCILE_FETCH_PER_K_ROW]: (Date.now() - started) / (done / 1000) });
     return report;
-  }
-
-  /**
-   * Repair or download (ADR-0091): 0 = never hand over; at `reconcileSnapshotThreshold` rows to fetch (the subscription's total) always;
-   * from 2,000 rows when the predicted repair (rows × learned `ReconcileFetchPerKRow`, default 1,000 ms) costs more than downloading every
-   * row of the subscription (rows × learned `DownloadPerKRow` + `ApplyPerKRow`, defaults 350 + 250 ms).
-   */
-  private _decideHandOver(totalFetch: number, subscriptionRows: number, history: { [key: string]: number }): { handOver: boolean; repairMs: number; downloadMs: number } {
-    const threshold = this._options.reconcileSnapshotThreshold;
-    if (threshold <= 0 || totalFetch === 0) return { handOver: false, repairMs: 0, downloadMs: 0 };
-    const repairMs = (totalFetch / 1000) * historyOf(history, STAT_RECONCILE_FETCH_PER_K_ROW, 1000);
-    const downloadMs = (subscriptionRows / 1000) * (historyOf(history, STAT_DOWNLOAD_PER_K_ROW, 350) + historyOf(history, STAT_APPLY_PER_K_ROW, 250));
-    return { handOver: totalFetch >= threshold || (totalFetch >= RECONCILE_HANDOVER_FLOOR && repairMs > downloadMs), repairMs, downloadMs };
   }
 
   private async _reconcileSubscription(
@@ -1787,7 +1773,7 @@ export class G9SyncEngine {
     for (const plan of plans) totalFetch += plan.fetchCount;
     let subscriptionRows = 0;
     for (const digest of request.tables) for (const c of digest.counts) subscriptionRows += c;
-    const decision = this._decideHandOver(totalFetch, subscriptionRows, history);
+    const decision = decideHandOver(this._options.reconcileSnapshotThreshold, totalFetch, subscriptionRows, history);
     if (decision.handOver && handOver) {
       // The whole subscription waits for the snapshot of this run (the server's hand-over path, ADR-0083).
       progress?.(G9EReconcileStep.HandedOver, totalFetch, subscriptionRows, null, 1);

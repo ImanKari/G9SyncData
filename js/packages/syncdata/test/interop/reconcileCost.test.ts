@@ -58,7 +58,8 @@ describe.skipIf(skip !== null)('reconcile: repair or download, and progress insi
         opened.push(device);
         const count = async (): Promise<number> => (await driver.run(session, [{ sql: 'SELECT count(*) FROM Pot', params: [] }]))[0]!.rows[0]![0] as number;
         const lose = () => driver.run(session, LOSE_ROWS);
-        return { ...device, count, lose };
+        const exec = (sql: string) => driver.run(session, [{ sql, params: [] }]);
+        return { ...device, count, lose, exec };
       };
       const siteOf = async (engine: G9SyncEngine): Promise<void> => {
         await engine.subscribe('sites', null, null);
@@ -72,6 +73,11 @@ describe.skipIf(skip !== null)('reconcile: repair or download, and progress insi
       await slow.engine.subscribe('site-pots', new G9SyncParameters().setGuid('SiteId', siteId), null);
       expect((await slow.engine.sync()).outcome).toBe(G9ESyncOutcome.Succeeded);
       expect(await slow.count()).toBe(POTS);
+      // ADR-0093 (1.5.35): a 25,000-row pull is a bulk run and teaches the rates; the old per-row keys are not written.
+      const learned = await slow.store.getPhaseStatistics();
+      expect(Object.keys(learned)).toEqual(expect.arrayContaining(['DownloadFixedMs', 'ApplyFixedMs', 'DownloadRatePerKRow', 'ApplyRatePerKRow']));
+      expect(learned.DownloadPerKRow).toBeUndefined();
+      expect(learned.ApplyPerKRow).toBeUndefined();
       await slow.store.recordPhaseStatistics({ ReconcileFetchPerKRow: 50000 });
       await slow.lose();
       expect(await slow.count()).toBe(POTS - LOST);
@@ -81,6 +87,15 @@ describe.skipIf(skip !== null)('reconcile: repair or download, and progress insi
       expect(slow.transport.callCount(G9ETransportOperation.FetchRows)).toBe(fetches);
       expect(downloaded.downloaded).toBeGreaterThanOrEqual(POTS);
       expect(await slow.count()).toBe(POTS);
+
+      // A by-key fetch of reverted rows (ADR-0090) teaches what a repaired row costs, as a repair does (1.5.35).
+      await slow.exec("UPDATE g9_rows SET server_ver = -1 WHERE pk IN (SELECT Id FROM Pot WHERE Code > 'P022000')");
+      fetches = slow.transport.callCount(G9ETransportOperation.FetchRows);
+      const reverted = await slow.engine.sync({ push: false });
+      expect(reverted.outcome).toBe(G9ESyncOutcome.Succeeded);
+      expect(slow.transport.callCount(G9ETransportOperation.FetchRows)).toBeGreaterThan(fetches);
+      expect(reverted.changes.upserts).toBe(3000);
+      expect((await slow.store.getPhaseStatistics()).ReconcileFetchPerKRow).toBeLessThan(50000 * 0.71);
 
       // 2. Cheap repairs (0.01 ms a row): repaired key by key, and Applying reports rows inside the group's one transaction.
       const cheap = await open('cheap');

@@ -327,8 +327,11 @@ public sealed partial class G9CSyncEngine
     private int FetchKeysPerRequest(int serverMaxFetchKeys) =>
         Math.Max(1, Math.Min(_options.FetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : 2000));
 
-    /// <summary>Rows a repair must fetch before its cost is learned (<c>ReconcileFetchPerKRow</c>).</summary>
-    private const long ReconcileCostSampleRows = 500;
+    /// <summary>
+    ///     Rows a repair or a by-key fetch must bring before its cost is learned (<c>ReconcileFetchPerKRow</c>): 2,000 since 1.5.35
+    ///     (ADR-0093), where a hand-over can first be decided - a smaller one is mostly its round trips.
+    /// </summary>
+    private const long ReconcileCostSampleRows = 2_000;
 
     /// <summary>Below this many rows to fetch a repair is always cheaper than a download (the server's <c>ReconcileHandOverMinRows</c>).</summary>
     private const long ReconcileHandOverFloor = 2_000;
@@ -338,16 +341,20 @@ public sealed partial class G9CSyncEngine
     /// <summary>
     ///     Repair or download (ADR-0091): 0 = never hand over; at <see cref="G9CSyncEngineOptions.ReconcileSnapshotThreshold" /> rows to
     ///     fetch (the subscription's total) always; from 2,000 rows when the predicted repair (rows × learned <c>ReconcileFetchPerKRow</c>,
-    ///     default 1,000 ms) costs more than downloading every row of the subscription (rows × learned <c>DownloadPerKRow</c> +
-    ///     <c>ApplyPerKRow</c>, defaults 350 + 250 ms).
+    ///     default 1,000 ms) costs more than downloading every row of the subscription: a download's and an apply's learned fixed part
+    ///     plus rows × their learned rates (ADR-0093; defaults 300 + 200 ms, and 350 + 250 ms per 1,000 rows).
     /// </summary>
-    private (bool HandOver, double RepairMs, double DownloadMs) DecideHandOver(long totalFetch, long subscriptionRows, IReadOnlyDictionary<string, double>? history)
+    private (bool HandOver, double RepairMs, double DownloadMs) DecideHandOver(long totalFetch, long subscriptionRows, IReadOnlyDictionary<string, double>? history) =>
+        DecideHandOver(_options.ReconcileSnapshotThreshold, totalFetch, subscriptionRows, history);
+
+    /// <summary>The rule itself, on a threshold and this device's statistics (unit-tested with a field device's numbers).</summary>
+    internal static (bool HandOver, double RepairMs, double DownloadMs) DecideHandOver(int threshold, long totalFetch, long subscriptionRows,
+        IReadOnlyDictionary<string, double>? history)
     {
-        var threshold = _options.ReconcileSnapshotThreshold;
         if (threshold <= 0 || totalFetch == 0) return (false, 0, 0);
         history ??= new Dictionary<string, double>();
         var repairMs = totalFetch / 1000d * History(history, StatReconcileFetchPerKRow, 1000);
-        var downloadMs = subscriptionRows / 1000d * (History(history, StatDownloadPerKRow, 350) + History(history, StatApplyPerKRow, 250));
+        var downloadMs = DownloadCost.Expected(history, subscriptionRows) + ApplyCost.Expected(history, subscriptionRows);
         var handOver = totalFetch >= threshold || (totalFetch >= ReconcileHandOverFloor && repairMs > downloadMs);
         return (handOver, repairMs, downloadMs);
     }
