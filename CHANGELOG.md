@@ -2,6 +2,17 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.40
+
+- **The server says why a reconciliation's digests were not served from the digest cache** (ADR-0098, LES-0110;
+  `G9SyncData.Server`, `G9SyncData.Server.PostgreSql`). Event 21004 ("Reconciled …") now ends with `digest sources:`, one item per
+  table: `cache`, `miss (cache started N min ago)`, `expired (idle N min)`, `evicted`, `in_use`, `dependency:<table>` (the table that
+  changed), `too_many_changes`, `excluded`, `untracked_dependency (…)` and the rest. A field report saw `0 of 9 tables from its digest
+  cache` and could not tell a restart from an expiry, an eviction or an invalidation. `G9CMemoryDigestCache.TryCheckOut(identity, out
+  reason)` and `G9CStoreReconcileItem.DigestSources` are new (additive).
+- **Event 21004 is written for every reconciliation.** It was logged after the final chunk, so a caller that stopped reading at the
+  final chunk (the in-process transport) never got it. Server-side only; no wire or database change.
+
 ## 1.5.39
 
 - **A higher-priority run no longer pre-empts a background run in the middle of a push batch** (ADR-0097, LES-0108; .NET and

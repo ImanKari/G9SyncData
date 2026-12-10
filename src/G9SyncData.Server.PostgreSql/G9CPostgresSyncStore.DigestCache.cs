@@ -49,25 +49,29 @@ public sealed partial class G9CPostgresSyncStore
     /// <summary>
     ///     Returns the view's entry exact at <paramref name="snapshot" /> (brought forward or derived), or null when the view cannot
     ///     be cached. The entry is checked OUT: the caller checks it in after its transaction commits. <paramref name="broughtForward" />
-    ///     counts the entries the cache answered (1.5.31: the reconcile summary's <c>CachedTables</c>).
+    ///     counts the entries the cache answered (1.5.31: the reconcile summary's <c>CachedTables</c>); <paramref name="sources" /> gets
+    ///     one item per table: where its digest came from, or why not from the cache (1.5.40, event 21004).
     /// </summary>
     private async Task<G9CDigestCacheEntry?> GetExactDigestEntryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table,
-        G9CStoreReconcileRequest request, G9CStoreReconcileTable item, PgScope scope, string snapshot, StrongBox<int> broughtForward, CancellationToken ct)
+        G9CStoreReconcileRequest request, G9CStoreReconcileTable item, PgScope scope, string snapshot, StrongBox<int> broughtForward,
+        List<string> sources, CancellationToken ct)
     {
         var cache = DigestCache;
-        if (cache is NoDigestCache) return null;
+        var name = table.Model.LogicalName;
+        if (cache is NoDigestCache) return Uncacheable("off");
         if (item.ComputedColumns.Count > 0) return Uncacheable("computed_columns");
         if (_options.DigestCacheExcludedSubscriptions.Contains(request.Subscription.Definition.Name)) return Uncacheable("excluded");
 
         var dependencies = await FindScopeDependenciesAsync(connection, transaction, table, request.Subscription, item, scope, ct).ConfigureAwait(false);
         if (dependencies.Uncacheable is not null)
         {
-            LogDigestUncacheable(_logger, request.Subscription.Key, table.Model.LogicalName, dependencies.Uncacheable);
-            return Uncacheable("untracked_dependency");
+            LogDigestUncacheable(_logger, request.Subscription.Key, name, dependencies.Uncacheable);
+            return Uncacheable("untracked_dependency", dependencies.Uncacheable);
         }
 
         var identity = DigestIdentity(table, request.Subscription, item, scope);
-        var entry = cache.TryCheckOut(identity);
+        string? missReason = null;
+        var entry = cache is G9CMemoryDigestCache memory ? memory.TryCheckOut(identity, out missReason) : cache.TryCheckOut(identity);
         if (entry is not null)
         {
             var stopwatch = Stopwatch.StartNew();
@@ -78,21 +82,27 @@ public sealed partial class G9CPostgresSyncStore
                 entry.Order = SnapshotOrder(snapshot);
                 G9CDigestCacheMetrics.RecordIncremental(stopwatch.Elapsed);
                 broughtForward.Value++;
+                sources.Add(name + " cache");
                 return entry;
             }
 
-            G9CDigestCacheMetrics.RecordDerivation(reason);
+            // The metric keeps a low-cardinality tag; the log line names the table that moved ("dependency:Operation.Placement").
+            var separator = reason.IndexOf(':', StringComparison.Ordinal);
+            G9CDigestCacheMetrics.RecordDerivation(separator < 0 ? reason : reason[..separator]);
+            sources.Add(name + " " + reason);
         }
         else
         {
             G9CDigestCacheMetrics.RecordDerivation("miss");
+            sources.Add(name + " " + (missReason ?? "miss"));
         }
 
         return await DeriveDigestEntryAsync(connection, transaction, table, request, item, scope, identity, snapshot, ct).ConfigureAwait(false);
 
-        static G9CDigestCacheEntry? Uncacheable(string reason)
+        G9CDigestCacheEntry? Uncacheable(string reason, string? detail = null)
         {
-            G9CDigestCacheMetrics.RecordDerivation(reason);
+            if (reason != "off") G9CDigestCacheMetrics.RecordDerivation(reason);
+            sources.Add(detail is null ? name + " " + reason : name + " " + reason + " (" + detail + ")");
             return null;
         }
     }
@@ -120,7 +130,7 @@ public sealed partial class G9CPostgresSyncStore
                 $"SELECT EXISTS (SELECT 1 FROM {other.TrackingName} WHERE xid >= pg_snapshot_xmin(@g9_valid::pg_snapshot) " +
                 "AND NOT pg_visible_in_snapshot(xid, @g9_valid::pg_snapshot))", ct,
                 P("g9_valid", NpgsqlDbType.Text, entry.ValidAt)).ConfigureAwait(false);
-            if (changed) return "dependency";
+            if (changed) return "dependency:" + other.Model.LogicalName;
         }
 
         // The view's own changes: each changed key's CURRENT membership and version. The membership probe is a LATERAL ... LIMIT 1,

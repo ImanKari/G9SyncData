@@ -33,6 +33,7 @@ public sealed partial class G9CPostgresSyncStore
         var differing = new List<(int Index, PgTable Table, PgScope Scope, G9SyncData.Server.Caching.G9CDigestCacheEntry? Entry, List<int> Buckets)>();
         var serverDigests = new List<G9CStoreTableDigest>();
         var cached = new StrongBox<int>(0);
+        var sources = new List<string>(request.Tables.Count);
         for (var index = 0; index < request.Tables.Count; index++)
         {
             var item = request.Tables[index];
@@ -40,7 +41,7 @@ public sealed partial class G9CPostgresSyncStore
             var scope = await ResolveScopeAsync(item.Include, request.Subscription, cancellationToken).ConfigureAwait(false);
 
             // The digest cache (ADR-0024) answers only with an entry proven exact at this snapshot; otherwise the database does.
-            var entry = await GetExactDigestEntryAsync(connection, transaction, table, request, item, scope, snapshot, cached, cancellationToken).ConfigureAwait(false);
+            var entry = await GetExactDigestEntryAsync(connection, transaction, table, request, item, scope, snapshot, cached, sources, cancellationToken).ConfigureAwait(false);
             if (entry is not null) exactEntries.Add(entry);
             var digest = entry is not null
                 ? DigestFromEntry(entry, item.Digest)
@@ -93,7 +94,8 @@ public sealed partial class G9CPostgresSyncStore
         foreach (var entry in exactEntries) DigestCache.CheckIn(entry);
         yield return new G9CStoreReconcileItem
         {
-            IsFinal = true, Snapshot = snapshot, Mismatched = mismatched, HandedOver = handedOver, DigestMilliseconds = digestMs, CachedTables = cached.Value
+            IsFinal = true, Snapshot = snapshot, Mismatched = mismatched, HandedOver = handedOver, DigestMilliseconds = digestMs, CachedTables = cached.Value,
+            DigestSources = string.Join(", ", sources)
         };
     }
 

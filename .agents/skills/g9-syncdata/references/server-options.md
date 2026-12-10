@@ -18,6 +18,18 @@ Enabling, disabling, restarting or evicting never changes a result, only its cos
 reads is synced (tracked) — so sync the parent tables a scope joins through — and it has no computed columns in its hash. A
 scope that reads other tables inside a **function** must be listed in `G9CPostgresSyncOptions.DigestCacheExcludedSubscriptions`.
 
+**Why a view was derived** (1.5.40): event 21004 ("Reconciled …") ends with `digest sources:` - per table `cache`, or `miss (cache
+started N min ago)` (never held since the process started: a restart, or the view's first reconcile), `expired (idle N min)`,
+`evicted`, `in_use`, `dependency:<table>`, `too_many_changes`, `epoch`, `horizon`, `excluded`, `computed_columns`,
+`untracked_dependency (<why>)`, `off`. The metric `g9sync.digest_cache.derivations{reason}` keeps the bare tag.
+
+**What the cache can and cannot save** (LES-0110): the dependency proof is TABLE-wide - any change to any row of a table the scope
+joins through, anywhere, since the entry re-derives the view. A per-site scope that joins a busy shared table (farm → block → pot →
+placement) is therefore derived about once a day whatever the cache's size or lifetime; only the scope query's own cost helps there.
+`MaxAge` is an IDLE bound: set it above the longest `ReconcileEvery` of a cacheable subscription, or a view reconciled by one device
+on that schedule always meets an expired entry. Size `MaxBytes` at ~48 bytes per GUID key (40 per integer key) of the views you
+want kept.
+
 ## Upload pipeline hooks (scoped services)
 
 | Hook | Runs | Can |

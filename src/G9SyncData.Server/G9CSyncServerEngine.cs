@@ -702,6 +702,9 @@ public sealed partial class G9CSyncServerEngine
             listingMs = Math.Max(0, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds - digestMs);
             G9CSyncServerTelemetry.Reconciles.Add(1);
             G9CSyncServerTelemetry.MismatchedBuckets.Add(mismatchedBuckets);
+            // Before the final chunk: a reader that stops at it never resumes this method (1.5.40 - the line was lost in-process).
+            LogReconciled(_logger, resolved.Key, tables.Count, mismatchedBuckets, startMs, digestMs, item.CachedTables, listingMs,
+                string.IsNullOrEmpty(item.DigestSources) ? "not reported" : item.DigestSources);
             yield return new G9DtSyncChunk
             {
                 Sequence = sequence++,
@@ -722,8 +725,6 @@ public sealed partial class G9CSyncServerEngine
                 }
             };
         }
-
-        LogReconciled(_logger, resolved.Key, tables.Count, mismatchedBuckets, startMs, digestMs, cachedTables, listingMs);
     }
 
     /// <summary>Whether a device's cursor is one the server would answer <see cref="G9ESubscriptionAction.ResyncRequired" /> for.</summary>
@@ -1363,8 +1364,9 @@ public sealed partial class G9CSyncServerEngine
         string error, long elapsedMs, long authMs, long slotMs, long receiveMs, long applyMs, long postCommitMs);
 
     [LoggerMessage(EventId = 21004, Level = LogLevel.Information,
-        Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets; start (authorisation, pull slot) {StartMs} ms, digests {DigestMs} ms ({Cached} from the digest cache), listing {ListingMs} ms")]
-    private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets, long startMs, long digestMs, int cached, long listingMs);
+        Message = "Reconciled {Subscription}: {Tables} tables, {Buckets} mismatched buckets; start (authorisation, pull slot) {StartMs} ms, digests {DigestMs} ms ({Cached} from the digest cache), listing {ListingMs} ms; digest sources: {DigestSources}")]
+    private static partial void LogReconciled(ILogger logger, string subscription, int tables, int buckets, long startMs, long digestMs, int cached, long listingMs,
+        string digestSources);
 
     [LoggerMessage(EventId = 21030, Level = LogLevel.Information,
         Message = "Reconcile of {Subscription} handed over to a snapshot pull: ~{Differing} of {Rows} rows differ in {Tables} table(s) (cursor needs a resync: {Resync})")]

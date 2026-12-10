@@ -79,6 +79,18 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
         Assert.All(summaries, s => Assert.True(s.StartMs >= 0 && s.DigestMs >= 0 && s.ListingMs >= 0));
     }
 
+    /// <summary>Writes through to the test's output and keeps every line (the server's log among them).</summary>
+    private sealed class RecordingOutput(ITestOutputHelper inner) : ITestOutputHelper
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _lines = new();
+
+        public IReadOnlyCollection<string> Lines => _lines;
+
+        public void WriteLine(string message) { _lines.Enqueue(message); inner.WriteLine(message); }
+
+        public void WriteLine(string format, params object[] args) => WriteLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+    }
+
     /// <summary>Passes every call through and keeps each reconciliation's summary.</summary>
     private sealed class SummaryRecorder(IG9SyncTransport inner, List<G9DtReconcileSummary> summaries) : IG9SyncTransport
     {
@@ -131,6 +143,7 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
         await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });   // caches both views
         Assert.Equal(40, await client.CountAsync("Pot"));
         Assert.Equal(2, Statistics(harness).Entries);
+        await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true });   // nothing changed: served from the entries
 
         // No pot changes; the SITE does. A cache that only watched farm.Pot would report "nothing to do".
         await harness.ExecServerAsync("""UPDATE farm."Site" SET "IsActive" = false WHERE "Id" = $1""", north);
@@ -139,6 +152,12 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
 
         Assert.True(Statistics(harness).Hits > hitsBefore, "The cached entry must have been found - and then refused.");
         Assert.Equal(0, await client.CountAsync("Pot"));
+
+        // 1.5.40: the server's reconcile line (21004) says per table why the cache did not answer - here, which table moved.
+        var lines = recorded.Lines.Where(l => l.Contains("Reconciled active-site-pots", StringComparison.Ordinal)).ToList();
+        Assert.Contains(lines, l => l.Contains("digest sources: farm.Pot miss (cache started ", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains("digest sources: farm.Pot cache", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains("digest sources: farm.Pot dependency:farm.Site", StringComparison.Ordinal));
     }
 
     [PostgresFact]
@@ -205,8 +224,10 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
 
     // ================================================================ fixture
 
+    private readonly RecordingOutput recorded = new(output);
+
     private Task<SyncHarness> CreateHarnessAsync(Action<G9CDigestCacheOptions>? cache = null) =>
-        EfScopeFixture.CreateHarnessAsync(output,
+        EfScopeFixture.CreateHarnessAsync(recorded,
             model: model =>
             {
                 EfScopeFixture.Model(model);

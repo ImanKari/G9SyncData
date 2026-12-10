@@ -384,6 +384,13 @@ public sealed class G9CStoreReconcileItem
 
     /// <summary>On the final item: tables whose digest came from an entry of the digest cache proven exact (ADR-0024).</summary>
     public int CachedTables { get; init; }
+
+    /// <summary>
+    ///     On the final item, optional: per table where its digest came from - <c>cache</c> - or why it was derived from the database
+    ///     (<c>miss</c>, <c>expired</c>, <c>evicted</c>, <c>dependency:&lt;table&gt;</c>, <c>too_many_changes</c>, <c>excluded</c>, …),
+    ///     e.g. <c>"Operation.Tree cache, Operation.Pot dependency:Operation.Ridge"</c>. Logged with event 21004 (1.5.40).
+    /// </summary>
+    public string? DigestSources { get; init; }
 }
 
 /// <summary>An effect recorded by a committed push and not yet delivered (ADR-0052).</summary>

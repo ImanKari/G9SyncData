@@ -80,7 +80,9 @@ FROM pg_stat_replication;
 **Digest cache (ADR-0024) — application metrics, no database objects:** `g9sync.digest_cache.bytes` against the configured
 `MaxBytes` (memory of the sync service), `hits` vs `misses`, `derivations{reason}` (a steady `dependency` or `too_many_changes`
 rate is normal on busy tables; `untracked_dependency` names views that can never be cached), `evictions` (raise `MaxBytes` if
-steady). Nothing to do for Ops beyond sizing the service's memory.
+steady). Nothing to do for Ops beyond sizing the service's memory. Why ONE slow reconcile was not served: the `digest sources:` end of
+its event 21004 line (1.5.40). Keep `MaxAge` above the longest `ReconcileEvery`; a scope joining a busy shared table is re-derived
+after any change to that table (`dependency:<table>`) whatever the cache's size.
 
 **Key sets (ADR-0030) — what to watch:**
 

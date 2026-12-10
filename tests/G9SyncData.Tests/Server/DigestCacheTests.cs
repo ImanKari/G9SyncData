@@ -114,6 +114,40 @@ public sealed class DigestCacheTests
         Assert.Equal(0, cache.GetStatistics().Entries);
     }
 
+    [Fact]
+    public void A_miss_says_why_expired_evicted_in_use_or_never_held()
+    {
+        var oneEntry = Entry("probe", 1, 1_000).EstimatedBytes;
+        var cache = new G9CMemoryDigestCache(new G9CDigestCacheOptions { MaxBytes = (oneEntry * 2) + (oneEntry / 2), MaxAge = TimeSpan.FromHours(1) });
+
+        Assert.Null(cache.TryCheckOut("never", out var reason));
+        Assert.StartsWith("miss (cache started ", reason);
+
+        cache.CheckIn(Entry("a", 1, 1_000));
+        cache.CheckIn(Entry("b", 1, 1_000));
+        cache.CheckIn(Entry("c", 1, 1_000));   // evicts a
+        Assert.Null(cache.TryCheckOut("a", out reason));
+        Assert.Equal("evicted", reason);
+
+        var taken = cache.TryCheckOut("b", out reason);
+        Assert.NotNull(taken);
+        Assert.Null(reason);
+        Assert.Null(cache.TryCheckOut("b", out reason));
+        Assert.StartsWith("in_use", reason);
+        cache.CheckIn(taken);
+        Assert.NotNull(cache.TryCheckOut("b", out _));
+
+        cache.CheckIn(Entry("huge", 1, 10_000));
+        Assert.Null(cache.TryCheckOut("huge", out reason));
+        Assert.Equal("evicted (larger than MaxBytes)", reason);
+
+        var idle = new G9CMemoryDigestCache(new G9CDigestCacheOptions { MaxAge = TimeSpan.FromMilliseconds(1) });
+        idle.CheckIn(Entry("x", 1, 5));
+        Thread.Sleep(20);
+        Assert.Null(idle.TryCheckOut("x", out reason));
+        Assert.StartsWith("expired (idle ", reason);
+    }
+
     private static G9CDigestCacheEntry Entry(string identity, long order, int keys)
     {
         var entry = new G9CDigestCacheEntry(identity, G9ESyncColumnType.Int64) { Order = order };

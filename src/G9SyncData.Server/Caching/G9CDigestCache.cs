@@ -210,6 +210,12 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
     private long _expired;
     private long _discarded;
 
+    // Why an identity is no longer held (evicted, expired), so a later miss can say so (1.5.40). Bounded: the oldest is forgotten first.
+    private const int ForgottenCapacity = 4096;
+    private readonly Dictionary<string, string> _forgotten = new(StringComparer.Ordinal);
+    private readonly Queue<string> _forgottenOrder = new();
+    private readonly DateTime _startedUtc = DateTime.UtcNow;
+
     public G9CMemoryDigestCache(G9CDigestCacheOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -219,7 +225,14 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
 
     public G9CDigestCacheOptions Options => _options;
 
-    public G9CDigestCacheEntry? TryCheckOut(string identity)
+    public G9CDigestCacheEntry? TryCheckOut(string identity) => TryCheckOut(identity, out _);
+
+    /// <summary>
+    ///     <see cref="TryCheckOut(string)" />, saying why on a miss: <c>expired</c> (idle past <see cref="G9CDigestCacheOptions.MaxAge" />),
+    ///     <c>evicted</c> (the memory ceiling), <c>in_use</c> (another reader holds it), <c>removed</c>, or <c>miss</c> with this cache's age - no entry
+    ///     since the process started, or one forgotten too long ago to remember.
+    /// </summary>
+    public G9CDigestCacheEntry? TryCheckOut(string identity, out string? missReason)
     {
         ArgumentNullException.ThrowIfNull(identity);
         lock (_gate)
@@ -228,18 +241,27 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
             {
                 _misses++;
                 G9CDigestCacheTelemetry.Misses.Add(1);
+                missReason = _forgotten.TryGetValue(identity, out var why)
+                    ? why
+                    : "miss (cache started " + ((long)(DateTime.UtcNow - _startedUtc).TotalMinutes).ToString(CultureInfo.InvariantCulture) + " min ago)";
                 return null;
             }
 
             RemoveNode(node);
-            if (DateTime.UtcNow - node.Value.LastUsedUtc > _options.MaxAge)
+            var idle = DateTime.UtcNow - node.Value.LastUsedUtc;
+            if (idle > _options.MaxAge)
             {
                 _expired++;
                 G9CDigestCacheTelemetry.Expired.Add(1);
                 _misses++;
                 G9CDigestCacheTelemetry.Misses.Add(1);
+                missReason = "expired (idle " + ((long)idle.TotalMinutes).ToString(CultureInfo.InvariantCulture) + " min)";
                 return null;
             }
+
+            // Checked out: a concurrent reader of the same view misses while this one holds it.
+            Forget(identity, "in_use (checked out by another reconcile, or lost when one failed)");
+            missReason = null;
 
             _hits++;
             G9CDigestCacheTelemetry.Hits.Add(1);
@@ -265,7 +287,13 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
                 RemoveNode(existing);
             }
 
-            if (size > _options.MaxBytes) return;
+            _forgotten.Remove(entry.Identity);
+            if (size > _options.MaxBytes)
+            {
+                Forget(entry.Identity, "evicted (larger than MaxBytes)");
+                return;
+            }
+
             var node = _lru.AddFirst(new Slot(entry, size, DateTime.UtcNow));
             _entries[entry.Identity] = node;
             _bytes += size;
@@ -273,6 +301,7 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
             while (_bytes > _options.MaxBytes && _lru.Last is { } oldest)
             {
                 RemoveNode(oldest);
+                Forget(oldest.Value.Entry.Identity, "evicted");
                 _evictions++;
                 G9CDigestCacheTelemetry.Evictions.Add(1);
             }
@@ -285,12 +314,26 @@ public sealed class G9CMemoryDigestCache : IG9DigestCache
         lock (_gate)
         {
             if (_entries.TryGetValue(identity, out var node)) RemoveNode(node);
+            Forget(identity, "removed");
         }
     }
 
     public G9CDigestCacheStatistics GetStatistics()
     {
         lock (_gate) return new G9CDigestCacheStatistics(_entries.Count, _bytes, _hits, _misses, _evictions, _expired, _discarded);
+    }
+
+    private void Forget(string identity, string reason)
+    {
+        if (_forgotten.TryAdd(identity, reason))
+        {
+            _forgottenOrder.Enqueue(identity);
+            while (_forgottenOrder.Count > ForgottenCapacity) _forgotten.Remove(_forgottenOrder.Dequeue());
+        }
+        else
+        {
+            _forgotten[identity] = reason;
+        }
     }
 
     private void RemoveNode(LinkedListNode<Slot> node)
