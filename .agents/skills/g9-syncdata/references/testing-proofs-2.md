@@ -77,7 +77,8 @@ The second half of the requirement map (the first: `testing-proofs.md`).
 | `A_connection_lost_between_runs_is_re_established_by_the_next_run` | reconnect on the next run |
 | **Resilience/MultiInstanceTests** | |
 | `Every_call_may_land_on_a_different_instance_that_shares_the_signing_key` | `RoutingTransport` alternates instances per call: plan on one, pull and push on others |
-| `An_instance_without_the_shared_key_refuses_foreign_tokens_and_the_device_recovers_on_the_next_run` | `G9S-TOKEN-INVALID`, recovery |
+| `An_instance_without_the_shared_key_refuses_foreign_tokens_and_the_device_recovers_on_the_next_run` | `G9S-TOKEN-INVALID` twice (one replan) fails the run; recovery |
+| `A_signing_key_rotated_mid_pull_costs_one_replan_not_the_run` | the resume lands on an instance with another key: one replan, the run succeeds (ADR-0099) |
 | **Keys/KeyTypesEndToEndTests** | |
 | `Text_and_integer_keys_stay_exact_through_snapshot_delta_push_delete_and_reconciliation` | String and Int64 keys end to end (case, spaces, large values) |
 | `Reconciliation_repairs_text_and_integer_key_tables_after_tombstones_were_purged` | horizon repair for non-GUID keys |

@@ -17,6 +17,9 @@ internal sealed class RoutingTransport(params G9CInMemorySyncTransport[] instanc
     /// <summary>When set, every call goes to this instance.</summary>
     public int? Pin { get; set; }
 
+    /// <summary>When set (and <see cref="Pin" /> is not), chooses the instance for each operation by its name.</summary>
+    public Func<string, int>? Choose { get; set; }
+
     /// <summary>The instance each call went to, in order ("PlanPull@1").</summary>
     public List<string> Route { get; } = [];
 
@@ -58,7 +61,7 @@ internal sealed class RoutingTransport(params G9CInMemorySyncTransport[] instanc
 
     private G9CInMemorySyncTransport Next(string operation)
     {
-        var index = Pin ?? (Interlocked.Increment(ref _next) - 1) % Instances.Count;
+        var index = Pin ?? Choose?.Invoke(operation) ?? (Interlocked.Increment(ref _next) - 1) % Instances.Count;
         lock (Route) Route.Add(operation + "@" + index);
         return Instances[index];
     }

@@ -280,6 +280,10 @@ public sealed partial class G9CSyncEngine
                 // Snapshot files are offered unless a file already failed in this run (ADR-0072): a file is a faster way to the same
                 // rows, never the only one, so a file the server cannot build or the device rejects costs one replan as rows - not the run.
                 var allowFiles = _options.AcceptSnapshotFiles;
+                // A pull token the server no longer accepts (its signing key changed under a restart or a deploy without
+                // TokenSigningKey, or the token outlived TokenLifetime) costs ONE replan from the same cursors before it fails the run:
+                // nothing of a staged pull is applied before its download completes, so only the download is lost (ADR-0099).
+                var tokenReplanned = false;
                 for (var attempt = 0; ; attempt++)
                 {
                     var problemsBefore = problems.Count;
@@ -361,6 +365,16 @@ public sealed partial class G9CSyncEngine
                         problems.RemoveRange(problemsBefore, problems.Count - problemsBefore);
                         synced.RemoveRange(syncedBefore, synced.Count - syncedBefore);
                         allowFiles = false;
+                        tracker.Enter(G9ESyncPhase.Planning);
+                    }
+                    catch (G9CSyncException exception) when (!tokenReplanned && !ct.IsCancellationRequested
+                                                              && exception.Code is G9SyncErrorCodes.TokenInvalid or G9SyncErrorCodes.TokenExpired)
+                    {
+                        LogTokenReplan(_logger, exception, exception.Code);
+                        if (runId is not null) await _store.DiscardStagedPullAsync(runId, CancellationToken.None).ConfigureAwait(false);
+                        problems.RemoveRange(problemsBefore, problems.Count - problemsBefore);
+                        synced.RemoveRange(syncedBefore, synced.Count - syncedBefore);
+                        tokenReplanned = true;
                         tracker.Enter(G9ESyncPhase.Planning);
                     }
                 }
@@ -1046,4 +1060,8 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20026, Level = LogLevel.Warning,
         Message = "A snapshot file failed ({Code}); the staged download was discarded and the pull is planned again as rows")]
     private static partial void LogSnapshotFileFallback(ILogger logger, Exception exception, string code);
+
+    [LoggerMessage(EventId = 20037, Level = LogLevel.Warning,
+        Message = "The server refused the pull token ({Code}); the staged download was discarded and the pull is planned again once")]
+    private static partial void LogTokenReplan(ILogger logger, Exception exception, string code);
 }

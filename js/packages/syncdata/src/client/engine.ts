@@ -863,6 +863,10 @@ export class G9SyncEngine {
           // Snapshot files are offered unless one already failed in this run (ADR-0072): a file is a faster way to the same rows,
           // never the only one, so a file the server cannot build or the device rejects costs one replan as rows - not the run.
           let allowFiles = this._options.acceptSnapshotFiles;
+          // A pull token the server no longer accepts (its signing key changed under a restart or a deploy without
+          // TokenSigningKey, or the token outlived TokenLifetime) costs ONE replan from the same cursors before it fails the run:
+          // nothing of a staged pull is applied before its download completes, so only the download is lost (ADR-0099).
+          let tokenReplanned = false;
           for (let attempt = 0; ; attempt++) {
             const problemsBefore = problems.length;
             const syncedBefore = synced.length;
@@ -948,6 +952,20 @@ export class G9SyncEngine {
                 problems.length = problemsBefore;
                 synced.length = syncedBefore;
                 allowFiles = false;
+                tracker.enter(G9ESyncPhase.Planning);
+                continue;
+              }
+              if (
+                !tokenReplanned &&
+                !ct.aborted &&
+                isSyncException(exception) &&
+                (exception.code === G9SyncErrorCodes.TokenInvalid || exception.code === G9SyncErrorCodes.TokenExpired)
+              ) {
+                this._log('warning', 20037, `The server refused the pull token (${exception.code}); the staged download was discarded and the pull is planned again once`, exception);
+                if (runId !== null) await this._store.discardStagedPull(runId);
+                problems.length = problemsBefore;
+                synced.length = syncedBefore;
+                tokenReplanned = true;
                 tracker.enter(G9ESyncPhase.Planning);
                 continue;
               }

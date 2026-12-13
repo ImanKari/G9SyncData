@@ -117,4 +117,5 @@ restore, lagging failover) as `ResyncRequired` too (ADR-0036).
 
 `base64url(json payload) "." base64url(HMAC-SHA256(key, json))`. The payload names every planned part and expires after
 `TokenLifetime` (`G9S-TOKEN-EXPIRED`); a bad signature is `G9S-TOKEN-INVALID`. Any instance with the same
-`TokenSigningKey` can serve it — no session store (P-13).
+`TokenSigningKey` can serve it — no session store (P-13). A device that is refused its token (either code) mid-pull discards
+the staged pull and plans again ONCE in the same run, from the same cursors, before it fails the run (ADR-0099).

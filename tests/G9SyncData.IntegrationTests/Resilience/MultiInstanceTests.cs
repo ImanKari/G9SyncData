@@ -67,14 +67,42 @@ public sealed class MultiInstanceTests(ITestOutputHelper output)
         await client.Engine.SubscribeAsync("sites");
         await client.Engine.SubscribeAsync("site-pots", SitePots(site));
 
-        // Hello on 0, plan on 1, pull on 0: the token signed by one key is presented to the other.
+        // Hello on 0, plan on 1, pull on 0: the token signed by one key is presented to the other - and again after the one
+        // replan a refused token earns (ADR-0099), so the run fails.
         var failed = await client.SyncAsync();
         Assert.Equal(G9ESyncOutcome.Failed, failed.Outcome);
         Assert.Equal(G9SyncErrorCodes.TokenInvalid, failed.Error?.Code);
         Assert.Equal(0, await client.CountAsync("Pot"));   // nothing half-applied
 
+        Assert.Equal(2, routing.Route.Count(r => r.StartsWith("PlanPull", StringComparison.Ordinal)));
+
         routing.Pin = 0;
         await client.SyncOkAsync();
         Assert.Equal(120, await client.CountAsync("Pot"));
+    }
+
+    [PostgresFact]
+    public async Task A_signing_key_rotated_mid_pull_costs_one_replan_not_the_run()
+    {
+        // A server without TokenSigningKey signs with a random key per process: a restart in the middle of a long first download
+        // left the device holding a token nobody accepts (G9S-TOKEN-INVALID), and the run failed although the next one passed.
+        await using var harness = await SyncHarness.CreateAsync(output, configure: o => o.TokenSigningKey = SharedKey);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 420);   // 50 rows a page: the pull spans many continuations
+        var restarted = await harness.StartServerAsync(configure: o => o.TokenSigningKey = Enumerable.Repeat((byte)9, 32).ToArray());
+        var routing = new RoutingTransport(new G9CInMemorySyncTransport(harness.Engine, harness.Notifier), new G9CInMemorySyncTransport(restarted.Engine));
+        var rotated = false;
+        routing.Choose = operation => rotated || (rotated = operation == "PullResume") ? 1 : 0;
+        await using var client = await harness.CreateClientAsync(transportFactory: () => routing);
+        await client.Engine.SubscribeAsync("sites");
+        await client.Engine.SubscribeAsync("site-pots", SitePots(site));
+
+        // The first instance drops the stream mid-pull; the resume lands on the instance with the new key.
+        routing.Instances[0].Faults.BreakStreamAfter(G9ETransportOperation.Pull, chunks: 3);
+        await client.SyncOkAsync();
+        Assert.Equal(420, await client.CountAsync("Pot"));
+        Assert.Equal(["PlanPull@0", "PlanPull@1"], routing.Route.Where(r => r.StartsWith("PlanPull", StringComparison.Ordinal)));
+        Assert.Contains("PullResume@1", routing.Route);
     }
 }

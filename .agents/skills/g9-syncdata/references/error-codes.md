@@ -36,8 +36,8 @@ classify failures by code, never by message (plan P-19).
 | `G9S-RSY-EPOCH` | database restored or capture reinstalled | automatic reconcile |
 | `G9S-RSY-HORIZON` | offline longer than tombstone retention | automatic reconcile |
 | `G9S-RSY-AUTH` | permissions changed | automatic reconcile |
-| `G9S-TOKEN-INVALID` | pull token forged or for another plan | re-plan |
-| `G9S-TOKEN-EXPIRED` | pull token past its lifetime | re-plan |
+| `G9S-TOKEN-INVALID` | pull token forged, for another plan, or signed by a key the server no longer has (a restart without `TokenSigningKey`) | the engine re-plans once in the same run (event 20037, ADR-0099); a second refusal fails the run. Repeated → set `TokenSigningKey` on every instance |
+| `G9S-TOKEN-EXPIRED` | pull token past its lifetime | the same: one re-plan in the run (ADR-0099) |
 | `G9S-REJ-VALIDATION` | a validator rejected the row | show `G9CSyncRejection`, let the user fix |
 | `G9S-REJ-CONSTRAINT` | database constraint (SQLSTATE and constraint name attached) | show, fix, row re-uploads on edit |
 | `G9S-REJ-PERMISSION` | no subscription the caller holds authorises uploads to the table ("not yet") | send again once the missing subscription is held - only then, never after every run |

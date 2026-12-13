@@ -89,9 +89,14 @@ class FakeTransport implements G9SyncTransport {
     return { token: 't', parts: [], totalRows: 0, estimatedBytes: 0, cursors: [], skipped: [], error: null };
   }
 
+  /** Errors the next pulls fail with, one per pull (ADR-0099). */
+  pullFailures: Error[] = [];
+
   pull(): AsyncIterable<G9DtSyncChunk> {
     this.calls.push('pull');
+    const failure = this.pullFailures.shift();
     return (async function* () {
+      if (failure) throw failure;
       yield { sequence: 0, payload: null, rowCount: 0, isFinal: true };
     })();
   }
@@ -205,6 +210,23 @@ describe('G9SyncEngine (scripted transport)', () => {
     expect(result.outcome).toBe(G9ESyncOutcome.Failed);
     expect(result.error?.code).toBe(G9SyncErrorCodes.RejectValidation);
     expect((await engine.getPendingSummary()).totalRows).toBe(1);
+  });
+
+  it('a pull token the server refuses costs one replan, not the run; a second refusal fails it (ADR-0099)', async () => {
+    const refused = () => new G9SyncException(G9SyncErrorCodes.TokenInvalid, 'Pull token signature is invalid', { retryable: false });
+    const { engine, transport } = await setup();
+    transport.pullFailures.push(refused());
+    const recovered = await engine.sync({ push: false });
+    expect(recovered.outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(transport.calls.filter((c) => c === 'planPull').length).toBe(2);
+    expect(transport.calls.filter((c) => c === 'hello').length).toBe(1);
+
+    transport.calls.length = 0;
+    transport.pullFailures.push(refused(), new G9SyncException(G9SyncErrorCodes.TokenExpired, 'expired', { retryable: false }));
+    const failed = await engine.sync({ push: false });
+    expect(failed.outcome).toBe(G9ESyncOutcome.Failed);
+    expect(failed.error?.code).toBe(G9SyncErrorCodes.TokenExpired);
+    expect(transport.calls.filter((c) => c === 'planPull').length).toBe(2);
   });
 
   it('plans subscriptions created in the same millisecond in creation (slot) order, not in key order', async () => {

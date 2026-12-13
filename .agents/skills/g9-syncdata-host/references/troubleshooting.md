@@ -43,7 +43,7 @@ guess. Codes: `.agents/skills/g9-syncdata/references/error-codes.md`.
 | "Capture objects for … are missing or out of date" | capture changed and the server may not install | grant install rights or apply `GenerateInstallScriptAsync` |
 | `42703` in a `g9sync` trigger on every UPDATE of a table | a migration dropped or renamed a synced column; capture is rebuilt only at start | restart the sync server |
 | `G9S-SRV-BUSY` under load, or pool timeouts | admission limits above the pool, or a reconnect storm | fit the limits to the pool (`hosting.md`) |
-| Instances refuse each other's pull tokens; pulls restart after deploys | no shared `TokenSigningKey` | configure one; `RequireTokenSigningKey` |
+| Instances refuse each other's pull tokens; pulls restart after deploys | no shared `TokenSigningKey` | configure one; `RequireTokenSigningKey`. From 1.5.41 a device replans once in the run (event 20037) instead of failing it |
 | WAL disk growing | a stalled replication slot | `postgresql-operations.md` runbook |
 
 ## The device

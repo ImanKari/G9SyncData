@@ -76,7 +76,8 @@ Read before promising a feature. Remove an entry only in the change that lifts i
   to keep the staged pull's guarantees (resume from any page, apply atomically once) and is the largest measured opportunity left
   for first syncs. Not built.
 
-- A pull token signed with a key the server does not know is refused and the pull re-planned (ADR-0064). Accepting the part of
+- A pull token signed with a key the server does not know is refused and the pull re-planned in the same run, once (ADR-0064,
+  ADR-0099); the rows already downloaded are downloaded again. Accepting the part of
   such a plan that was already downloaded would need the protocol to say which rows it covered; multi-key acceptance
   (`PreviousTokenSigningKeys`) removes the case in practice, so it was not built.
 - Index deferral on a table that already holds rows engages only when the download is at least as large as the table

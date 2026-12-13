@@ -2,6 +2,16 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.41
+
+- **A pull token the server refuses no longer fails the run: the engine plans the pull again once, in the same run** (ADR-0099,
+  LES-0111; .NET and TypeScript). A server without `TokenSigningKey` signs pull tokens with a random key per process, so a restart in
+  the middle of a long first download left the device holding a token nobody accepts (`G9S-TOKEN-INVALID`), and the run failed
+  although the next one passed. Now a refused token (`G9S-TOKEN-INVALID` or `G9S-TOKEN-EXPIRED`) discards the staged download and
+  plans again from the same cursors (Warning 20037); a second refusal in the run fails it as before. The rows already downloaded
+  are downloaded again: nothing is applied before a download completes. Set `TokenSigningKey` on every server instance all the
+  same. Client-side only; no wire or database change.
+
 ## 1.5.40
 
 - **The server says why a reconciliation's digests were not served from the digest cache** (ADR-0098, LES-0110;
