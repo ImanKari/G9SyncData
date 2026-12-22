@@ -71,6 +71,9 @@ writes `Object` for every function, object, array and ArrayBuffer, so:
   `packages/native/scripts` (`@g9lynx/native`, the SQLite driver, had the same bug and the same fix); the device host
   builds all of them as packed.
 
+**A new Lynx line on iOS:** both podspecs (here and in G9SignalRSuperNetCore) cap Lynx, so `pod install` refuses it until both
+release. Diff `LynxModule.h`, their only Lynx header, between the two `Lynx-<v>.zip` of the lynx releases; same file: raise the cap.
+
 ## How it matches .NET
 
 | Concern | .NET | TypeScript |

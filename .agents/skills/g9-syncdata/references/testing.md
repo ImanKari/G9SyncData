@@ -52,6 +52,8 @@ dotnet test tests/G9SyncData.IntegrationTests
   ⛔ So is a server that refuses the login: the run then ends green in 2 s with everything skipped (1.5.42: another project's
   password-protected container held 15433). Read the Passed count, and start your own: `docker run -d -p 127.0.0.1:15499:5432
   -e POSTGRES_HOST_AUTH_METHOD=trust <postgres 18 image> postgres -c wal_level=logical -c max_connections=400` with `G9SYNC_TEST_PG` set.
+- ⛔ A hundred tests failing at one moment with `Only one usage of each socket address` (10048) is this machine out of TCP ports, not a
+  defect: suites run back to back leave over 15,000 sockets in TIME_WAIT. Wait until `netstat -an` shows under ~2,500 (2 minutes), run again.
 - Leaked databases starve the server of connections and make unrelated tests time out (see the log). Check with
   `SELECT datname FROM pg_database WHERE datname LIKE 'g9t_%'`.
 

@@ -238,7 +238,8 @@ public sealed class EndToEndSyncTests(ITestOutputHelper output)
         await Task.Delay(50);
         Assert.True(await harness.Store.CleanupTombstonesAsync(TimeSpan.Zero, CancellationToken.None) >= 2);
 
-        await client.SyncOkAsync();
+        // Retention zero races the transactions of parallel tests in the cluster: the first run may end on a conservative ResyncRequired (LES-0029).
+        await client.SyncUntilSettledAsync();
         Assert.True(client.InMemory.CallCount(G9ETransportOperation.Reconcile) >= 1, "Past the horizon a delta would miss the deletes.");
         Assert.Equal(28, await client.CountAsync("Pot"));
         Assert.False(await client.ExistsAsync("Pot", pots[0]));

@@ -2,6 +2,12 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.43
+
+- **`g9tm-syncdata-lynx.podspec` accepts Lynx `>= 4.2.0-dev, < 4.4`** (`@g9tm/syncdata-lynx`): `pod install` refused Lynx 4.3.0. The
+  module's only Lynx header, `LynxModule.h`, is the same file in 4.2.0 and 4.3.0. An iOS host also needs
+  `@g9tm/signalr-supernetcore-lynx` 2.13.1, whose pod had the same limit. No code change; every other package changes only its version.
+
 ## 1.5.42
 
 - **A run of an unchanged model costs the TypeScript/Lynx client's JS thread about 70 % less** (ADR-0100, LES-0112; `@g9tm/syncdata`). A
