@@ -17,7 +17,7 @@ import { G9ERowBatchOp, G9RowBatchFormatError } from '../protocol/rowBatch/forma
 import { openRowBatch, type G9RowBatchReader } from '../protocol/rowBatch/reader.js';
 import { asNumber, asString, G9StatementBatch, statementsOf, type G9SqliteConnection } from './connection.js';
 import type { G9DriverStatement, G9SqlResult, G9SqlValue } from './driver.js';
-import { findByServerName, keyValue, meta, nowMs, persistedJson, readPersistedDefinitions, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
+import { findByServerName, keyValue, meta, nowMs, persistedJson, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
 import { disposeReleasedRow, disposeReleasedRows, REVOKED_REJECTION_CODE } from './revocation.js';
 import { bit, EPHEMERAL_SLOT, quote, TRIGGER_KINDS } from './sql.js';
 import { frameValueToSql } from './values.js';
@@ -179,7 +179,7 @@ export async function beginApply(
 
   context.hasRevoked = (await connection.scalar('SELECT 1 FROM g9_revoked LIMIT 1')) !== null;
 
-  const definitions = readPersistedDefinitions(await meta(connection, 'definitions_json'));
+  const definitions = store.definitions.read(await meta(connection, 'definitions_json'));
   const policyByName = new Map<string, G9EMoveOutPolicy>();
   for (const d of definitions) policyByName.set(d.name, d.moveOutPolicy);
   for (const record of await readSubscriptions(connection, null)) {

@@ -9,7 +9,7 @@ import { ExtensionCodec } from '@msgpack/msgpack';
 import { readGuidBytes, writeGuidBytes } from '../abstractions/guid.js';
 import { G9Long, parseJson, replaceLongSentinels } from '../abstractions/long.js';
 import { bytesToBase64 } from '../internal/base64.js';
-import { G9WireGuid, GUID_EXTENSION_TYPE } from '../protocol/wire.js';
+import { G9WireEncoded, G9WireGuid, GUID_EXTENSION_TYPE } from '../protocol/wire.js';
 
 const RECORD_SEPARATOR = '\u001e';
 
@@ -61,11 +61,40 @@ function syncExtensionCodec(): ExtensionCodec {
 }
 
 interface EncoderInternals {
+  pos: number;
+  bytes: Uint8Array;
   doEncode(object: unknown, depth: number): void;
   ensureBufferSizeToWrite(size: number): void;
   writeU8(value: number): void;
+  writeStringHeader(byteLength: number): void;
   writeI32(value: number): void;
   writeU32(value: number): void;
+}
+
+/** Strings from this length are tried as ASCII first (a pull token names every column of its parts: kilobytes). */
+const ASCII_PASS_MIN = 64;
+
+/**
+ * Writes an ASCII string in one pass. Without TextEncoder (Lynx) the encoder walks every string twice, once to count its UTF-8
+ * bytes and once to write them. False, with the position unchanged, at the first other character.
+ */
+function writeAscii(encoder: EncoderInternals, text: string): boolean {
+  const length = text.length;
+  const start = encoder.pos;
+  encoder.ensureBufferSizeToWrite(5 + length);
+  encoder.writeStringHeader(length);
+  const bytes = encoder.bytes;
+  let p = encoder.pos;
+  for (let i = 0; i < length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x80) {
+      encoder.pos = start;
+      return false;
+    }
+    bytes[p++] = c;
+  }
+  encoder.pos = p;
+  return true;
 }
 
 interface DecoderInternals {
@@ -89,6 +118,9 @@ export function createSyncMessagePackProtocol(): IHubProtocol {
     throw new Error('@microsoft/signalr-protocol-msgpack changed its internals: the sync protocol cannot keep int64 values exact.');
   }
   const doEncode = encoder.doEncode;
+  // These only save work; an encoder without them still writes the same bytes, the long way.
+  const direct = typeof encoder.pos === 'number' && encoder.bytes instanceof Uint8Array && typeof encoder.writeStringHeader === 'function';
+  const asciiPass = direct && typeof TextEncoder === 'undefined';
   encoder.doEncode = function (this: EncoderInternals, object: unknown, depth: number): void {
     if (object instanceof G9Long) {
       this.ensureBufferSizeToWrite(9);
@@ -97,6 +129,22 @@ export function createSyncMessagePackProtocol(): IHubProtocol {
       this.writeU32(object.lo);
       return;
     }
+    if (object instanceof G9WireEncoded) {
+      if (object.bytes !== null) {
+        this.ensureBufferSizeToWrite(object.bytes.length);
+        this.bytes.set(object.bytes, this.pos);
+        this.pos += object.bytes.length;
+        return;
+      }
+      const start = this.pos;
+      doEncode.call(this, object.value, depth);
+      if (direct) {
+        object.bytes = this.bytes.slice(start, this.pos);
+        object.value = null;
+      }
+      return;
+    }
+    if (asciiPass && typeof object === 'string' && object.length >= ASCII_PASS_MIN && writeAscii(this, object)) return;
     doEncode.call(this, object, depth);
   };
   decoder.readU64 = function (this: DecoderInternals): unknown {

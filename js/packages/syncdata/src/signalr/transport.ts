@@ -23,6 +23,7 @@ import type {
 import { G9SyncHubErrors, G9SyncProtocol } from '../protocol/protocol.js';
 import {
   fromMessagePackNames,
+  G9WireEncoded,
   readChangesAvailable,
   readHelloResult,
   readPullPlan,
@@ -92,6 +93,8 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
   private _lastHello: G9DtHelloRequest | null = null;
   /** The model this connection already sent in full, and the server's id for it (1.5.21, twin of .NET `_modelOnConnection`). */
   private _modelOnConnection: { connectionId: string | null; tables: G9DtHelloRequest['tables']; modelHash: string } | null = null;
+
+  private readonly _encodedTables = new WeakMap<object, G9WireEncoded>();
 
   constructor(options: G9SignalRSyncTransportOptions) {
     if (!options || typeof options.url !== 'string' || options.url.trim() === '') throw new TypeError('A hub URL is required.');
@@ -182,10 +185,10 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
       known && known.connectionId === this._connectionId() && known.tables === request.tables && request.tables.length > 0
         ? { ...request, tables: [], modelHash: known.modelHash }
         : request;
-    let result = await this._invoke(G9SyncProtocol.Methods.Hello, [this._wire(sent)], readHelloResult, this._callTimeoutMs(), signal);
+    let result = await this._invoke(G9SyncProtocol.Methods.Hello, [this._wireWithTables(sent)], readHelloResult, this._callTimeoutMs(), signal);
     if (result.modelRequired && sent !== request) {
       this._modelOnConnection = null;
-      result = await this._invoke(G9SyncProtocol.Methods.Hello, [this._wire(request)], readHelloResult, this._callTimeoutMs(), signal);
+      result = await this._invoke(G9SyncProtocol.Methods.Hello, [this._wireWithTables(request)], readHelloResult, this._callTimeoutMs(), signal);
     }
     if (!result.error) {
       this._lastHello = request;
@@ -211,7 +214,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
     const hello = this._lastHello;
     if (!hello) return;
     // The full Hello (a new connection never holds the model): its answer names the model for the next Hello on it.
-    this._invoke(G9SyncProtocol.Methods.Hello, [this._wire(hello)], readHelloResult, this._callTimeoutMs())
+    this._invoke(G9SyncProtocol.Methods.Hello, [this._wireWithTables(hello)], readHelloResult, this._callTimeoutMs())
       .then((result) => {
         if (!result.error) this._rememberModel(hello, result);
       })
@@ -233,7 +236,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
   }
 
   planPull(request: G9DtPullRequest, signal?: AbortSignal): Promise<G9DtPullPlan> {
-    return this._invoke(G9SyncProtocol.Methods.PlanPull, [this._wire(request)], readPullPlan, this._options.planTimeoutMs ?? 300000, signal);
+    return this._invoke(G9SyncProtocol.Methods.PlanPull, [this._wireWithTables(request)], readPullPlan, this._options.planTimeoutMs ?? 300000, signal);
   }
 
   pull(token: string, continuation: G9DtPullContinuation | null, signal?: AbortSignal): AsyncIterable<G9DtSyncChunk> {
@@ -257,6 +260,20 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
 
   private _wire(value: unknown): unknown {
     return this.format === 'messagepack' ? toMessagePackNames(value) : value;
+  }
+
+  /**
+   * {@link _wire} for a request whose `tables` is one array on every run (the engine keeps it, as `hello` already relies on):
+   * named and encoded once, then its bytes are reused (ADR-0100). Another array is another entry.
+   */
+  private _wireWithTables(request: { tables: readonly object[] }): unknown {
+    if (this.format !== 'messagepack' || request.tables.length === 0) return this._wire(request);
+    let tables = this._encodedTables.get(request.tables);
+    if (!tables) {
+      tables = new G9WireEncoded(toMessagePackNames(request.tables));
+      this._encodedTables.set(request.tables, tables);
+    }
+    return toMessagePackNames({ ...request, tables });
   }
 
   private _read(value: unknown): unknown {

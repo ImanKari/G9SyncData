@@ -44,13 +44,27 @@ export class G9WireGuid {
   }
 }
 
+/**
+ * A part of a request that is the same on every run (the client model, the plan's tables), already in its MessagePack names. The
+ * hub protocol's encoder keeps the bytes of the first write and writes them again after that (ADR-0100): the same bytes on the wire.
+ */
+export class G9WireEncoded {
+  /** The named form, until its bytes are known. */
+  value: unknown;
+  bytes: Uint8Array | null = null;
+
+  constructor(value: unknown) {
+    this.value = value;
+  }
+}
+
 /** Nerdbank.MessagePack's extension type for System.Guid. */
 export const GUID_EXTENSION_TYPE = 2;
 
 type Plain = { [key: string]: unknown };
 
 function isPlainObject(value: unknown): value is Plain {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array) && !(value instanceof G9Long) && !(value instanceof Date) && !(value instanceof G9WireGuid);
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array) && !(value instanceof G9Long) && !(value instanceof Date) && !(value instanceof G9WireGuid) && !(value instanceof G9WireEncoded);
 }
 
 function lowerFirst(name: string): string {

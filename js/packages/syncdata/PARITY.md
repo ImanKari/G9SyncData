@@ -131,6 +131,11 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   newly negotiated columns hold rows?); the rows an apply protects (`readRowsChangedAfter`) are read with one
   `UNION ALL` statement instead of a query per table. Same database (`test/hello.test.ts`). The reference app: a no-change sync
   of a site went from 216 driver calls to ~40.
+- **What an unchanged model costs per run (1.5.42, ADR-0100).** The engine keeps the plan's table list and the stage generation while
+  the negotiated tables are the same array (`_negotiatedFacts`); the transport keeps their MessagePack bytes (`G9WireEncoded`); the
+  store parses `definitions_json` / `tables_json` once per text (`ParsedOnce`) and lists backfills once per negotiated table. The .NET
+  client derives them on every run: compiled code and a source-generated serializer make that negligible there. Same bytes, same
+  generation, same state (`test/repeatedRunCost.test.ts`; measured by `scripts/bench-empty-run.mjs`).
 - **Staging a chunk.** One atomic driver call (`runAtomic`) instead of begin + insert + commit, and the connection's
   journal mode and `synchronous` read once per connection rather than per chunk: 3 calls per chunk instead of ~7
   (`test/staging.test.ts`). Same rows, same durability window.

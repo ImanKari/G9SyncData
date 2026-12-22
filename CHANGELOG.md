@@ -2,6 +2,17 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.42
+
+- **A run of an unchanged model costs the TypeScript/Lynx client's JS thread about 70 % less** (ADR-0100, LES-0112; `@g9tm/syncdata`). A
+  field report measured a run that moves nothing at 460-620 ms of the JS thread on a slow phone. Each run sent the plan's list of all
+  tables and columns through the naming and MessagePack encoding again, hashed every column name into the stage generation, compared
+  every column with the synced ones pairwise, and parsed the stored definitions; each change hint parsed the whole stored model. These
+  are now derived once and kept until the server's answer, the subscriptions or the stored text change. A long ASCII string (the pull
+  token) is encoded in one pass instead of two on a runtime without `TextEncoder`. `getServerState` is one database call instead of
+  five. In `scripts/bench-empty-run.mjs` (55 tables, 591 columns, interpreter only) the library's own JS went from 7.6 ms to 2.1 ms per
+  run. The bytes on the wire, the stage generations and the database are the same. No change in the .NET packages; no server update is needed.
+
 ## 1.5.41
 
 - **A pull token the server refuses no longer fails the run: the engine plans the pull again once, in the same run** (ADR-0099,

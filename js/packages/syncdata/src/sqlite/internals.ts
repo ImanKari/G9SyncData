@@ -8,7 +8,7 @@ import { base64ToBytes, bytesToBase64 } from '../internal/base64.js';
 import type { G9SyncClientModel, G9SyncClientTable } from '../client/model.js';
 import type { G9SyncLogger, G9SyncLogLevel } from '../client/runs.js';
 import { G9ESubscriptionState, type G9SyncSubscriptionRecord } from '../client/storeTypes.js';
-import type { G9DtNegotiatedTable } from '../protocol/dtos.js';
+import type { G9DtNegotiatedTable, G9DtSubscriptionDefinition } from '../protocol/dtos.js';
 import { readNegotiatedTable, readSubscriptionDefinition } from '../protocol/wire.js';
 import { asNumber, asOptionalString, asString, type G9AsyncLock, type G9SqliteConnection } from './connection.js';
 import { isInt64Tag, type G9SqlValue } from './driver.js';
@@ -49,6 +49,8 @@ export interface StoreInternals {
   ensureInitialized(): G9SyncClientModel;
   byLocal: Map<string, LocalTable>;
   byServerId: Map<number, LocalTable>;
+  /** The persisted subscription definitions, parsed once per text. */
+  readonly definitions: ParsedOnce<G9DtSubscriptionDefinition[]>;
   log(level: G9SyncLogLevel, eventId: number, message: string, error?: unknown): void;
 }
 
@@ -154,7 +156,38 @@ export function readPersistedNegotiated(json: string | null): G9DtNegotiatedTabl
   return json === null ? null : readNegotiatedTable(parseJson(json));
 }
 
-export function readPersistedDefinitions(json: string | null) {
+/**
+ * Reads a persisted JSON text and keeps the last result: the text is still read from the database every time, so another connection's
+ * write is seen, but an unchanged one is not parsed again (ADR-0100). The result is shared: callers copy the list, never write into it.
+ */
+export class ParsedOnce<T> {
+  private readonly _parse: (json: string | null) => T;
+  private _last: { json: string | null; value: T } | null = null;
+
+  constructor(parse: (json: string | null) => T) {
+    this._parse = parse;
+  }
+
+  read(json: string | null): T {
+    if (this._last === null || this._last.json !== json) this._last = { json, value: this._parse(json) };
+    return this._last.value;
+  }
+}
+
+/** The columns of `names` that `synced` does not hold, ignoring case. */
+export function missingNames(names: readonly string[], synced: readonly string[]): string[] {
+  const held = new Set<string>();
+  for (const s of synced) held.add(s.toLowerCase());
+  return names.filter((n) => !held.has(n.toLowerCase()));
+}
+
+export function readPersistedTables(json: string | null): G9DtNegotiatedTable[] {
+  if (json === null) return [];
+  const parsed = parseJson(json);
+  return Array.isArray(parsed) ? parsed.map(readNegotiatedTable) : [];
+}
+
+export function readPersistedDefinitions(json: string | null): G9DtSubscriptionDefinition[] {
   if (json === null) return [];
   const parsed = parseJson(json);
   return Array.isArray(parsed) ? parsed.map(readSubscriptionDefinition) : [];

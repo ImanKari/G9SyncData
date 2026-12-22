@@ -143,6 +143,8 @@ export class G9SyncEngine {
   /** The model as Hello sends it, built once: the transport recognises an unchanged model by this very array. */
   private _wireTables: G9DtHelloRequest['tables'] | null = null;
 
+  private _facts: NegotiatedFacts | null = null;
+
   constructor(store: G9SyncClientStore, transport: G9SyncTransport, model: G9SyncClientModel, options?: G9SyncEngineOptions) {
     if (!store) throw new TypeError('A store is required.');
     if (!transport) throw new TypeError('A transport is required.');
@@ -856,7 +858,7 @@ export class G9SyncEngine {
 
           // A stage is kept PER GENERATION (ADR-0060); what makes one resumable is that the epoch, permissions, columns and
           // the cursors it was planned from are all still exactly what they were.
-          const generation = stageGeneration(hello, plannable, states, negotiated);
+          const generation = this._stageGeneration(hello, plannable, states, negotiated);
           const pruned = await this._store.pruneStagedPulls(Date.now() - this._options.stagedPullMaxAgeMs, this._options.stagedPullsMaxBytes, generation, ct);
           if (pruned > 0) this._log('information', 20021, `Removed ${pruned} staged pull(s) past their age or the byte cap`);
 
@@ -887,7 +889,7 @@ export class G9SyncEngine {
                       {
                         clientId: this._clientId,
                         subscriptions: plannable.map(toSubscriptionRef),
-                        tables: negotiated.map((t) => ({ tableId: t.tableId, columns: t.columns.map((c) => c.name) })),
+                        tables: this._negotiatedFacts(negotiated).planTables,
                         backfills: backfills.slice(),
                         frameVersion: this._options.maxFrameVersion,
                         ...(files ? { snapshotFiles: files } : {}),
@@ -1297,6 +1299,42 @@ export class G9SyncEngine {
       }
     }
     return { pushed, accepted, rejected, conflicts };
+  }
+
+  /**
+   * What every run derives from the negotiated tables: the plan request's table list and the tables' part of the stage generation
+   * (ADR-0100). An "unchanged" Hello puts the SAME array back (`restoreUnchanged`) and nothing writes into it, so its identity says
+   * whether they still hold; one array also lets the transport keep its encoded bytes.
+   */
+  private _negotiatedFacts(negotiated: readonly G9DtNegotiatedTable[]): NegotiatedFacts {
+    let facts = this._facts;
+    if (facts === null || facts.negotiated !== negotiated) {
+      facts = {
+        negotiated,
+        planTables: negotiated.map((t) => ({ tableId: t.tableId, columns: t.columns.map((c) => c.name) })),
+        generationText: generationTables(negotiated),
+        generationHead: null,
+        generation: '',
+      };
+      this._facts = facts;
+    }
+    return facts;
+  }
+
+  /** {@link stageGeneration}, hashed again only when the epoch, a subscription or the tables changed since the last run. */
+  private _stageGeneration(
+    hello: G9DtHelloResult,
+    plannable: readonly G9SyncSubscriptionRecord[],
+    states: { [key: string]: G9DtSubscriptionState },
+    negotiated: readonly G9DtNegotiatedTable[],
+  ): string {
+    const facts = this._negotiatedFacts(negotiated);
+    const head = generationHead(hello, plannable, states);
+    if (facts.generationHead !== head) {
+      facts.generation = toHex(sha256(utf8Encode(head + facts.generationText)));
+      facts.generationHead = head;
+    }
+    return facts.generation;
   }
 
   private async _download(runId: string, plan: G9DtPullPlan, tracker: G9SyncProgressTracker, ct: AbortSignal): Promise<{ rows: number; bytes: number }> {
@@ -2041,15 +2079,33 @@ export function stageGeneration(
   states: { [key: string]: G9DtSubscriptionState },
   negotiated: readonly G9DtNegotiatedTable[],
 ): string {
+  return toHex(sha256(utf8Encode(generationHead(hello, plannable, states) + generationTables(negotiated))));
+}
+
+/** Derived from one negotiated-tables array and kept while the engine holds that array (ADR-0100). */
+interface NegotiatedFacts {
+  negotiated: readonly G9DtNegotiatedTable[];
+  planTables: { tableId: number; columns: string[] }[];
+  generationText: string;
+  /** The head `generation` was hashed with; null before the first. */
+  generationHead: string | null;
+  generation: string;
+}
+
+function generationHead(hello: G9DtHelloResult, plannable: readonly G9SyncSubscriptionRecord[], states: { [key: string]: G9DtSubscriptionState }): string {
   let text = guidToN(hello.epoch) + '\n';
   for (const subscription of plannable.slice().sort((a, b) => compareOrdinal(a.key, b.key))) {
     const state = states[subscription.key];
     text += subscription.key + '\u001F' + ((state ? state.definitionHash : null) ?? subscription.definitionHash ?? '') + '\u001F' + ((state ? state.authHash : null) ?? subscription.authHash ?? '') + '\n';
   }
-  text += '\n';
+  return text + '\n';
+}
+
+function generationTables(negotiated: readonly G9DtNegotiatedTable[]): string {
+  let text = '';
   const tables = negotiated.map((t, i) => ({ t, i })).sort((a, b) => a.t.tableId - b.t.tableId || a.i - b.i);
   for (const { t } of tables) text += String(t.tableId) + '\u001F' + t.columns.map((c) => c.name).join(',') + '\n';
-  return toHex(sha256(utf8Encode(text)));
+  return text;
 }
 
 function actionCode(action: number): string {

@@ -48,7 +48,10 @@ import {
   persistedJson,
   readLocalValues,
   readPersistedDefinitions,
+  missingNames,
+  ParsedOnce,
   readPersistedNegotiated,
+  readPersistedTables,
   readSubscriptions,
   serializeValues,
   setMeta,
@@ -99,6 +102,10 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
   /** True when this initialisation found a database of another installation and gave it a new identity (ADR-0067). */
   replicaIdentityWasReplaced = false;
 
+  readonly definitions = new ParsedOnce(readPersistedDefinitions);
+  private readonly _tables = new ParsedOnce(readPersistedTables);
+  /** Each table's columns still to backfill, kept while its negotiated table and synced columns are the same objects. */
+  private readonly _missing = new WeakMap<LocalTable, { negotiated: G9DtNegotiatedTable; synced: string[]; columns: string[] }>();
   private _model: G9SyncClientModel | null = null;
   private _writer: G9SqliteConnection | null = null;
   private _reader: G9SqliteConnection | null = null;
@@ -366,19 +373,22 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
   async getServerState(): Promise<G9ClientServerState> {
     await this._open();
-    const connection = this.reader();
-    const epoch = await meta(connection, 'epoch');
-    const lastHello = await meta(connection, 'last_hello_utc');
-    const offset = await meta(connection, 'server_offset_ms');
-    const definitions = await meta(connection, 'definitions_json');
-    const tables = await meta(connection, 'tables_json');
-    const parsedTables = tables === null ? [] : (JSON.parse(tables) as unknown[]);
+    // One statement: one bridge call, and one consistent state while a Hello is being saved.
+    const values = new Map<string, string | null>();
+    for (const r of await this.reader().query(
+      "SELECT key, value FROM g9_meta WHERE key IN ('epoch', 'last_hello_utc', 'server_offset_ms', 'definitions_json', 'tables_json')",
+    )) {
+      values.set(asString(r[0]), asOptionalString(r[1]));
+    }
+    const read = (key: string): string | null => values.get(key) ?? null;
+    const lastHello = read('last_hello_utc');
+    const offset = read('server_offset_ms');
     return {
-      epoch,
+      epoch: read('epoch'),
       lastHelloUtcMs: lastHello === null ? null : Number(lastHello),
       serverClockOffsetMs: offset === null ? 0 : Number(offset),
-      definitions: readPersistedDefinitions(definitions),
-      tables: Array.isArray(parsedTables) ? parsedTables.map((t) => readPersistedNegotiated(JSON.stringify(t)) as G9DtNegotiatedTable) : [],
+      definitions: this.definitions.read(read('definitions_json')).slice(),
+      tables: this._tables.read(read('tables_json')).slice(),
     };
   }
 
@@ -415,7 +425,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
           const local = clientTable ? this.byLocal.get(clientTable.localName.toLowerCase()) : undefined;
           if (!local) continue;
           const names = negotiated.columns.map((c) => c.name);
-          const added = local.negotiated === null ? [] : names.filter((n) => !local.syncedColumns.some((s) => s.toLowerCase() === n.toLowerCase()));
+          const added = local.negotiated === null ? [] : missingNames(names, local.syncedColumns);
           resolved.push({ local, negotiated, names, added });
         }
         const askHolding = resolved.filter((r) => r.added.length > 0).map((r) => r.local.tid);
@@ -483,8 +493,12 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     const backfills: G9DtBackfillRequest[] = [];
     this.byLocal.forEach((table) => {
       if (!table.negotiated) return;
-      const missing = table.negotiated.columns.map((c) => c.name).filter((n) => !table.syncedColumns.some((s) => s.toLowerCase() === n.toLowerCase()));
-      if (missing.length > 0) backfills.push({ tableId: table.negotiated.tableId, columns: missing });
+      let missing = this._missing.get(table);
+      if (!missing || missing.negotiated !== table.negotiated || missing.synced !== table.syncedColumns) {
+        missing = { negotiated: table.negotiated, synced: table.syncedColumns, columns: missingNames(table.negotiated.columns.map((c) => c.name), table.syncedColumns) };
+        this._missing.set(table, missing);
+      }
+      if (missing.columns.length > 0) backfills.push({ tableId: table.negotiated.tableId, columns: missing.columns.slice() });
     });
     return backfills;
   }
