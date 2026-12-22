@@ -49,6 +49,9 @@ dotnet test tests/G9SyncData.IntegrationTests
 - Each test creates `g9t_<random>` from `template0` and drops it `WITH (FORCE)` — also when the harness fails to start.
   **Never** point this at a shared server.
 - No server answering → tests are **skipped** (`[PostgresFact]`), not failed.
+  ⛔ So is a server that refuses the login: the run then ends green in 2 s with everything skipped (1.5.42: another project's
+  password-protected container held 15433). Read the Passed count, and start your own: `docker run -d -p 127.0.0.1:15499:5432
+  -e POSTGRES_HOST_AUTH_METHOD=trust <postgres 18 image> postgres -c wal_level=logical -c max_connections=400` with `G9SYNC_TEST_PG` set.
 - Leaked databases starve the server of connections and make unrelated tests time out (see the log). Check with
   `SELECT datname FROM pg_database WHERE datname LIKE 'g9t_%'`.
 
