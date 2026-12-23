@@ -1,10 +1,14 @@
 # Releasing
 
-The pipeline, its secrets and its order, and the same release by hand when the pipeline cannot run.
+Every release is made by hand ("Releasing by hand" below); what the pipeline did, and why in that order.
 
-## Releasing
+## The pipeline (switched off)
 
-`azure-pipelines.yml` builds, tests, packs, mirrors to GitHub and publishes to nuget.org. It runs on **ubuntu-latest**,
+⛔ **The Azure pipeline (definition 28) is disabled on the owner's order (2026-12-23): agents do its work.** Do not queue, enable or
+repair it. `azure-pipelines.yml` stays as the recipe: the list of libraries, the order and the checks. No push builds or tests
+anything any more, so what you did not run yourself was not run.
+
+`azure-pipelines.yml` built, tested, packed, mirrored to GitHub and published to nuget.org. It ran on **ubuntu-latest**,
 because every project targets `net10.0` (`netstandard2.0` for the generator) and the end-to-end suite needs a real
 PostgreSQL.
 
@@ -28,7 +32,7 @@ without burying a good test result.
 **The pipeline computes no version.** Bump `G9SyncDataVersion` by hand, with release notes, and let it publish. A
 re-run without a bump republishes nothing — the skip-duplicate flag makes that a no-op rather than a failure.
 
-Three SECRET pipeline variables are required:
+It needed these secrets; by hand they come from `g9deck secret run`:
 
 | Variable | Scope | Used for |
 |---|---|---|
@@ -37,7 +41,7 @@ Three SECRET pipeline variables are required:
 | `NuGetApiKey` | Push on nuget.org | publishes the packages |
 
 nuget.org gives a key 30 days at most (since 2026-08): a push that warns "expires in N days" means a new key now, with the scopes
-of the old one, in every place that keeps it, this pipeline variable included. Prove it by pushing a version that exists: `409` = valid, `403` = not.
+of the old one, in every place that keeps it. Prove it by pushing a version that exists: `409` = valid, `403` = not.
 
 **Every release is tagged `v<G9SyncDataVersion>`** on the commit the packages were built from, BEFORE the mirror so the tag reaches
 GitHub with it. The step only WARNS when it cannot: a PAT with Code (Read) alone cannot push a tag, and a tag that already exists on
@@ -57,7 +61,7 @@ A **pull-request** build runs everything up to and including pack and publishes 
 never mirrors and never pushes. That is the point: a PR proves the packages can be produced without making any of it
 public.
 
-### Releasing by hand (when the pipeline cannot run)
+### Releasing by hand (the only way)
 
 Used for 1.5.2 – 1.5.12 (2026-10-22 – 2026-10-26) and again from 1.5.16 (1.5.22 on 2026-11-15: build 742; 1.5.20 on 2026-11-10: build 725 failed the same way; 1.5.19 on 2026-11-09: builds 711–720 all failed on
 the Azure limit — `GET _apis/build/builds` with the Azure PAT shows it at once): the Azure DevOps free minutes were used up. The
@@ -69,7 +73,8 @@ earlier release may be protected from deletion; clone into a new short path inst
    lockfile, the Lynx module's version constants: `src/index.ts`, `lynxtron/index.ts`, `G9SyncDataLynxModule.kt` / `.m`,
    the podspec, `ios/Tests/linux/main.m`) — `npm run verify` checks they agree. Retitle `CHANGELOG.md`'s `Unreleased` to the
    version (the version check reads it); `README.md` has no "What's new" any more, only a guarantee row for a new capability.
-2. Unit tests + `npm run verify` green; commit on `main`, tag `v<version>`, push both to `origin`.
+2. Unit tests, `npm run verify`, the interop suite and the integration suite on a disposable PostgreSQL with `wal_level=logical`
+   (else the WAL tests skip) green; `npm run test:ios-core` on a Mac when the iOS native code changed; commit on `main`, tag `v<version>`, push both to `origin`.
 3. A CLEAN clone of the tag in a SHORT path (`D:\g9r-sd`), `CI=true`, a `github` remote
    (`https://github.com/ImanKari/G9SyncData.git`) for SourceLink, `dotnet build G9SyncData.slnx -c Release`, then
    `dotnet pack <each csproj of the pipeline's libraries list> -c Release --no-build -o <out>` (12 `.nupkg`, 11 `.snupkg`).

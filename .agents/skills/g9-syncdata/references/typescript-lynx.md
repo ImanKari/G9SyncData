@@ -32,13 +32,12 @@ The transport is built on `@g9tm/signalr-supernetcore-client` (and on Lynx `@g9t
 native WebSocket is the only one a Lynx release build has) — the npm twins of G9SignalRSuperNetCore, installed from
 npm (since 1.2.2; 1.2.0–1.2.1 vendored their tarballs before they were published).
 
-**Versions.** Every npm package here carries exactly `G9SyncDataVersion` — never a version of its own — and releases in
-the same pipeline run as the NuGet packages (`js/scripts/check-versions.mjs`). The packages live in the npm organization
+**Versions.** Every npm package here carries exactly `G9SyncDataVersion` — never a version of its own — and releases
+together with the NuGet packages (`js/scripts/check-versions.mjs`). The packages live in the npm organization
 `g9tm` (scope `@g9tm`), like every G9 package. The device host installs G9LynxControls' `@g9tm/lynxcontrols-*`.
 
-**CI.** Azure Pipelines (G9SyncData, definition 28) is the only CI: it tests, packs and publishes, then mirrors the
-repository to GitHub. GitHub is a read-only copy; nothing runs there. Its `ios_core` job (macos-latest) runs
-`test:ios-core` against Apple's real Compression framework before the main job may publish.
+**CI.** None: the Azure pipeline is switched off and releases are made by hand (`release.md`). GitHub is a read-only copy; nothing
+runs there. Run `test:ios-core` on a Mac, against Apple's real Compression framework, when the iOS native code changes.
 
 `js/packages/syncdata/PARITY.md` maps every .NET type to its twin and lists every deliberate difference. Read it before
 changing either side.
@@ -125,5 +124,5 @@ are skipped, not failed, without it; they create `g9t_js_<random>` databases and
 
 ## Releasing
 
-The pipeline runs `npm run verify` and the interop suite, packs `js/artifacts/npm/*.tgz`, and publishes both packages to
-npm (scope `@g9tm`, secret variable `NpmToken`) after the NuGet packages, skipping versions already published.
+By hand (`release.md`): `npm run verify` and the interop suite, `npm run pack:all`, then both packages to npm (scope `@g9tm`, key
+`NpmToken`) after the NuGet packages.

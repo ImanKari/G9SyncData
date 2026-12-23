@@ -253,7 +253,7 @@ Skills in `.agents/skills/` (`g9-syncdata` for working on the library, `g9-syncd
 ## Repository
 
 Developed in Azure DevOps (`G9TM/G9SyncData`) and mirrored read-only to `github.com/ImanKari/G9SyncData`, which the
-packages' SourceLink points at. CI is [azure-pipelines.yml](azure-pipelines.yml).
+packages' SourceLink points at. Releases are built, tested and published by hand.
 
 ## License
 

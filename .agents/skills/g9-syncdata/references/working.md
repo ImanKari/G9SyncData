@@ -106,7 +106,7 @@ production database; never print or store a password. Details and the map by cha
 ## Git, releases, consumers
 
 - Work on `main`, no branch, no pull request; `git pull --rebase` before every push. Commit as soon as a change is
-  verified. Push to `origin`; the pipeline (or the by-hand release) mirrors to GitHub — GitHub is a read-only copy with no
+  verified. Push to `origin`; the release, made by hand, mirrors to GitHub — GitHub is a read-only copy with no
   workflows (`.github/workflows` must not exist).
 - A change to shipped code ships in a release (`release.md`); knowledge, tests or tooling alone need none. The .NET and npm
   packages carry ONE version, `G9SyncDataVersion`, and release together — never mix versions across client and server.
