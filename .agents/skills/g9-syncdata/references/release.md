@@ -87,6 +87,8 @@ earlier release may be protected from deletion; clone into a new short path inst
    `npm view` says 404: poll `https://registry.npmjs.org/@g9tm%2fsyncdata` until `versions` has it, never republish.
    Keys through `g9deck secret run`: run a script file with Git Bash's full path (`cygpath -w "$(which bash)"`) - a bare
    `bash` is WSL's, which sees no `D:` paths, and an inline `bash -c` with pipes is refused.
+   An upload with no progress after a minute is stuck, not slow (a push takes ~30 s; 1.5.46 hung behind an agent shell's local
+   `HTTPS_PROXY`): stop it, check the registry, and publish from a shell without the proxy.
 7. A consumer behind a private feed (a Nexus group proxying nuget.org): push the signed copies nuget.org serves
    (`v3-flatcontainer/<id>/<v>/<id>.<v>.nupkg`, once all 12 answer 200) to the feed's HOSTED repository with the reference
    app's Nexus publish script (Publish-NuGetToNexus, in its own repository), then pin. Check the group's v3 `v3/content/<id>/index.json`: its v2
