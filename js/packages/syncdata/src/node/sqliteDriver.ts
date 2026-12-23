@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   G9DriverCapabilities,
   G9DriverStatement,
@@ -22,6 +23,8 @@ interface Session {
   readonly db: DatabaseSync;
   readonly statements: Map<string, StatementSync>;
   tx: G9TxToken | null;
+  busyTimeoutMs: number;
+  nativeTimeoutMs: number;
   lastInsertRowId: G9SqlValue;
 }
 
@@ -98,6 +101,29 @@ function read(value: unknown): G9SqlValue {
 
 let seed = 0;
 
+// A synchronous SQLite wait stops the other session's JS continuation from committing.
+// Keep native handling inside transactions, where replaying a statement can be unsafe.
+function setNativeTimeout(s: Session, ms: number): void {
+  if (s.nativeTimeoutMs === ms) return;
+  s.db.exec(`PRAGMA busy_timeout=${ms}`);
+  s.nativeTimeoutMs = ms;
+}
+
+async function retryBusy<T>(s: Session, failure: unknown, attempt: () => T, sql?: string): Promise<T> {
+  const deadline = performance.now() + s.busyTimeoutMs;
+  for (;;) {
+    const error = toError(failure, sql);
+    const remaining = deadline - performance.now();
+    if ((error.code !== 'busy' && error.code !== 'locked') || remaining <= 0) throw error;
+    await delay(Math.min(5, remaining));
+    try {
+      return attempt();
+    } catch (next) {
+      failure = next;
+    }
+  }
+}
+
 /** The node:sqlite G9SqliteDriver (tests, tools, Node hosts). */
 export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDriver {
   const sessions = new Map<string, Session>();
@@ -122,8 +148,16 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
   };
 
   const execute = (s: Session, statement: G9DriverStatement, maxRows: number | undefined): G9SqlResult => {
+    // The store also sets this pragma after open and around checkpoints.
     const prepared = prepare(s, statement.sql);
     const args = statement.params.map(bind);
+    if (/^\s*pragma\s+(?:\w+\s*\.\s*)?["'`\[]?busy_timeout\b/i.test(statement.sql) && prepared.columns()[0]?.name === 'timeout') {
+      setNativeTimeout(s, s.busyTimeoutMs);
+      const row = prepared.get(...args) as unknown as bigint[];
+      s.nativeTimeoutMs = s.busyTimeoutMs = Number(row[0]);
+      if (!s.tx && !s.db.isTransaction) setNativeTimeout(s, 0);
+      return { columns: ['timeout'], rows: [[s.busyTimeoutMs]], changes: 0, lastInsertRowId: s.lastInsertRowId };
+    }
     const columns = prepared.columns().map((c) => c.name);
     if (columns.length > 0) {
       const rows: G9SqlValue[][] = [];
@@ -165,14 +199,14 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
       try {
         if (pragmas.journalMode) db.exec(`PRAGMA journal_mode=${pragmas.journalMode.toUpperCase()}`);
         db.exec(`PRAGMA synchronous=${open.durability === 'normal' ? 'NORMAL' : 'FULL'}`);
-        if (pragmas.busyTimeoutMs !== undefined) db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(pragmas.busyTimeoutMs))}`);
         if (pragmas.foreignKeys !== undefined) db.exec(`PRAGMA foreign_keys=${pragmas.foreignKeys ? 'ON' : 'OFF'}`);
       } catch (error) {
         db.close();
         throw toError(error);
       }
       const token = `node-session-${++seed}` as G9SessionToken;
-      sessions.set(token, { token, db, statements: new Map(), tx: null, lastInsertRowId: 0 });
+      const busyTimeoutMs = Math.max(0, (pragmas.busyTimeoutMs ?? 0) | 0);
+      sessions.set(token, { token, db, statements: new Map(), tx: null, lastInsertRowId: 0, busyTimeoutMs, nativeTimeoutMs: 0 });
       return token;
     },
 
@@ -182,6 +216,8 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
       if (run.tx === undefined && s.tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction is open on this session; pass its token (tx).');
       if (run.signal?.aborted) throw new G9NodeSqliteError('cancelled', 'Cancelled before the batch started.');
       const atomic = run.atomic === true && run.tx === undefined && statements.length > 0;
+      const standalone = !atomic && run.tx === undefined;
+      setNativeTimeout(s, standalone ? 0 : s.busyTimeoutMs);
       if (atomic) s.db.exec('BEGIN');
       const results: G9SqlResult[] = [];
       try {
@@ -189,7 +225,13 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
           try {
             results.push(execute(s, statement, run.maxRows));
           } catch (error) {
-            throw toError(error, statement.sql);
+            if (!standalone) throw toError(error, statement.sql);
+            results.push(await retryBusy(s, error, () => {
+              if (session(token).tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction opened while waiting.');
+              if (run.signal?.aborted) throw new G9NodeSqliteError('cancelled', 'Cancelled while waiting.');
+              setNativeTimeout(s, 0);
+              return execute(s, statement, run.maxRows);
+            }, statement.sql));
           }
         }
         if (atomic) s.db.exec('COMMIT');
@@ -208,16 +250,20 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
 
     async begin(token: G9SessionToken, mode: 'deferred' | 'immediate'): Promise<G9TxToken> {
       const s = session(token);
-      if (s.tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction is already open on this session.');
-      try {
+      const start = () => {
+        if (session(token).tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction is already open on this session.');
+        setNativeTimeout(s, 0);
         s.db.exec(mode === 'immediate' ? 'BEGIN IMMEDIATE' : 'BEGIN DEFERRED');
+        const tx = `node-tx-${++seed}` as G9TxToken;
+        s.tx = tx;
+        owners.set(tx, s);
+        return tx;
+      };
+      try {
+        return start();
       } catch (error) {
-        throw toError(error);
+        return retryBusy(s, error, start);
       }
-      const tx = `node-tx-${++seed}` as G9TxToken;
-      s.tx = tx;
-      owners.set(tx, s);
-      return tx;
     },
 
     async commit(tx: G9TxToken): Promise<void> {

@@ -152,3 +152,5 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
   TypeScript store writes LF. SQLite ignores the difference.
 - **Not ported:** the Dotmim.Sync retirement (`RetireDotmimCaptureAsync` — a MAUI-only migration), OpenTelemetry
   (`G9CSyncClientTelemetry`; log through `G9SyncLogger`), DI extensions.
+
+Node SQLite yields between lock attempts on begin and standalone statements. Native .NET and mobile drivers keep their own waits. Transaction bodies and atomic batches keep SQLite's native timeout.
