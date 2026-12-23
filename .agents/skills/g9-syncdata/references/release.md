@@ -36,6 +36,9 @@ Three SECRET pipeline variables are required:
 | `Github.PAT` | repo | creates/pushes `github.com/ImanKari/G9SyncData` |
 | `NuGetApiKey` | Push on nuget.org | publishes the packages |
 
+nuget.org gives a key 30 days at most (since 2026-08): a push that warns "expires in N days" means a new key now, with the scopes
+of the old one, in every place that keeps it, this pipeline variable included. Prove it by pushing a version that exists: `409` = valid, `403` = not.
+
 **Every release is tagged `v<G9SyncDataVersion>`** on the commit the packages were built from, BEFORE the mirror so the tag reaches
 GitHub with it. The step only WARNS when it cannot: a PAT with Code (Read) alone cannot push a tag, and a tag that already exists on
 another commit means `main` moved without a version bump - in which case the publish below skips every package as a duplicate, and
