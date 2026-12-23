@@ -16,9 +16,11 @@ it.each(['begin', 'write', 'timeout'])('Node SQLite contention on %s', async (op
   try {
     await driver.run(a, [sql('CREATE TABLE t(x)')]);
     if (operation === 'write') await driver.run(b, [sql('PRAGMA busy_timeout = 500')]);
+    expect((await driver.run(b, [sql('PRAGMA busy_timeout')]))[0]?.rows).toEqual([[500]]);
     const holder = await driver.begin(a, 'immediate');
     if (operation === 'timeout') {
       await driver.run(b, [sql('PRAGMA busy_timeout = 20')]);
+      expect((await driver.run(b, [sql('PRAGMA busy_timeout')]))[0]?.rows).toEqual([[20]]);
       const start = performance.now();
       await expect(driver.run(b, [sql('INSERT INTO t VALUES (1)')])).rejects.toMatchObject({ code: 'busy', sqliteCode: 5 });
       expect(performance.now() - start).toBeGreaterThanOrEqual(15);

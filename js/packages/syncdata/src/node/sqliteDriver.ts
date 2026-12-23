@@ -148,16 +148,23 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
   };
 
   const execute = (s: Session, statement: G9DriverStatement, maxRows: number | undefined): G9SqlResult => {
-    // The store also sets this pragma after open and around checkpoints.
-    const prepared = prepare(s, statement.sql);
     const args = statement.params.map(bind);
-    if (/^\s*pragma\s+(?:\w+\s*\.\s*)?["'`\[]?busy_timeout\b/i.test(statement.sql) && prepared.columns()[0]?.name === 'timeout') {
+    // SQLite can evaluate this pragma during prepare. Never cache it or expose the
+    // temporary native zero used between statements (LES-0113).
+    if (/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*pragma\s+(?:\w+\s*\.\s*)?["'`\[]?busy_timeout\b/i.test(statement.sql)) {
       setNativeTimeout(s, s.busyTimeoutMs);
-      const row = prepared.get(...args) as unknown as bigint[];
-      s.nativeTimeoutMs = s.busyTimeoutMs = Number(row[0]);
-      if (!s.tx && !s.db.isTransaction) setNativeTimeout(s, 0);
-      return { columns: ['timeout'], rows: [[s.busyTimeoutMs]], changes: 0, lastInsertRowId: s.lastInsertRowId };
+      try {
+        const row = s.db.prepare(statement.sql).get(...args);
+        if (typeof row?.timeout !== 'number') throw new G9NodeSqliteError('misuse', 'Expected a numeric busy timeout.');
+        s.busyTimeoutMs = row.timeout;
+        return { columns: ['timeout'], rows: [[s.busyTimeoutMs]], changes: 0, lastInsertRowId: s.lastInsertRowId };
+      } finally {
+        const native = s.tx || s.db.isTransaction ? s.busyTimeoutMs : 0;
+        s.db.exec(`PRAGMA busy_timeout=${native}`);
+        s.nativeTimeoutMs = native;
+      }
     }
+    const prepared = prepare(s, statement.sql);
     const columns = prepared.columns().map((c) => c.name);
     if (columns.length > 0) {
       const rows: G9SqlValue[][] = [];

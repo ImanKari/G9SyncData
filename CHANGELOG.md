@@ -2,6 +2,10 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.45
+
+- Reading PRAGMA busy_timeout on Node preserves the configured asynchronous wait, including after a timeout change.
+
 ## 1.5.44
 
 - **Node SQLite** yields between lock attempts on transaction start and standalone statements so another session on the same event loop can commit. The configured busy timeout still bounds the wait.
