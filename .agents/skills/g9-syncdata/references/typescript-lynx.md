@@ -93,7 +93,8 @@ release. Diff `LynxModule.h`, their only Lynx header, between the two `Lynx-<v>.
 | A run of move-outs (a MoveOut section of a pull, a reconciliation's move-out keys) | per row: clear the bit, dispose, `++sequence` | `moveOutMany`: membership updates in one batch, then `disposeReleasedRows` — same state (`moveout.test.ts`); row by row for ephemeral / Keep / duplicate keys / a foreign trigger |
 | Number text in hashes | `double.ToString()` (shortest round trip, scientific from exponent 17 or below -4) | `formatDouble`, pinned by the golden vectors |
 
-The Node driver yields on lock contention outside transactions (ADR-0101). Keep the native timeout for transaction bodies and atomic batches.
+The Node driver yields on lock contention at begin, on standalone statements and on atomic batches, which it replays whole (ADR-0101). Only
+statements inside a caller's `tx` keep the native, blocking timeout.
 
 ## The tests that hold the two sides together
 

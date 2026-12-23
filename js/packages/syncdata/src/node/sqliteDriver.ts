@@ -102,7 +102,7 @@ function read(value: unknown): G9SqlValue {
 let seed = 0;
 
 // A synchronous SQLite wait stops the other session's JS continuation from committing.
-// Keep native handling inside transactions, where replaying a statement can be unsafe.
+// Keep native handling inside a caller's transaction, where replaying a statement can be unsafe.
 function setNativeTimeout(s: Session, ms: number): void {
   if (s.nativeTimeoutMs === ms) return;
   s.db.exec(`PRAGMA busy_timeout=${ms}`);
@@ -159,7 +159,7 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
         s.busyTimeoutMs = row.timeout;
         return { columns: ['timeout'], rows: [[s.busyTimeoutMs]], changes: 0, lastInsertRowId: s.lastInsertRowId };
       } finally {
-        const native = s.tx || s.db.isTransaction ? s.busyTimeoutMs : 0;
+        const native = s.tx ? s.busyTimeoutMs : 0;
         s.db.exec(`PRAGMA busy_timeout=${native}`);
         s.nativeTimeoutMs = native;
       }
@@ -222,35 +222,56 @@ export function nodeSqliteDriver(options: { name?: string } = {}): G9SqliteDrive
       if (run.tx !== undefined && s.tx !== run.tx) throw new G9NodeSqliteError('misuse', 'The transaction is finished or belongs to another session.');
       if (run.tx === undefined && s.tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction is open on this session; pass its token (tx).');
       if (run.signal?.aborted) throw new G9NodeSqliteError('cancelled', 'Cancelled before the batch started.');
-      const atomic = run.atomic === true && run.tx === undefined && statements.length > 0;
-      const standalone = !atomic && run.tx === undefined;
-      setNativeTimeout(s, standalone ? 0 : s.busyTimeoutMs);
-      if (atomic) s.db.exec('BEGIN');
-      const results: G9SqlResult[] = [];
-      try {
-        for (const statement of statements) {
+      const guard = (): void => {
+        if (session(token).tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction opened while waiting.');
+        if (run.signal?.aborted) throw new G9NodeSqliteError('cancelled', 'Cancelled while waiting.');
+      };
+      if (run.atomic === true && run.tx === undefined && statements.length > 0) {
+        // The batch owns its transaction and nothing of it is committed when it fails, so all of it can run again.
+        const batch = (): G9SqlResult[] => {
+          setNativeTimeout(s, 0);
+          let sql: string | undefined;
+          s.db.exec('BEGIN'); // outside the try: a BEGIN refused inside a raw transaction must not roll that one back
           try {
-            results.push(execute(s, statement, run.maxRows));
-          } catch (error) {
-            if (!standalone) throw toError(error, statement.sql);
-            results.push(await retryBusy(s, error, () => {
-              if (session(token).tx !== null) throw new G9NodeSqliteError('misuse', 'A transaction opened while waiting.');
-              if (run.signal?.aborted) throw new G9NodeSqliteError('cancelled', 'Cancelled while waiting.');
-              setNativeTimeout(s, 0);
+            const results = statements.map((statement) => {
+              sql = statement.sql;
               return execute(s, statement, run.maxRows);
-            }, statement.sql));
+            });
+            sql = undefined;
+            s.db.exec('COMMIT');
+            return results;
+          } catch (error) {
+            try {
+              s.db.exec('ROLLBACK');
+            } catch {
+              // already rolled back
+            }
+            throw toError(error, sql);
           }
+        };
+        try {
+          return batch();
+        } catch (error) {
+          return retryBusy(s, error, () => {
+            guard();
+            return batch();
+          });
         }
-        if (atomic) s.db.exec('COMMIT');
-      } catch (error) {
-        if (atomic) {
-          try {
-            s.db.exec('ROLLBACK');
-          } catch {
-            // already rolled back
-          }
+      }
+      const standalone = run.tx === undefined;
+      setNativeTimeout(s, standalone ? 0 : s.busyTimeoutMs);
+      const results: G9SqlResult[] = [];
+      for (const statement of statements) {
+        try {
+          results.push(execute(s, statement, run.maxRows));
+        } catch (error) {
+          if (!standalone) throw toError(error, statement.sql);
+          results.push(await retryBusy(s, error, () => {
+            guard();
+            setNativeTimeout(s, 0);
+            return execute(s, statement, run.maxRows);
+          }, statement.sql));
         }
-        throw toError(error);
       }
       return results;
     },

@@ -2,6 +2,13 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.5.46
+
+- **Node SQLite** (`@g9tm/syncdata/node`): an atomic batch (`run(session, statements, { atomic: true })`) that meets another
+  connection's lock rolls back, yields and runs again as a whole, until the busy timeout has passed or its signal is aborted. It blocked
+  the event loop for the whole timeout, so a writer on the same loop could never commit. Statements inside a caller's transaction are
+  unchanged. No other package changes code.
+
 ## 1.5.45
 
 - Reading PRAGMA busy_timeout on Node preserves the configured asynchronous wait, including after a timeout change.

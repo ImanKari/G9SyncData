@@ -153,4 +153,4 @@ it). This file maps every .NET piece to its twin and lists every deliberate diff
 - **Not ported:** the Dotmim.Sync retirement (`RetireDotmimCaptureAsync` — a MAUI-only migration), OpenTelemetry
   (`G9CSyncClientTelemetry`; log through `G9SyncLogger`), DI extensions.
 
-Node SQLite yields between lock attempts on begin and standalone statements. Native .NET and mobile drivers keep their own waits. Transaction bodies and atomic batches keep SQLite's native timeout.
+Node SQLite yields between lock attempts on begin, standalone statements and atomic batches (replayed whole). Native .NET and mobile drivers keep their own waits. Statements inside a caller's transaction keep SQLite's native timeout.
