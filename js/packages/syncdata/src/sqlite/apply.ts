@@ -23,6 +23,7 @@ import { bit, EPHEMERAL_SLOT, MARK_WAITING, quote, TRIGGER_KINDS } from './sql.j
 import { frameValueToSql } from './values.js';
 import { settleBackfills } from './backfill.js';
 import { markMaintenanceDue } from './maintenance.js';
+import { columnsTakeJson, UpsertChunk, type UpsertTarget } from './upsertChunk.js';
 import {
   applySnapshotFile,
   attachedSchema,
@@ -88,6 +89,15 @@ export class ApplyContext {
 
   get maxChangedKeys(): number {
     return this._maxChangedKeys;
+  }
+
+  private readonly _chunks = new Map<string, UpsertChunk>();
+
+  /** The set-based writer of a table and slot, kept for the whole apply (its temp table is made once). */
+  chunkOf(key: string, make: () => UpsertChunk): UpsertChunk {
+    let chunk = this._chunks.get(key);
+    if (!chunk) this._chunks.set(key, (chunk = make()));
+    return chunk;
   }
 
   /** Counts rows applied in bulk (a snapshot file's table) and reports progress once for them. */
@@ -455,6 +465,12 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     'OR (unconfirmed & excluded.subs) <> 0';
   const dirtyTable = context.hasDirty(table.tid);
   const localName = table.model.localName;
+  const minRows = store.options.setBasedApplyRows;
+  let bulk =
+    minRows > 0 && reader.rowCount >= minRows && ephemeralKey === null && !context.hasRevoked && !context.hasForeignTriggers && targets.length > 0 && (await takesJson(store, context, table, targets))
+      ? context.chunkOf(table.tid + '|' + slot, () => new UpsertChunk(context, table, targets, slot, store.options))
+      : null;
+  let refused = 0;
   // Decoding a frame and building its statements is JavaScript work between two native flushes: give the event loop a turn
   // when a slice runs long, so a large first download never holds the app's taps (a field report from the reference app).
   const slice = createSlicer();
@@ -471,6 +487,21 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     }
     const values: G9SqlValue[] = [keyValue(table, key)];
     for (const target of targets) values.push(frameValueToSql(reader, target.frame, target.type, store.options));
+    if (bulk !== null) {
+      const version = reader.versionLong.toSqlValue();
+      let taken = bulk.add(key, version, values);
+      if (!taken) {
+        await bulk.flush(); // the rows before this one, in their order; a key seen twice then starts the next chunk
+        taken = bulk.add(key, version, values);
+      }
+      if (taken) {
+        context.tick();
+        if (bulk.full) await bulk.flush();
+        continue;
+      }
+      // Each such row ends a chunk: where they are many, small chunks cost more than the rows would.
+      if (++refused >= 4) bulk = null;
+    }
     const statements = [
       { sql: upsertSql, params: values },
       { sql: metaSql, params: [table.tid, key, reader.versionLong.toSqlValue(), membership] },
@@ -490,7 +521,21 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     context.tick();
     if (full) await context.flush();
   }
+  if (bulk !== null) await bulk.flush();
 }
+
+/** {@link columnsTakeJson} of the table as it is in the database (an app may have made it itself), asked once per store and table. */
+async function takesJson(store: StoreInternals, context: ApplyContext, table: LocalTable, targets: readonly UpsertTarget[]): Promise<boolean> {
+  let declared = declaredTypes.get(table);
+  if (!declared) {
+    declared = new Map<string, string>();
+    for (const r of await context.connection.query('SELECT name, type FROM pragma_table_info($t)', { $t: table.model.localName })) declared.set(asString(r[0]).toLowerCase(), asString(r[1] ?? ''));
+    declaredTypes.set(table, declared);
+  }
+  return columnsTakeJson(targets, declared, store.options);
+}
+
+const declaredTypes = new WeakMap<LocalTable, Map<string, string>>();
 
 /** `ApplyBackfill`: only the backfilled columns of rows the client already holds. */
 async function applyBackfill(store: StoreInternals, context: ApplyContext, reader: G9RowBatchReader, table: LocalTable): Promise<void> {

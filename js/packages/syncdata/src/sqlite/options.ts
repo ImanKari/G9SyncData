@@ -90,6 +90,11 @@ export interface G9SqliteSyncStoreOptions {
   applySliceRows?: number;
   applySliceRowsMax?: number;
   maintenanceAfterRows?: number;
+  /**
+   * A frame's rows of one table are applied set-based, as one JSON text, from this many rows on (1.6.0, ADR-0108): the same database as
+   * row by row, with about a hundredth of the statements over the driver. 0 = always row by row. Default 32.
+   */
+  setBasedApplyRows?: number;
   synchronousNormalForDownloads?: boolean;
   /** journal_size_limit of the store's connections; negative = no limit. */
   walSizeLimitBytes?: number;
@@ -150,6 +155,7 @@ export function resolveStoreOptions(options: G9SqliteSyncStoreOptions): G9Resolv
     applySliceRows: options.applySliceRows ?? 0,
     applySliceRowsMax: options.applySliceRowsMax ?? 32000,
     maintenanceAfterRows: options.maintenanceAfterRows ?? 10000,
+    setBasedApplyRows: options.setBasedApplyRows ?? 32,
     synchronousNormalForDownloads: options.synchronousNormalForDownloads ?? true,
     walSizeLimitBytes: options.walSizeLimitBytes ?? 64 * 1024 * 1024,
     statementsPerBatch: options.statementsPerBatch ?? 1500,

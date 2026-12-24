@@ -10,6 +10,8 @@
 
 Every apply is one write transaction with `applying = 1`:
 
+- TypeScript applies a frame's rows set-based (`upsertChunk.ts`, ADR-0108); a change to the row path's upsert or metadata statement goes into
+  both, and `test/setBasedApply.test.ts` compares them.
 - **Dirty rows are protected**: an incoming upsert, backfill or tombstone for a row with a pending local change is
   skipped (`SkippedDirty`) — the push decides that row. Membership is still recorded.
 - Upserts use `INSERT … ON CONFLICT(key) DO UPDATE`; metadata gets the server version and the subscription's bit.

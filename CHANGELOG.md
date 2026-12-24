@@ -2,6 +2,17 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0-rc.5
+
+TypeScript client only; the server and the .NET packages change only their version.
+
+- **Downloaded rows are applied set-based** (ADR-0108): a frame's rows of one table travel to SQLite as one JSON text instead of three
+  statements a row, up to a thousand rows a call. Over the Lynx bridge the statements were a third of a first start on a slow phone. The
+  database is exactly what the row path leaves: values, storage classes, metadata, local sequences, clock and report.
+- Store option `setBasedApplyRows`: from how many rows of a frame on (default 32); 0 = always row by row, as before.
+- Still row by row: Bytes columns, a NUL character, reals too large or too small for an exact quotient, ephemeral subscriptions, a database
+  with revoked rows or with triggers of its own, and tables whose columns would store a number differently.
+
 ## 1.6.0-rc.4
 
 - **A row marked for a second fetch and then edited no longer stops every sync of the device** (ADR-0107, both clients; since 1.5.32).
