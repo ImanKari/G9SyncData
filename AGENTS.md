@@ -19,6 +19,10 @@ code, event id, frame byte and SQL object is public API and wire format.
   the same change, with tests on both sides and `js/packages/syncdata/PARITY.md` (`references/typescript-lynx.md`).
 - **Test what you changed** and its side effects (`references/testing.md`); integration tests only against a DISPOSABLE
   PostgreSQL. Never point a test, sample or benchmark at a shared or production database; never print or store a password.
+- **More than one computer works on this repository: pull first, push last.** Before you read or change anything:
+  `git status`, then `git pull --rebase` (a change or a commit that is not yours: look at it, never throw it away).
+  Commit and push every finished piece before you report; unfinished work goes to a pushed `wip/<topic>` branch and is
+  named in the report. Nothing stays on one computer only: the next chat may start on the other.
 - **Work on `main`**, no branch, no pull request. Commit as soon as a change is verified, with a message another agent can
   follow; `git pull --rebase` before every push. A change to shipped code ships in a release (`references/release.md`);
   knowledge, tests or tooling alone need none. GitHub is a read-only mirror.
