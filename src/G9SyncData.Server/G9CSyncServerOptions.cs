@@ -51,6 +51,13 @@ public sealed class G9CSyncServerOptions
     /// </remarks>
     public int MaxConcurrentPlans { get; set; } = 16;
 
+    /// <summary>
+    ///     Parts of one pull plan counted at the same time (ADR-0106). Each beyond the first takes a free slot of
+    ///     <see cref="MaxConcurrentPlans" />, and only while more than half of them are free, so a busy server counts one after another as
+    ///     before and the connections stay inside the same limit. 1 = always one after another. Default 4.
+    /// </summary>
+    public int PlanParallelism { get; set; } = 4;
+
     /// <summary>How long a request waits for a free slot before it is refused as busy.</summary>
     public TimeSpan AdmissionWait { get; set; } = TimeSpan.FromSeconds(5);
 

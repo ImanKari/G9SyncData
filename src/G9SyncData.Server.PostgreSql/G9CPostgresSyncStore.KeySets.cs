@@ -77,8 +77,11 @@ public sealed partial class G9CPostgresSyncStore
             ? BindKeysSql(scope, prefix)
             : $"SELECT t.{table.Key.Quoted} FROM {table.BaseName} AS t WHERE ({Bind(scope.Template, "t", definition, prefix)})";
 
-    /// <summary>Returns the set for this part's content, building it when no reader has.</summary>
-    private async Task<PgKeySet> AcquireKeySetAsync(PgTable table, G9CStorePartRequest request, PgScope scope, CancellationToken ct)
+    /// <summary>
+    ///     Returns the set for this part's content, building it when no reader has - from the known keys when the caller has just read them
+    ///     (a delta's plan, ADR-0106).
+    /// </summary>
+    private async Task<PgKeySet> AcquireKeySetAsync(PgTable table, G9CStorePartRequest request, PgScope scope, CancellationToken ct, IReadOnlyList<string>? known = null)
     {
         var identity = KeySetIdentity(table, request, scope);
         await SweepKeySetsIfDueAsync(ct).ConfigureAwait(false);
@@ -109,6 +112,11 @@ public sealed partial class G9CPostgresSyncStore
             }
         }
 
+        var delta = request.Kind == G9EPullPartKind.Delta;
+        var keys = known is not null ? "SELECT unnest(@g9_known)"
+            : delta ? BuildDeltaKeysSql(table, request, scope)
+            : ScopeKeysSql(table, scope, request.Subscription.Definition, "p_");
+
         // The set row, the snapshot and the keys come from ONE statement, so they describe one instant. DISTINCT because a
         // provider's query may repeat a key (a join over a one-to-many relation), which the primary key would reject.
         var stopwatch = Stopwatch.StartNew();
@@ -120,15 +128,24 @@ public sealed partial class G9CPostgresSyncStore
                              RETURNING set_id, build_snapshot),
                          k AS (
                              INSERT INTO {table.KeySetName} (set_id, key)
-                             SELECT s.set_id, d.g9k FROM s, (SELECT DISTINCT g9s.g9k FROM ({ScopeKeysSql(table, scope, request.Subscription.Definition, "p_")}) AS g9s(g9k) WHERE g9s.g9k IS NOT NULL) AS d
+                             SELECT s.set_id, d.g9k FROM s, (SELECT DISTINCT g9s.g9k FROM ({keys}) AS g9s(g9k) WHERE g9s.g9k IS NOT NULL) AS d
                              RETURNING 1)
                          SELECT s.set_id, s.build_snapshot::text, (SELECT count(*) FROM k) FROM s
                          """))
         {
             build.Parameters.Add(P("g9_table", NpgsqlDbType.Integer, table.TableId));
             build.Parameters.Add(P("g9_identity", NpgsqlDbType.Text, identity));
-            BindSubscription(build.Parameters, request.Subscription, "p_");
-            BindScopeParameters(build.Parameters, scope, "p_");
+            if (known is not null)
+            {
+                build.Parameters.Add(KeyArrayParameter("g9_known", table, known));
+            }
+            else
+            {
+                BindSubscription(build.Parameters, request.Subscription, "p_");
+                BindScopeParameters(build.Parameters, scope, "p_");
+                if (delta) BindDeltaWindow(build.Parameters, request);
+            }
+
             await using var reader = await build.ExecuteReaderAsync(ct).ConfigureAwait(false);
             await reader.ReadAsync(ct).ConfigureAwait(false);
             built = new PgKeySet(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2));
@@ -271,6 +288,8 @@ public sealed partial class G9CPostgresSyncStore
             .Append(table.Model.LogicalName).Append(IdentitySeparator)
             .Append(table.KeyStagingType).Append(IdentitySeparator)
             .Append(request.NewSnapshot).Append(IdentitySeparator)
+            // A delta's set holds the keys of one window (ADR-0106); the others keep the identity they had.
+            .Append(request.Kind == G9EPullPartKind.Delta ? "delta:" + request.PreviousSnapshot + IdentitySeparator : string.Empty)
             // A template's meaning depends on the declared parameter values: the subscription key carries the client values
             // canonically, the auth hash the server values. A provider's SQL already has its values bound (below).
             .Append(scope.IsProvided ? string.Empty : request.Subscription.Key).Append(IdentitySeparator)

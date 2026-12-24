@@ -123,6 +123,8 @@ A pull plan takes `pg_current_snapshot()` as the new snapshot. Parts per include
     AND pg_visible_in_snapshot(k.xid, @new)
     AND (k.deleted OR t.key IS NULL OR scope)
   ```
+  For a scope that uses key sets the `OR` is split into a `UNION ALL` that finds the keys once, in the plan, and pages read them by
+  key (ADR-0106); the rows are the same.
   Row kind: deleted or missing base row → `Tombstone`; passes When → `Upsert`; otherwise → `MoveOut`. A transaction open
   at `@prev` and committed before `@new` is included — the case timestamp cursors lose.
 - **Backfill** — only the requested new columns for rows the client already holds.

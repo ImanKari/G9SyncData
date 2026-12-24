@@ -386,26 +386,11 @@ public sealed partial class G9CSyncServerEngine
 
         await DropQuietDeltasAsync(payload, estimated, snapshot, cancellationToken).ConfigureAwait(false);
 
-        for (var index = 0; index < payload.Parts.Count; index++)
+        await EstimatePartsAsync(payload, estimated, resolvedList, cancellationToken).ConfigureAwait(false);
+        foreach (var planned in estimated)
         {
-            var planned = estimated[index];
-            if (planned is null)
-            {
-                var part = payload.Parts[index];
-                var partRequest = BuildPartRequest(part, payload, resolvedList[part.Subscription], afterKey: null);
-                var estimate = await _store.EstimatePartAsync(partRequest, cancellationToken).ConfigureAwait(false);
-                planned = new G9DtPlannedPart
-                {
-                    SubscriptionKey = resolvedList[part.Subscription].Key,
-                    TableId = _store.GetTableId(partRequest.Table),
-                    Kind = part.Kind,
-                    Rows = estimate.Rows,
-                    EstimatedBytes = estimate.EstimatedBytes
-                };
-            }
-
-            plan.Parts.Add(planned);
-            plan.TotalRows += planned.Rows;
+            plan.Parts.Add(planned!);
+            plan.TotalRows += planned!.Rows;
             plan.EstimatedBytes += planned.EstimatedBytes;
         }
 
@@ -848,6 +833,7 @@ public sealed partial class G9CSyncServerEngine
                     PreviousSnapshot = candidate.Snapshot, Columns = table.Columns.Columns.Select(c => c.Name).ToList()
                 };
                 var estimate = await _store.EstimatePartAsync(BuildPartRequest(part, payload, resolved, afterKey: null), cancellationToken).ConfigureAwait(false);
+                part.Keys = estimate.DeltaKeys?.ToList();
                 deltas.Add((part, new G9DtPlannedPart
                 {
                     SubscriptionKey = resolved.Key, TableId = table.TableId, Kind = G9EPullPartKind.Delta, Rows = estimate.Rows, EstimatedBytes = estimate.EstimatedBytes
@@ -1121,6 +1107,55 @@ public sealed partial class G9CSyncServerEngine
     };
 
     /// <summary>
+    ///     Counts the parts not counted yet, several at a time while the server has room (<see cref="G9CSyncServerOptions.PlanParallelism" />),
+    ///     and removes the deltas that turned out empty: the changes since the cursor are other subscriptions' rows. The cursor advances with
+    ///     the plan, exactly as an empty part would have advanced it (ADR-0106).
+    /// </summary>
+    private async Task EstimatePartsAsync(G9DtPullTokenPayload payload, List<G9DtPlannedPart?> estimated, List<G9CResolvedSubscription> subscriptions,
+        CancellationToken cancellationToken)
+    {
+        var pending = Enumerable.Range(0, payload.Parts.Count).Where(i => estimated[i] is null).ToList();
+        var empty = new bool[payload.Parts.Count];
+        var extra = 0;
+        try
+        {
+            while (extra + 1 < Math.Min(_options.PlanParallelism, pending.Count))
+            {
+                if (_planSlots is not null && (_planSlots.CurrentCount <= _options.MaxConcurrentPlans / 2 || !_planSlots.Wait(0, CancellationToken.None))) break;
+                extra++;
+            }
+
+            await Parallel.ForEachAsync(pending, new ParallelOptions { MaxDegreeOfParallelism = extra + 1, CancellationToken = cancellationToken }, async (index, ct) =>
+            {
+                var part = payload.Parts[index];
+                var request = BuildPartRequest(part, payload, subscriptions[part.Subscription], afterKey: null);
+                var estimate = await _store.EstimatePartAsync(request, ct).ConfigureAwait(false);
+                part.Keys = estimate.DeltaKeys?.ToList();
+                empty[index] = part.Kind == G9EPullPartKind.Delta && estimate.DeltaKeys is { Count: 0 };
+                estimated[index] = new G9DtPlannedPart
+                {
+                    SubscriptionKey = subscriptions[part.Subscription].Key,
+                    TableId = _store.GetTableId(request.Table),
+                    Kind = part.Kind,
+                    Rows = estimate.Rows,
+                    EstimatedBytes = estimate.EstimatedBytes
+                };
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (extra > 0) _planSlots?.Release(extra);
+        }
+
+        for (var i = payload.Parts.Count - 1; i >= 0; i--)
+        {
+            if (!empty[i]) continue;
+            payload.Parts.RemoveAt(i);
+            estimated.RemoveAt(i);
+        }
+    }
+
+    /// <summary>
     ///     Removes every delta part whose table recorded no change since the part's cursor (<see cref="IG9SyncServerStore.HasChangesAsync" />,
     ///     TR-0069): it would be estimated as 0 rows and read as 0 rows, a query each, for every table of every subscription of every sync.
     ///     The subscription's cursor still advances (it is in the plan's cursors, not in its parts), exactly as an empty delta advances it.
@@ -1298,6 +1333,7 @@ public sealed partial class G9CSyncServerEngine
             Subscription = subscription,
             PreviousSnapshot = part.PreviousSnapshot,
             NewSnapshot = payload.NewSnapshot,
+            DeltaKeys = part.Keys,
             AfterKey = afterKey,
             PageRows = _options.PageRows,
             MaxPageBytes = _options.MaxPageBytes,

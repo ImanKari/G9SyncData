@@ -136,6 +136,9 @@ internal sealed class G9DtTokenPart
     public string? PreviousSnapshot { get; set; }
     public List<string> Columns { get; set; } = [];
 
+    /// <summary>The keys of a small delta, found when the plan counted it (ADR-0106); null = the store finds them.</summary>
+    public List<string>? Keys { get; set; }
+
     /// <summary>
     ///     The file of a <see cref="G9EPullPartKind.SnapshotFile" /> part: everything needed to build it again, so the pull - or its resume -
     ///     can be served by any instance (ADR-0072).

@@ -44,12 +44,11 @@ public sealed class QuietDeltaTests(ITestOutputHelper output)
         Assert.Equal(3, recorder.Last.Cursors.Count);
         Assert.Equal(0, quiet.Downloaded);
 
-        // A pot of the north changed: only Pot parts are planned (the probe is per table, so both site-pots parts), and it arrives.
+        // A pot of the north changed: only the north's Pot part is planned - the probe is per table, the count per scope (ADR-0106).
         var northPots = await harness.PotIdsAsync(north);
         await harness.ExecServerAsync("""UPDATE farm."Pot" SET "Note" = 'changed' WHERE "Id" = $1""", northPots[0]);
         await client.SyncOkAsync();
-        Assert.All(recorder.Last.Parts, p => Assert.Equal(potTable, p.TableId));
-        Assert.Equal(2, recorder.Last.Parts.Count);
+        Assert.Equal(potTable, Assert.Single(recorder.Last.Parts).TableId);
         Assert.Equal("changed", await client.ScalarAsync("SELECT Note FROM Pot WHERE Id = $p0", Key(northPots[0])));
 
         // A site renamed, a pot deleted in the south and one inserted in the north: all planned, all arrive.

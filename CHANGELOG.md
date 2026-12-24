@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0-rc.3
+
+Server only (PostgreSQL); the client packages change nothing but the version.
+
+- **A site's delta no longer pays for the changes of other sites twice** (ADR-0106). A device with an old cursor waited 6-11 s for the plan
+  and 6-8 s for the read of 0 rows, because 360,000 rows of other sites had changed. The scope is now a plain join, so PostgreSQL starts from
+  the changes or from the site's rows, whichever is fewer; the keys are found once, by the plan, and the pages read them by key; a part with
+  no rows of the site is not planned. The rows sent are the same, and so are the cursor, the hashes and the wire format.
+- **Parts of a plan are counted at the same time**: `G9CSyncServerOptions.PlanParallelism` (default 4, 1 = one after another). Each extra one
+  takes a free slot of `MaxConcurrentPlans`, only while more than half are free.
+- A custom `IG9SyncServerStore` may return `G9CStorePartEstimate.DeltaKeys`; one that does not works as before.
+
 ## 1.6.0-rc.2
 
 - **A newly served column is filled for every subscription** (ADR-0103, both clients). The server fills it only for the subscriptions of

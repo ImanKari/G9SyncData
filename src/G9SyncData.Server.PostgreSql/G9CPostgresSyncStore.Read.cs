@@ -18,7 +18,12 @@ public sealed partial class G9CPostgresSyncStore
         var table = Get(request.Table);
         var scope = await ResolveScopeAsync(request.Include, request.Subscription, cancellationToken).ConfigureAwait(false);
         long rows;
-        if (UsesKeySet(request, scope))
+        IReadOnlyList<string>? deltaKeys = null;
+        if (UsesDeltaKeys(request, scope))
+        {
+            (rows, deltaKeys) = await FindDeltaKeysAsync(table, request, scope, cancellationToken).ConfigureAwait(false);
+        }
+        else if (UsesKeySet(request, scope))
         {
             // The estimate builds the set the pull will page through; its key count is an upper bound (the row-state filter
             // and rows deleted since are applied per page), which is what a progress total needs.
@@ -30,21 +35,29 @@ public sealed partial class G9CPostgresSyncStore
             await using var command = Command(connection, null, BuildPartSql(table, request, scope, withAfter: false, countOnly: true));
             BindPartParameters(command.Parameters, table, request, scope, after: null, includeLimit: false);
             rows = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            if (rows == 0 && request.Kind == G9EPullPartKind.Delta) deltaKeys = [];
         }
 
         var columnShare = request.Kind == G9EPullPartKind.Backfill
             ? Math.Max(0.1, (double)request.Columns.Count / Math.Max(1, table.Model.Columns.Count))
             : 1d;
-        return new G9CStorePartEstimate(rows, (long)(rows * table.AverageRowBytes * columnShare * _options.WireCompressionRatio));
+        return new G9CStorePartEstimate(rows, (long)(rows * table.AverageRowBytes * columnShare * _options.WireCompressionRatio)) { DeltaKeys = deltaKeys };
     }
 
     public async IAsyncEnumerable<G9CStorePage> ReadPartAsync(G9CStorePartRequest request, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (request.DeltaKeys is { Count: 0 }) yield break;
         var table = Get(request.Table);
         var scope = await ResolveScopeAsync(request.Include, request.Subscription, cancellationToken).ConfigureAwait(false);
         var after = request.AfterKey;
-        if (UsesKeySet(request, scope))
+        if (request.DeltaKeys is not null)
+        {
+            await foreach (var page in ReadDeltaKeysPartAsync(table, request, after, cancellationToken).ConfigureAwait(false)) yield return page;
+            yield break;
+        }
+
+        if (UsesKeySet(request, scope) || UsesDeltaKeys(request, scope))
         {
             await foreach (var page in ReadKeySetPartAsync(table, request, scope, after, cancellationToken).ConfigureAwait(false)) yield return page;
             yield break;
@@ -96,6 +109,13 @@ public sealed partial class G9CPostgresSyncStore
         var scope = await ResolveScopeAsync(request.Include, request.Subscription, cancellationToken).ConfigureAwait(false);
         if (UsesKeySet(request, scope)) throw new InvalidOperationException("This part is paged through a key set, not directly.");
         await using var command = new NpgsqlCommand();
+        if (UsesDeltaKeys(request, scope))
+        {
+            var set = await AcquireKeySetAsync(table, request, scope, cancellationToken).ConfigureAwait(false);
+            BindDeltaPage(command.Parameters, table, request, set, after, request.PageRows);
+            return (BuildDeltaPageSql(table, request, fromSet: true, after is not null), command.Parameters.Select(p => p.Clone()).ToList());
+        }
+
         BindPartParameters(command.Parameters, table, request, scope, after, includeLimit: true);
         return (BuildPartSql(table, request, scope, after is not null, countOnly: false), command.Parameters.Select(p => p.Clone()).ToList());
     }
@@ -109,7 +129,9 @@ public sealed partial class G9CPostgresSyncStore
         while (true)
         {
             await TouchKeySetAsync(set, cancellationToken).ConfigureAwait(false);
-            var page = await ReadKeySetPageAsync(table, request, set, after, limit, cancellationToken).ConfigureAwait(false);
+            var page = request.Kind == G9EPullPartKind.Delta
+                ? await ReadDeltaPageAsync(table, request, set, after, limit, cancellationToken).ConfigureAwait(false)
+                : await ReadKeySetPageAsync(table, request, set, after, limit, cancellationToken).ConfigureAwait(false);
 
             // A page closed by bytes (ADR-0073) is never the last: it stopped before its LIMIT, the set did not run out.
             var isLast = !page.Truncated && page.KeysRead < limit;

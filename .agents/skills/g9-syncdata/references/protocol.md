@@ -55,8 +55,8 @@ answer carried every negotiated table and definition back, which the device deco
   1.5.21 that was two database round trips per subscription.
 - PlanPull drops every DELTA part whose table recorded no change since the part's cursor (`HasChangesAsync`: the delta's own
   visibility predicate on the tracking rows, without the scope — so "no change" means the delta is empty for every scope). The
-  subscription's cursor still advances (it is in `Cursors`, not in `Parts`), exactly as an empty delta advances it. Snapshots and
-  backfills are never dropped. Measured on the reference app's server: a no-change sync of a device holding 63 subscriptions 1,423 ms → 50 ms,
+  subscription's cursor still advances (it is in `Cursors`, not in `Parts`), exactly as an empty delta advances it. A delta
+  the count finds empty for its scope is dropped too (ADR-0106). Snapshots and backfills are never dropped. Measured on the reference app's server: a no-change sync of a device holding 63 subscriptions 1,423 ms → 50 ms,
   of one holding 3 129 ms → 44 ms (`QuietDeltaTests`, `CursorBatchTests`).
 
 ### Subscription decisions (`G9ESubscriptionAction`)

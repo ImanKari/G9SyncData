@@ -215,7 +215,15 @@ public static class G9CSyncCursor
     }
 }
 
-public sealed record G9CStorePartEstimate(long Rows, long EstimatedBytes);
+public sealed record G9CStorePartEstimate(long Rows, long EstimatedBytes)
+{
+    /// <summary>
+    ///     The keys of a delta part when the store found them while counting and they are few (ADR-0106): the plan's token carries them and the
+    ///     read gets them back in <see cref="G9CStorePartRequest.DeltaKeys" />, so the scope is evaluated once. Empty = the part has nothing
+    ///     and is not planned. Null = not offered: too many (the store keeps them itself), or a store that only counts.
+    /// </summary>
+    public IReadOnlyList<string>? DeltaKeys { get; init; }
+}
 
 /// <summary>One delta to probe (<see cref="IG9SyncServerStore.HasChangesAsync" />): the table and the snapshot its cursor holds.</summary>
 public sealed record G9CStoreChangeProbe(G9CSyncServerTable Table, string PreviousSnapshot);
@@ -249,6 +257,10 @@ public sealed class G9CStorePartRequest
     public string? PreviousSnapshot { get; init; }
     public required string NewSnapshot { get; init; }
     public string? AfterKey { get; init; }
+
+    /// <summary>The keys the estimate returned (<see cref="G9CStorePartEstimate.DeltaKeys" />); null = the store finds them.</summary>
+    public IReadOnlyList<string>? DeltaKeys { get; init; }
+
     public required int PageRows { get; init; }
 
     /// <summary>
