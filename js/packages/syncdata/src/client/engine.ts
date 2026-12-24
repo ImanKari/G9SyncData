@@ -759,6 +759,7 @@ export class G9SyncEngine {
         if (request.push && pending && (pending.totalRows > 0 || pending.pendingCommands > 0)) {
           tracker.enter(G9ESyncPhase.Pushing, pending.totalRows + pending.pendingCommands);
           try {
+            await this._learnBases(negotiated, subscriptions, hello.maxFetchKeys ?? 0, ct);
             const totals = await this._pushAll(negotiated, subscriptions, hello.maxPushRows, hello.maxPushBytes, tracker, changes, ct);
             pushed = totals.pushed;
             accepted = totals.accepted;
@@ -1662,6 +1663,54 @@ export class G9SyncEngine {
     }
     if (!complete) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The row stream ended before its final chunk.');
     return returned;
+  }
+
+  /**
+   * Before the push: rows marked for the server's copy by a version before 1.6.0 and edited since have no version to be pushed against
+   * (ADR-0107). The server is asked for it by key; the edit then goes up on the row as it is now, only in the columns the user changed.
+   * What cannot be asked is pushed against the highest version the device has seen. Costs one read when there is none, which is always
+   * but once.
+   */
+  private async _learnBases(negotiated: G9DtNegotiatedTable[], subscriptions: readonly G9SyncSubscriptionRecord[], serverMaxFetchKeys: number, ct: AbortSignal): Promise<void> {
+    const store = this._store;
+    if (!store.readBaselessRows || !store.learnBases) return;
+    const rows = await store.readBaselessRows(ct);
+    if (rows.length === 0) return;
+    const groups = new Map<string, { subscription: string; table: string; keys: string[] }>();
+    for (const row of rows) {
+      const id = row.subscriptionKey + '\u0001' + row.table;
+      const group = groups.get(id);
+      if (group) group.keys.push(row.key);
+      else groups.set(id, { subscription: row.subscriptionKey, table: row.table, keys: [row.key] });
+    }
+    const size = Math.max(1, Math.min(WAITING_KEYS_PER_REQUEST, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : WAITING_KEYS_PER_REQUEST));
+    let learned = 0;
+    for (const group of groups.values()) {
+      const subscription = subscriptions.find((s) => s.key === group.subscription);
+      const table = negotiated.find((t) => t.name.toLowerCase() === group.table.toLowerCase());
+      if (!subscription || !table || table.direction === G9ESyncDirection.UploadOnly) continue;
+      for (let i = 0; i < group.keys.length; i += size) {
+        const keys = group.keys.slice(i, i + size);
+        try {
+          const frames = await this._withRetry(async (token) => {
+            const sink: RowSink = { frames: [], keys: [], bytes: 0, maxRows: Infinity, maxBytes: Infinity };
+            await this._streamRows(subscription, table, keys, sink, async () => undefined, () => undefined, token);
+            return sink.frames;
+          }, ct);
+          const versions: { key: string; version: string }[] = [];
+          for (const frame of frames) {
+            const reader = await openRowBatch(frame, { maxBodyBytes: this._options.maxDecodedFrameBytes });
+            while (reader.nextSection()) while (reader.readRow()) versions.push({ key: reader.key, version: reader.versionLong.toString() });
+          }
+          await store.learnBases(table.name, versions, ct);
+          learned += versions.length;
+        } catch (exception) {
+          if (ct.aborted || !isSyncException(exception) || exception.retryable) throw exception;
+          this._log('warning', 20038, `The versions of ${keys.length} edited row(s) of ${table.name} could not be asked for (${exception.code}); they are pushed without: ${exception.message}`);
+        }
+      }
+    }
+    this._log('information', 20038, `Asked the server for the version of ${rows.length} edited row(s) an earlier version had marked for a refetch; ${learned} answered`);
   }
 
   /**

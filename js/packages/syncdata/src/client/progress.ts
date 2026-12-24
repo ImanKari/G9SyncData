@@ -503,7 +503,8 @@ export class G9SyncProgressTracker {
   private _emit(sample: G9DtSyncProgress | null): void {
     if (sample === null) return;
     const last = this._lastPublished;
-    if (last !== null && (sample.overall < last.overall || sample.phase < last.phase)) return;
+    // Reconciling may follow the pull (ADR-0102): the one phase that comes after a later one.
+    if (last !== null && (sample.overall < last.overall || (sample.phase < last.phase && sample.phase !== G9ESyncPhase.Reconciling))) return;
     this._lastPublished = sample;
     try {
       this._publish(sample);

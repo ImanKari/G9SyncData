@@ -92,6 +92,13 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                         "ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL");
                 }
 
+                if (Convert.ToInt64(Scalar(connection, transaction, "SELECT count(*) FROM pragma_table_info('g9_rows') WHERE name = 'base_ver'"),
+                        CultureInfo.InvariantCulture) == 0)
+                {
+                    // Stores created before 1.6.0 (ADR-0107): the version a row waiting for the server's copy had.
+                    Exec(connection, transaction, "ALTER TABLE g9_rows ADD COLUMN base_ver INTEGER NULL");
+                }
+
                 Exec(connection, transaction, SqliteSql.UnconfirmedIndex);
                 Exec(connection, transaction, SqliteSql.WaitingIndex);
 

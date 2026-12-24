@@ -751,7 +751,7 @@ public sealed partial class G9CSqliteSyncStore
                 // subscription holds (a shared bit, no subscription to fetch it through) still marks its holders NeedsReconcile.
                 Exec(connection, transaction,
                     "DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; " +
-                    "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk; " +
+                    "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, " + SqliteSql.MarkWaiting + " WHERE tid = $t AND pk = $pk; " +
                     "UPDATE g9_subscriptions SET state = $needs WHERE ((($subs >> slot) & 1) = 1) " +
                     "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((($subs >> p.slot) & 1) = 1))",
                     ("$t", tid), ("$pk", rowKey), ("$subs", subs), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
@@ -794,7 +794,7 @@ public sealed partial class G9CSqliteSyncStore
                     while (reader.Read()) holders |= reader.GetInt64(0);
                 }
 
-                marked += Exec(connection, transaction, "UPDATE g9_rows SET server_ver = -1 WHERE " + where, parameters);
+                marked += Exec(connection, transaction, "UPDATE g9_rows SET " + SqliteSql.MarkWaiting + " WHERE " + where, parameters);
             }
 
             if (holders != 0)

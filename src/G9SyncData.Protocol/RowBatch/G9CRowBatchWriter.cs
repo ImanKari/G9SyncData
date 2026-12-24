@@ -35,6 +35,7 @@ public sealed class G9CRowBatchWriter : IDisposable
     private bool _rowHasValues;
     private int _column;
     private int _bitmapPosition;
+    private int _rowPosition;
     private bool _disposed;
 
     public G9CRowBatchWriter(int initialCapacity = 64 * 1024)
@@ -459,8 +460,18 @@ public sealed class G9CRowBatchWriter : IDisposable
         }
 
         _inRow = true;
+        _rowPosition = _length;
         _rowHasValues = false;
         _column = 0;
+    }
+
+    /// <summary>Drops the row that is open, as if it had not been started: after a value in it could not be written, the others still go.</summary>
+    public void DiscardRow()
+    {
+        if (!_inRow) return;
+        _length = _rowPosition;
+        _inRow = false;
+        _rowHasValues = false;
     }
 
     private void CompleteRow()

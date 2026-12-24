@@ -202,13 +202,18 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         if (asNumber(await connection.scalar("SELECT count(*) FROM pragma_table_info('g9_subscriptions') WHERE name = 'move_out_policy'")) === 0) {
           await connection.exec('ALTER TABLE g9_subscriptions ADD COLUMN move_out_policy INTEGER NULL');
         }
-        if (asNumber(await connection.scalar("SELECT count(*) FROM pragma_table_info('g9_rows') WHERE name = 'unconfirmed'")) === 0) {
+        const rowColumns = asNumber(
+          await connection.scalar("SELECT coalesce(sum(CASE name WHEN 'unconfirmed' THEN 1 WHEN 'base_ver' THEN 2 END), 0) FROM pragma_table_info('g9_rows')"),
+        );
+        if ((rowColumns & 1) === 0) {
           // Stores created before 1.5.25 (ADR-0083): memberships awaiting a snapshot's confirmation, and the cached bucket and row hash.
           await connection.exec(
             'ALTER TABLE g9_rows ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0; ALTER TABLE g9_rows ADD COLUMN bkt INTEGER NULL; ' +
               'ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL',
           );
         }
+        // Stores created before 1.6.0 (ADR-0107): the version a row waiting for the server's copy had.
+        if ((rowColumns & 2) === 0) await connection.exec('ALTER TABLE g9_rows ADD COLUMN base_ver INTEGER NULL');
         // One round trip for both partial indexes (the waiting one: ADR-0102): provisioning counts bridge calls.
         await connection.exec(UNCONFIRMED_INDEX + '; ' + WAITING_INDEX);
         if ((await meta(connection, 'client_id')) === null) await setMeta(connection, 'client_id', newGuid());
@@ -848,6 +853,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
   revertRejected(localTable: string | null, key: string | null): Promise<number> {
     return revocation.revertRejected(this, localTable, key);
+  }
+
+  readBaselessRows(): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
+    return revocation.readBaselessRows(this);
+  }
+
+  learnBases(table: string, versions: readonly { key: string; version: string }[]): Promise<void> {
+    return revocation.learnBases(this, table, versions);
   }
 
   readRevertedRows(): Promise<{ subscriptionKey: string; table: string; key: string }[]> {

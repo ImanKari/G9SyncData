@@ -71,6 +71,13 @@ function mergeBasesOf(section: PushSection, bases: readonly { col: number; value
 const FORGOT_INFLIGHT = Symbol('forgot-inflight');
 
 /**
+ * The version an edit is pushed against. A row waiting for the server's copy (`server_ver` -1) has the one it held before (ADR-0107); one
+ * marked before 1.6.0 lost it (-1 here) and gets the highest version the device has seen of the table: what the server changed after the
+ * device's last pull still conflicts, what it changed before does not.
+ */
+const PUSH_BASE = 'CASE WHEN server_ver >= 0 THEN server_ver ELSE coalesce(base_ver, -1) END';
+
+/**
  * `BuildPushBatchAsync`: the next batch of pending changes, oldest first, within the row and byte budgets. A forgotten in-flight
  * batch (everything it carried was resolved or moved past its bound by `resequencePending`) is followed by the next one at once.
  */
@@ -115,7 +122,7 @@ async function buildPushBatchOnce(
       // tid — every row of every uploadable table (486k on a farm device, 16 s on the bridge) — and sorts them, instead
       // of walking the partial g9_rows_dirty index, which holds only the pending rows and is already in local_seq order.
       const sql =
-        'SELECT tid, pk, dirty, dirty_mask, server_ver, local_seq, coalesce(hlc_ms, 0) FROM g9_rows WHERE dirty <> 0 AND rejected = 0 AND +tid IN (' +
+        'SELECT tid, pk, dirty, dirty_mask, ' + PUSH_BASE + ', local_seq, coalesce(hlc_ms, 0) FROM g9_rows WHERE dirty <> 0 AND rejected = 0 AND +tid IN (' +
         tids.join(',') +
         ')' +
         (inflightMax === null ? '' : ' AND local_seq <= $imax') +
@@ -135,6 +142,14 @@ async function buildPushBatchOnce(
         hlc: asNumber(r[6]),
       }));
 
+      const seen = new Map<number, number>();
+      for (const row of rows) {
+        if (row.base >= 0) continue;
+        let base = seen.get(row.tid);
+        if (base === undefined) seen.set(row.tid, (base = Math.max(0, asNumber(await connection.scalar('SELECT max(server_ver) FROM g9_rows WHERE tid = $t', { $t: row.tid })))));
+        row.base = base;
+      }
+
       if (rows.length === 0 && commands.length === 0) {
         if (inflightBatch !== null) {
           // Everything the in-flight batch carried has been resolved another way (or moved past its bound); forget it, and
@@ -153,7 +168,7 @@ async function buildPushBatchOnce(
       let budgetUsed = 0;
       let truncated = false;
       const tooLarge: { tid: number; key: string; bytes: number }[] = [];
-      const malformed: { tid: number; key: string; column: string; problem: string }[] = [];
+      const malformed: { tid: number; key: string; column: string | null; problem: string }[] = [];
       // Merge bases (ADR-0082): the table holds only the merge columns edited since the last push, so it is read whole, in one call,
       // and only when a table merges at all.
       const basesByRow = new Map<string, { col: number; value: string | null }[]>();
@@ -191,6 +206,20 @@ async function buildPushBatchOnce(
         }
 
         const hlc = row.hlc === 0 ? 0 : row.hlc + offsetMs;
+        const { writer } = section;
+        // Whatever cannot be written is refused as ONE row: a throw here would fail every push of the device, for ever (LES-0088, LES-0115).
+        const write = (op: number, mask: G9Long, values: (() => void) | null): boolean => {
+          try {
+            writer.beginPushRow(row.key, op, row.seq, row.base, mask, hlc);
+            values?.();
+            writer.endRow();
+            return true;
+          } catch (error) {
+            writer.discardRow();
+            malformed.push({ tid: row.tid, key: row.key, column: null, problem: error instanceof Error ? error.message : String(error) });
+            return false;
+          }
+        };
         const keyBytes = utf8Encode(row.key).length;
         if (row.dirty === 2) {
           const deleteBytes = ROW_OVERHEAD + keyBytes;
@@ -198,8 +227,7 @@ async function buildPushBatchOnce(
             truncated = true;
             break;
           }
-          section.writer.beginPushRow(row.key, G9EPushRowOp.Delete, row.seq, row.base, G9Long.ZERO, hlc);
-          section.writer.endRow();
+          if (!write(G9EPushRowOp.Delete, G9Long.ZERO, null)) continue;
           section.rows++;
           included++;
           includedMaxSequence = row.seq;
@@ -210,8 +238,7 @@ async function buildPushBatchOnce(
         const found = await connection.query(section.select, { $k: keyValue(section.table, row.key) });
         const values = found[0];
         if (!values) {
-          section.writer.beginPushRow(row.key, G9EPushRowOp.Delete, row.seq, row.base, G9Long.ZERO, hlc);
-          section.writer.endRow();
+          if (!write(G9EPushRowOp.Delete, G9Long.ZERO, null)) continue;
           section.rows++;
           included++;
           includedMaxSequence = row.seq;
@@ -248,9 +275,11 @@ async function buildPushBatchOnce(
         for (let j = 0; j < section.columns.length; j++) {
           if (row.mask.testBit((section.columns[j] as PushColumn).local)) pushMask = pushMask.or(G9Long.ONE.shiftLeft(j));
         }
-        section.writer.beginPushRow(row.key, G9EPushRowOp.Upsert, row.seq, row.base, pushMask, hlc);
-        for (let j = 0; j < section.columns.length; j++) writeLocalValue(section.writer, values[j] as G9SqlValue, (section.columns[j] as PushColumn).type, store.options);
-        section.writer.endRow();
+        const { columns } = section;
+        const written = write(G9EPushRowOp.Upsert, pushMask, () => {
+          for (let j = 0; j < columns.length; j++) writeLocalValue(writer, values[j] as G9SqlValue, (columns[j] as PushColumn).type, store.options);
+        });
+        if (!written) continue;
         section.rows++;
         if (baseRow !== null) {
           section.bases.push({ key: row.key, mask: baseRow.mask, values: baseRow.values });
@@ -288,7 +317,7 @@ async function buildPushBatchOnce(
             $t: tid,
             $pk: key,
             $code: G9SyncErrorCodes.RejectMalformed,
-            $message: `The device holds a value in ${column} that its type cannot carry: ${problem}`,
+            $message: column === null ? `The device cannot write this row for an upload: ${problem}` : `The device holds a value in ${column} that its type cannot carry: ${problem}`,
             $column: column,
             $at: nowMs(),
           },
@@ -398,7 +427,8 @@ export async function applyPushResult(store: StoreInternals, batch: G9PushBatch,
       context.report.commandsCompleted = completed;
 
       const acceptSql =
-        'UPDATE g9_rows SET server_ver = $v, ' +
+        // A row waiting for the server's copy (-1) goes on waiting: its other columns are still old. Only its base moves (ADR-0107).
+        'UPDATE g9_rows SET base_ver = CASE WHEN server_ver < 0 THEN $v ELSE base_ver END, server_ver = CASE WHEN server_ver < 0 AND NOT (local_seq <= $m AND dirty = 2) THEN -1 ELSE $v END, ' +
         'dirty = CASE WHEN local_seq <= $m THEN 0 ELSE dirty END, ' +
         'dirty_mask = CASE WHEN local_seq <= $m THEN 0 ELSE dirty_mask END, ' +
         'deleted = CASE WHEN local_seq <= $m AND dirty = 2 THEN 1 ELSE deleted END, ' +

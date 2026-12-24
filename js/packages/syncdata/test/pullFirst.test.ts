@@ -539,24 +539,24 @@ describe('rows waiting for the server’s copy (ADR-0102)', () => {
     const b = await d.subscribe('b');
     await d.engine.sync({ push: false });
     const slot = await d.one("SELECT slot FROM g9_subscriptions WHERE key LIKE '%=a'");
-    const median = async () => {
+    const best = async () => {
       const ms: number[] = [];
       for (let i = 0; i < 9; i++) {
         const started = performance.now();
         await d.engine.sync({ push: false, subscriptions: [b] });
         ms.push(performance.now() - started);
       }
-      return ms.sort((x, y) => x - y)[4]!;
+      return Math.min(...ms); // the cost itself: a busy machine only adds to it
     };
-    await median();
-    const without = await median();
+    await best();
+    const without = await best();
     await d.query(
       "WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM g WHERE i < 100000) INSERT INTO g9_rows (tid, pk, server_ver, subs) " +
         "SELECT 1, '00000000-0000-4000-8000-' || printf('%012x', i), -1, ?1 FROM g",
       [2 ** slot],
     );
     for (let i = 1; i <= 100_000; i++) d.server.rows.set(key(i), { version: 1, text: 'v', group: 'a' });
-    const withRows = await median();
+    const withRows = await best();
     // The fetch of the 500 is in it; the reads of the list alone:
     const started = performance.now();
     const groups = await d.store.readWaitingGroups();

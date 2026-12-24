@@ -46,6 +46,12 @@ export const COMMAND_MODE = '(SELECT applying FROM g9_ctx WHERE id = 1) = 2';
  */
 export const UNCONFIRMED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0';
 /** What makes a row wait for the server's copy, exactly as the partial index `g9_rows_waiting` says it (SQLite matches the terms). */
+/**
+ * Marks a row as waiting for the server's copy and keeps the version it had (`base_ver`, 1.6.0, ADR-0107): an edit made before the copy
+ * comes is pushed against it. `base_ver` means something only while `server_ver` is -1.
+ */
+export const MARK_WAITING = 'base_ver = CASE WHEN server_ver >= 0 THEN server_ver ELSE base_ver END, server_ver = -1';
+
 export const WAITING = 'server_ver = -1 AND dirty = 0 AND rejected = 0';
 /**
  * Rows waiting for the server's copy, fetched by key by the next run (ADR-0090, ADR-0102; .NET `SqliteSql.WaitingIndex`): by membership,
@@ -82,6 +88,7 @@ CREATE TABLE IF NOT EXISTS g9_rows (
     bkt INTEGER NULL,
     rh INTEGER NULL,
     rh_ver INTEGER NULL,
+    base_ver INTEGER NULL,
     PRIMARY KEY (tid, pk)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS g9_rows_dirty ON g9_rows (local_seq) WHERE dirty <> 0;
 CREATE INDEX IF NOT EXISTS g9_rows_feed ON g9_rows (tid, local_seq);

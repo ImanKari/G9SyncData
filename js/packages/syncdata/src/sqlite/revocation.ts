@@ -21,8 +21,8 @@ import {
 } from '../client/storeTypes.js';
 import { asLong, asNumber, asOptionalString, asString, G9StatementBatch, statementsOf, type G9Params, type G9SqliteConnection } from './connection.js';
 import type { G9SqlValue } from './driver.js';
-import { byTid, deserializeValues, getLocal, keyValue, nowMs, readLocalValues, serializeValues, type LocalTable, type StoreInternals } from './internals.js';
-import { quote, WAITING } from './sql.js';
+import { byTid, deserializeValues, findByServerName, getLocal, keyValue, nowMs, readLocalValues, serializeValues, type LocalTable, type StoreInternals } from './internals.js';
+import { MARK_WAITING, quote, WAITING } from './sql.js';
 
 export const REVOKED_REJECTION_CODE = 'G9S-REJ-REVOKED';
 const NEXT_SEQ = '(SELECT seq FROM g9_clock WHERE id = 1) + 1';
@@ -444,7 +444,7 @@ export async function revertRejected(store: StoreInternals, localTable: string |
           'DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; ' +
             'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> slot) & 1) = 1 ' +
             'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
-            'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk',
+            'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk',
           { $t: tid, $pk: pk, $needs: G9ESubscriptionState.NeedsReconcile },
         );
       }
@@ -474,6 +474,36 @@ export async function readRevertedRows(store: StoreInternals): Promise<{ subscri
     if (table) result.push({ subscriptionKey: asString(r[0]), table: table.model.serverName, key: asString(r[2]) });
   }
   return result;
+}
+
+/** Pending rows marked before 1.6.0, whose base is lost (ADR-0107), each through its first persistent subscription with a cursor. */
+export async function readBaselessRows(store: StoreInternals): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
+  store.ensureInitialized();
+  const rows = await store
+    .reader()
+    .query(
+      'SELECT (SELECT s.key FROM g9_subscriptions AS s WHERE ((r.subs >> s.slot) & 1) = 1 AND s.ephemeral = 0 AND s.cursor IS NOT NULL ORDER BY s.slot LIMIT 1), r.tid, r.pk ' +
+        'FROM g9_rows AS r WHERE r.dirty <> 0 AND r.rejected = 0 AND r.server_ver < 0 AND r.base_ver IS NULL ORDER BY r.local_seq',
+    );
+  const result: { subscriptionKey: string; table: string; key: string }[] = [];
+  for (const r of rows) {
+    const table = byTid(store, asNumber(r[1]));
+    if (table && r[0] !== null) result.push({ subscriptionKey: asString(r[0]), table: table.model.serverName, key: asString(r[2]) });
+  }
+  return result;
+}
+
+export async function learnBases(store: StoreInternals, serverName: string, versions: readonly { key: string; version: string }[]): Promise<void> {
+  store.ensureInitialized();
+  const table = findByServerName(store, serverName);
+  if (!table || versions.length === 0) return;
+  await store.writeLock.run(() =>
+    store.writer().exec(
+      "UPDATE g9_rows SET base_ver = (SELECT CAST(json_extract(v.value, '$[1]') AS INTEGER) FROM json_each($v) AS v WHERE json_extract(v.value, '$[0]') = g9_rows.pk) " +
+        "WHERE tid = $t AND server_ver < 0 AND base_ver IS NULL AND pk IN (SELECT json_extract(value, '$[0]') FROM json_each($v))",
+      { $t: table.tid, $v: JSON.stringify(versions.map((x) => [x.key, x.version])) },
+    ),
+  );
 }
 
 /**
@@ -550,7 +580,7 @@ export async function refetchRows(store: StoreInternals, localTable: string, key
             'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((g9_rows.subs >> p.slot) & 1) = 1))',
           { ...params, $needs: G9ESubscriptionState.NeedsReconcile },
         );
-        marked += await connection.exec('UPDATE g9_rows SET server_ver = -1 WHERE ' + where, params);
+        marked += await connection.exec('UPDATE g9_rows SET ' + MARK_WAITING + ' WHERE ' + where, params);
       }
       return marked;
     }),

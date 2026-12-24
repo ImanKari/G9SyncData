@@ -56,7 +56,7 @@ public sealed partial class G9CSqliteSyncStore
             // `+tid`: the unary plus keeps the tid list from driving the plan. Without it SQLite searches the primary key by
             // tid — every row of every uploadable table (486k on a farm device) — and sorts them, instead of walking the
             // partial g9_rows_dirty index, which holds only the pending rows and is already in local_seq order.
-            var sql = "SELECT tid, pk, dirty, dirty_mask, server_ver, local_seq, coalesce(hlc_ms, 0) FROM g9_rows WHERE dirty <> 0 AND rejected = 0 AND +tid IN (" +
+            var sql = "SELECT tid, pk, dirty, dirty_mask, " + SqliteSql.PushBase + ", local_seq, coalesce(hlc_ms, 0) FROM g9_rows WHERE dirty <> 0 AND rejected = 0 AND +tid IN (" +
                       string.Join(',', uploadable.Keys.Select(k => k.ToString(CultureInfo.InvariantCulture))) + ")" +
                       (inflightMax is null ? string.Empty : " AND local_seq <= $imax") + " ORDER BY local_seq LIMIT $max";
             var commands = ReadPendingCommands(connection, transaction, inflightBatch, Math.Max(1, maxRows));
@@ -69,6 +69,19 @@ public sealed partial class G9CSqliteSyncStore
                 {
                     rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6)));
                 }
+            }
+
+            var seen = new Dictionary<long, long>();
+            for (var i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Base >= 0) continue;
+                if (!seen.TryGetValue(rows[i].Tid, out var highest))
+                {
+                    highest = Math.Max(0, Convert.ToInt64(Scalar(connection, transaction, "SELECT max(server_ver) FROM g9_rows WHERE tid = $t", ("$t", rows[i].Tid)), CultureInfo.InvariantCulture));
+                    seen[rows[i].Tid] = highest;
+                }
+
+                rows[i] = rows[i] with { Base = highest };
             }
 
             if (rows.Count == 0 && commands.Count == 0)
@@ -99,7 +112,7 @@ public sealed partial class G9CSqliteSyncStore
             readBases.Parameters.Add("$t", SqliteType.Integer);
             readBases.Parameters.Add("$pk", SqliteType.Text);
             var pushedBases = new List<(long Tid, string Key, int Local)>();
-            var malformed = new List<(long Tid, string Key, string Column, string Problem)>();
+            var malformed = new List<(long Tid, string Key, string? Column, string Problem)>();
             try
             {
                 foreach (var row in rows)
@@ -128,8 +141,7 @@ public sealed partial class G9CSqliteSyncStore
                             break;
                         }
 
-                        section.Writer.BeginPushRow(row.Key, G9EPushRowOp.Delete, row.Seq, row.Base, 0, hlc);
-                        section.Writer.EndRow();
+                        if (!TryWritePushRow(section.Writer, row, G9EPushRowOp.Delete, 0, hlc, null, malformed)) continue;
                         section.Rows++;
                         (included, includedMaxSequence, budgetUsed) = (included + 1, row.Seq, budgetUsed + deleteBytes);
                         continue;
@@ -139,8 +151,7 @@ public sealed partial class G9CSqliteSyncStore
                     using var reader = section.Select.ExecuteReader();
                     if (!reader.Read())
                     {
-                        section.Writer.BeginPushRow(row.Key, G9EPushRowOp.Delete, row.Seq, row.Base, 0, hlc);
-                        section.Writer.EndRow();
+                        if (!TryWritePushRow(section.Writer, row, G9EPushRowOp.Delete, 0, hlc, null, malformed)) continue;
                         section.Rows++;
                         (included, includedMaxSequence, budgetUsed) = (included + 1, row.Seq, budgetUsed + RowOverhead + Encoding.UTF8.GetByteCount(row.Key));
                         continue;
@@ -177,9 +188,11 @@ public sealed partial class G9CSqliteSyncStore
                         if ((row.Mask & (1L << columns[j].Local)) != 0) pushMask |= 1L << j;
                     }
 
-                    section.Writer.BeginPushRow(row.Key, G9EPushRowOp.Upsert, row.Seq, row.Base, pushMask, hlc);
-                    for (var j = 0; j < columns.Count; j++) WriteLocalValue(section.Writer, reader, j, columns[j].Type);
-                    section.Writer.EndRow();
+                    var values = reader;
+                    if (!TryWritePushRow(section.Writer, row, G9EPushRowOp.Upsert, pushMask, hlc, () =>
+                        {
+                            for (var j = 0; j < columns.Count; j++) WriteLocalValue(section.Writer, values, j, columns[j].Type);
+                        }, malformed)) continue;
                     section.Rows++;
                     if (baseRow is not null)
                     {
@@ -210,7 +223,7 @@ public sealed partial class G9CSqliteSyncStore
                         "INSERT OR REPLACE INTO g9_rejections (tid, pk, code, message, sql_state, constraint_name, column_name, details, at_utc) " +
                         "VALUES ($t, $pk, $code, $message, NULL, NULL, $column, NULL, $at)",
                         ("$t", tid), ("$pk", key), ("$code", G9SyncErrorCodes.RejectMalformed),
-                        ("$message", $"The device holds a value in {column} that its type cannot carry: {problem}"), ("$column", column), ("$at", NowMs()));
+                        ("$message", column is null ? $"The device cannot write this row for an upload: {problem}" : $"The device holds a value in {column} that its type cannot carry: {problem}"), ("$column", column), ("$at", NowMs()));
                 }
 
                 var refusedHere = tooLarge.Count + malformed.Count;
@@ -409,6 +422,28 @@ public sealed partial class G9CSqliteSyncStore
         }
 
         return lost;
+    }
+
+    /// <summary>
+    ///     Writes one push row; what cannot be written is refused as ONE row. A throw here would fail every push of the device, for ever
+    ///     (LES-0088, LES-0115).
+    /// </summary>
+    private static bool TryWritePushRow(G9CRowBatchWriter writer, (long Tid, string Key, long Dirty, long Mask, long Base, long Seq, long Hlc) row, G9EPushRowOp op,
+        long mask, long hlc, Action? values, List<(long Tid, string Key, string? Column, string Problem)> refused)
+    {
+        try
+        {
+            writer.BeginPushRow(row.Key, op, row.Seq, row.Base, mask, hlc);
+            values?.Invoke();
+            writer.EndRow();
+            return true;
+        }
+        catch (Exception exception) when (exception is FormatException or ArgumentException or OverflowException or InvalidCastException or InvalidOperationException)
+        {
+            writer.DiscardRow();
+            refused.Add((row.Tid, row.Key, null, exception.Message));
+            return false;
+        }
     }
 
     /// <summary>
@@ -741,7 +776,8 @@ public sealed partial class G9CSqliteSyncStore
             context.Report.CommandsCompleted = completed;
 
             using (var accept = Command(connection, transaction,
-                       "UPDATE g9_rows SET server_ver = $v, " +
+                       // A row waiting for the server's copy (-1) goes on waiting: its other columns are still old. Only its base moves (ADR-0107).
+                       "UPDATE g9_rows SET base_ver = CASE WHEN server_ver < 0 THEN $v ELSE base_ver END, server_ver = CASE WHEN server_ver < 0 AND NOT (local_seq <= $m AND dirty = 2) THEN -1 ELSE $v END, " +
                        "dirty = CASE WHEN local_seq <= $m THEN 0 ELSE dirty END, " +
                        "dirty_mask = CASE WHEN local_seq <= $m THEN 0 ELSE dirty_mask END, " +
                        "deleted = CASE WHEN local_seq <= $m AND dirty = 2 THEN 1 ELSE deleted END, " +

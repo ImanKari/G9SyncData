@@ -681,7 +681,7 @@ public sealed partial class G9CSqliteSyncStore
                 "UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 " +
                 "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 " +
                 "AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); " +
-                "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk AND local_seq <= $m",
+                "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, " + SqliteSql.MarkWaiting + " WHERE tid = $t AND pk = $pk AND local_seq <= $m",
                 ("$t", table.Tid), ("$pk", reader.Key), ("$m", replay.MaxSequence), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             replay.Unread.Add((table.Tid, reader.Key));
             rows++;

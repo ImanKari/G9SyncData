@@ -17,6 +17,7 @@ import { awakeTimeout } from '../src/internal/abort.js';
 import { nodeSqliteDriver } from '../src/node/index.js';
 import { G9EPullPartKind, type G9DtPullPlan, type G9DtSyncChunk } from '../src/protocol/dtos.js';
 import { G9ERowBatchOp } from '../src/protocol/rowBatch/format.js';
+import { openRowBatch } from '../src/protocol/rowBatch/reader.js';
 import { G9RowBatchWriter } from '../src/protocol/rowBatch/writer.js';
 import { readHelloResult } from '../src/protocol/wire.js';
 import { G9ESyncHubProtocol, G9SignalRSyncTransport } from '../src/signalr/transport.js';
@@ -179,6 +180,32 @@ describe('a column the server newly serves (ADR-0103)', () => {
     });
     // The downloaded row sends what the old app knew; the device's own row sends every column.
     expect(await d.run('SELECT pk, dirty_mask FROM g9_rows WHERE dirty = 1 ORDER BY pk')).toEqual([[key(1), 1], [key(20), 3]]);
+  });
+});
+
+describe('a waiting row that was edited (ADR-0107)', () => {
+  it('a database that is stuck now is opened, its push is built, and a row that cannot be written is refused alone', async () => {
+    const d = await device();
+    const a = await d.subscribe('notes', 'a');
+    await pull(d, { [a]: null }, [{ sub: a, op: G9ERowBatchOp.Upsert, names: ['Text'], rows: [[key(1), 4, 'a1'], [key(2), 9, 'a2'], [key(3), 6, 'a3']] }]);
+    // As 1.5.32-1.6.0-rc.3 left it: no base_ver column, a marked row edited, another marked row deleted.
+    await d.run('ALTER TABLE g9_rows DROP COLUMN base_ver');
+    await d.run('UPDATE g9_rows SET server_ver = -1 WHERE pk IN (?1, ?2)', [key(1), key(3)]);
+    await d.run("UPDATE Note SET Text = 'mine' WHERE Id = ?1", [key(1)]);
+    await d.run("INSERT INTO Note (Id, Text) VALUES ('no guid', 'x')");
+    await d.run('DELETE FROM Note WHERE Id = ?1', [key(3)]);
+    await d.update(['Text']);
+
+    expect((await d.state.store.readBaselessRows()).map((r) => r.key)).toEqual([key(1), key(3)]);
+    await d.state.store.learnBases('farm.Note', [{ key: key(1), version: '9007199254740993' }]);
+    expect((await d.state.store.readBaselessRows()).map((r) => r.key)).toEqual([key(3)]);
+    const batch = await d.state.store.buildPushBatch(hello(['Text']).tables, 100, 1_000_000);
+    expect([batch?.rowCount, batch?.rejectedLocally]).toEqual([2, 1]);
+    const reader = await openRowBatch(batch!.frames[0]!);
+    const sent: [string, string][] = [];
+    while (reader.nextSection()) while (reader.readRow()) sent.push([reader.key, reader.baseVersion.toString()]);
+    expect(sent).toEqual([[key(1), '9007199254740992'], [key(3), '9']]); // learnt (as a number), and the highest version seen
+    expect((await d.state.store.getRejections()).map((r) => r.key)).toEqual(['no guid']);
   });
 });
 

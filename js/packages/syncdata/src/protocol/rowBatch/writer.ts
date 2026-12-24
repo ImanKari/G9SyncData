@@ -50,6 +50,7 @@ export class G9RowBatchWriter {
   private _rowHasValues = false;
   private _column = 0;
   private _bitmapPosition = 0;
+  private _rowPosition = 0;
 
   constructor(initialCapacity: number = 64 * 1024) {
     this._buffer = new Uint8Array(Math.max(initialCapacity, 256));
@@ -167,6 +168,14 @@ export class G9RowBatchWriter {
       throw new Error(`Row ended after ${this._column} of ${this._types.length} column values.`);
     }
     this._completeRow();
+  }
+
+  /** Drops the row that is open, as if it had not been started: after a value in it could not be written, the others still go. */
+  discardRow(): void {
+    if (!this._inRow) return;
+    this._length = this._rowPosition;
+    this._inRow = false;
+    this._rowHasValues = false;
   }
 
   // ---------------------------------------------------------------- values
@@ -324,6 +333,7 @@ export class G9RowBatchWriter {
     if (this._inRow) throw new Error('EndRow must be called before starting another row.');
     if (this._op !== allowed1 && this._op !== allowed2) throw new Error(`This row kind is not valid in a section of op ${this._op}.`);
     this._inRow = true;
+    this._rowPosition = this._length;
     this._rowHasValues = false;
     this._column = 0;
   }

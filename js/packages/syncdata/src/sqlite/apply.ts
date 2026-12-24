@@ -19,7 +19,7 @@ import { asNumber, asString, G9StatementBatch, statementsOf, type G9SqliteConnec
 import type { G9DriverStatement, G9SqlResult, G9SqlValue } from './driver.js';
 import { findByServerName, keyValue, meta, nowMs, persistedJson, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
 import { disposeReleasedRow, disposeReleasedRows, REVOKED_REJECTION_CODE } from './revocation.js';
-import { bit, EPHEMERAL_SLOT, quote, TRIGGER_KINDS } from './sql.js';
+import { bit, EPHEMERAL_SLOT, MARK_WAITING, quote, TRIGGER_KINDS } from './sql.js';
 import { frameValueToSql } from './values.js';
 import { settleBackfills } from './backfill.js';
 import { markMaintenanceDue } from './maintenance.js';
@@ -410,7 +410,7 @@ async function refetchReplayedRows(store: StoreInternals, context: ApplyContext,
       'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 ' +
         'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 ' +
         'AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
-        'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, server_ver = -1 WHERE tid = $t AND pk = $pk AND local_seq <= $m',
+        'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk AND local_seq <= $m',
       { $t: table.tid, $pk: reader.key, $m: replay.maxSequence, $needs: G9ESubscriptionState.NeedsReconcile },
     );
     replay.unread.add(`${table.tid}:${reader.key}`);

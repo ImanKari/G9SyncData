@@ -93,6 +93,27 @@ describe.skipIf(skip !== null)('new data before checking (ADR-0102), against the
         expect(Number((await one('SELECT count(*) FROM Pot'))[0])).toBe(pots - 1);
         // The device is what the server holds: a forced comparison finds nothing.
         expect((await engine.sync({ push: false, forceReconcile: true })).changes.total).toBe(0);
+
+        // ---- edited while it waits (ADR-0107): -1 went into the push and every run failed. The second round has no base (an older mark).
+        for (const legacy of [false, true]) {
+          const ids = (await psql(server, `SELECT "Id" FROM farm."Pot" WHERE "SiteId" = '${north}' ORDER BY "Id" LIMIT 3`)).trim().split(/\r?\n/) as [string, string, string];
+          expect(await engine.refetchRows('Pot', ids)).toBe(3);
+          if (legacy) await driver.run(session, [{ sql: 'UPDATE g9_rows SET base_ver = NULL', params: [] }]);
+          await psql(server, `UPDATE farm."Pot" SET "Note" = 'office ${legacy}' WHERE "Id" = '${ids[0]}'`);
+          await driver.run(session, [
+            { sql: 'UPDATE Pot SET Status = Status + 1 WHERE Id = ?1', params: [ids[0]] },
+            { sql: 'DELETE FROM Pot WHERE Id = ?1', params: [ids[1]] },
+            { sql: "INSERT INTO Pot (Id, SiteId, Code, Status) SELECT ?1, SiteId, 'BAD', 0 FROM Pot WHERE Id = ?2", params: ['not-a-guid-' + legacy, ids[2]] },
+          ]);
+          const status = (await one('SELECT Status FROM Pot WHERE Id = ?1', [ids[0]]))[0];
+          const edited = await engine.sync();
+          expect(edited.error?.message ?? null).toBeNull();
+          expect([edited.accepted, edited.rejected], JSON.stringify([await store.getRejections(), edited.conflicts])).toEqual([2, 1]); // the unwritable row alone
+          expect((await psql(server, `SELECT "Status", "Note" FROM farm."Pot" WHERE "Id" = '${ids[0]}'`)).trim()).toBe(`${status}|office ${legacy}`);
+          expect((await psql(server, `SELECT count(*) FROM farm."Pot" WHERE "Id" = '${ids[1]}'`)).trim()).toBe('0');
+          expect(await one('SELECT Status, Note FROM Pot WHERE Id = ?1', [ids[0]])).toEqual([status, `office ${legacy}`]);
+          expect(await waiting()).toBe(0);
+        }
       });
     } finally {
       await driver.close(session);

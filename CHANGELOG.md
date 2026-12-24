@@ -2,6 +2,19 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0-rc.4
+
+- **A row marked for a second fetch and then edited no longer stops every sync of the device** (ADR-0107, both clients; since 1.5.32).
+  `refetchRows` and `revertRejected` erased the version the edit is based on, and writing the mark (-1) into the push threw, so every later
+  run failed. The version is kept beside the mark (`g9_rows.base_ver`): the edit or delete goes up against it, conflicts are found per
+  column as always, and the row goes on waiting for the server's copy of its other columns.
+- **A device that is stuck now recovers by itself.** Its marks kept no version: the TypeScript client asks the server for those rows' versions
+  before it pushes, so only the columns the user changed go up; the .NET client uses the highest version the device has seen of the table.
+- **One row that cannot be written into a push is refused alone** (`G9S-REJ-MALFORMED`), whatever the reason; a key that is not of its type
+  threw and stopped the others.
+- A comparison that runs after the pull publishes its progress (`@g9tm/syncdata`): `Reconciling` may follow `Applying`; `overall` never
+  goes back.
+
 ## 1.6.0-rc.3
 
 Server only (PostgreSQL); the client packages change nothing but the version.

@@ -810,6 +810,13 @@ export interface G9SyncClientStore {
    */
   readRevertedRows?(signal?: AbortSignal): Promise<{ subscriptionKey: string; table: string; key: string }[]>;
   /**
+   * Pending rows marked for the server's copy by a version before 1.6.0, which kept no base (ADR-0107), each with a persistent
+   * subscription that holds it. The engine asks the server for their versions before it pushes. Optional, with {@link learnBases}.
+   */
+  readBaselessRows?(signal?: AbortSignal): Promise<{ subscriptionKey: string; table: string; key: string }[]>;
+  /** Records the version the server holds now as the base of these rows; their pending changes stay. */
+  learnBases?(table: string, versions: readonly { key: string; version: string }[], signal?: AbortSignal): Promise<void>;
+  /**
    * The waiting rows' distinct memberships with their persistent holders in slot order (1.6.0, ADR-0102); its cost does not grow with
    * the rows. Optional, with {@link readWaitingRows}: without them nothing is fetched by key.
    */

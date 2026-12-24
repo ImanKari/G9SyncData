@@ -42,6 +42,7 @@ internal static class SqliteSql
             bkt INTEGER NULL,
             rh INTEGER NULL,
             rh_ver INTEGER NULL,
+            base_ver INTEGER NULL,
             PRIMARY KEY (tid, pk)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS g9_rows_dirty ON g9_rows (local_seq) WHERE dirty <> 0;
         CREATE INDEX IF NOT EXISTS g9_rows_feed ON g9_rows (tid, local_seq);
@@ -115,6 +116,18 @@ internal static class SqliteSql
     /// </summary>
     public const string WaitingIndex = "DROP INDEX IF EXISTS g9_rows_reverted; " +
                                        "CREATE INDEX IF NOT EXISTS g9_rows_waiting ON g9_rows (subs) WHERE server_ver = -1 AND dirty = 0 AND rejected = 0";
+
+    /// <summary>
+    ///     Marks a row as waiting for the server's copy and keeps the version it had (<c>base_ver</c>, ADR-0107): an edit made before the
+    ///     copy comes is pushed against it. <c>base_ver</c> means something only while <c>server_ver</c> is -1.
+    /// </summary>
+    public const string MarkWaiting = "base_ver = CASE WHEN server_ver >= 0 THEN server_ver ELSE base_ver END, server_ver = -1";
+
+    /// <summary>
+    ///     The version an edit is pushed against. A row marked before 1.6.0 lost it (-1 here) and gets the highest version the device has seen
+    ///     of the table: what the server changed after the device's last pull still conflicts, what it changed before does not.
+    /// </summary>
+    public const string PushBase = "CASE WHEN server_ver >= 0 THEN server_ver ELSE coalesce(base_ver, -1) END";
 
     /// <summary>Command mode (ADR-0025): local effects of a command being recorded.</summary>
     public const string CommandMode = "(SELECT applying FROM g9_ctx WHERE id = 1) = 2";
