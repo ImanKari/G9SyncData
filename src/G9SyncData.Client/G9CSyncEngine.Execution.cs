@@ -63,7 +63,8 @@ public sealed partial class G9CSyncEngine
 
             // ---------------------------------------------------------------- 1. connect + hello
             tracker.Enter(G9ESyncPhase.Connecting);
-            await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            // The first connect has the retries of every later one (ADR-0105).
+            await WithRetryAsync<bool>(null, ct).ConfigureAwait(false);
             await _store.CollectExpiredEphemeralAsync(DateTime.UtcNow, ct).ConfigureAwait(false);
             var subscriptions = await _store.GetSubscriptionsAsync(ct).ConfigureAwait(false);
             var helloMidpoint = DateTime.UtcNow;
@@ -301,7 +302,7 @@ public sealed partial class G9CSyncEngine
                         }
                         else
                         {
-                            var backfills = await _store.GetPendingBackfillsAsync(ct).ConfigureAwait(false);
+                            var backfills = await _store.GetPendingBackfillsAsync(plannable.Select(s => s.Key).ToList(), ct).ConfigureAwait(false);
                             var files = allowFiles ? _store.DescribeSnapshotFiles(negotiated) : null;
                             plan = await WithRetryAsync(token => _transport.PlanPullAsync(new G9DtPullRequest
                             {
@@ -821,13 +822,15 @@ public sealed partial class G9CSyncEngine
         }
     }
 
-    private async Task<T> WithRetryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
+    /// <summary>Runs a call with the engine's retries; a null <paramref name="operation" /> only connects.</summary>
+    private async Task<T> WithRetryAsync<T>(Func<CancellationToken, Task<T>>? operation, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
                 await EnsureConnectedAsync(ct).ConfigureAwait(false);
+                if (operation is null) return default!;
                 var link = _link;
                 link?.LinkWait();
                 try

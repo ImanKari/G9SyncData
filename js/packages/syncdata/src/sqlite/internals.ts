@@ -51,6 +51,8 @@ export interface StoreInternals {
   byServerId: Map<number, LocalTable>;
   /** The persisted subscription definitions, parsed once per text. */
   readonly definitions: ParsedOnce<G9DtSubscriptionDefinition[]>;
+  /** Whether a large apply left housekeeping to do (maintenance.ts); null = not read from the database yet. */
+  maintenanceDue: boolean | null;
   log(level: G9SyncLogLevel, eventId: number, message: string, error?: unknown): void;
 }
 

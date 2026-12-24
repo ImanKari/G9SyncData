@@ -21,6 +21,8 @@ import { findByServerName, keyValue, meta, nowMs, persistedJson, readSubscriptio
 import { disposeReleasedRow, disposeReleasedRows, REVOKED_REJECTION_CODE } from './revocation.js';
 import { bit, EPHEMERAL_SLOT, quote, TRIGGER_KINDS } from './sql.js';
 import { frameValueToSql } from './values.js';
+import { settleBackfills } from './backfill.js';
+import { markMaintenanceDue } from './maintenance.js';
 import {
   applySnapshotFile,
   attachedSchema,
@@ -505,17 +507,37 @@ async function applyBackfill(store: StoreInternals, context: ApplyContext, reade
     if (local >= 0) targets.push({ name, index: i, local });
   });
   if (targets.length === 0) return;
-  const sql = `UPDATE ${table.quoted} SET ${targets.map((t, i) => quote(t.name) + ' = ?' + (i + 1)).join(', ')} WHERE ${table.keyQuoted} = ?${targets.length + 1}`;
+  const localName = table.model.localName;
+  const n = targets.length;
+  const sql =
+    `UPDATE ${table.quoted} SET ${targets.map((t, i) => quote(t.name) + ' = ?' + (i + 1)).join(', ')} WHERE ${table.keyQuoted} = ?${n + 1} ` +
+    `AND (${targets.map((t, i) => quote(t.name) + ' IS NOT ?' + (i + 1)).join(' OR ')})`;
+  // A row with a change the server has not seen gets the value too, column by column, unless the user edited that very column or the row
+  // already holds a newer version with a value. Its pending change stays as it is: capture is off and no metadata moves.
+  const guarded = targets.map((t) => {
+    const column = quote(t.name);
+    const untouched = t.local < 63 ? `(r.dirty = 0 OR ((r.dirty_mask >> ${t.local}) & 1) = 0)` : 'r.dirty = 0';
+    return (
+      `UPDATE ${table.quoted} SET ${column} = ?1 WHERE ${table.keyQuoted} = ?2 AND ${column} IS NOT ?1 AND EXISTS (SELECT 1 FROM g9_rows AS r ` +
+      `WHERE r.tid = ?3 AND r.pk = ?4 AND r.deleted = 0 AND r.dirty <> 2 AND ${untouched} AND (r.server_ver <= ?5 OR ${table.quoted}.${column} IS NULL))`
+    );
+  });
   while (reader.readRow()) {
     const key = reader.key;
-    if (context.isDirty(table.tid, key)) {
-      context.report.skippedDirty++;
-      continue;
-    }
-    const params: G9SqlValue[] = targets.map((t) => frameValueToSql(reader, t.index, (table.model.columns[t.local] as { type: number }).type, store.options));
-    params.push(keyValue(table, key));
-    if (context.batch.addStatements([{ sql, params }])) await context.flush();
+    const values: G9SqlValue[] = targets.map((t) => frameValueToSql(reader, t.index, (table.model.columns[t.local] as { type: number }).type, store.options));
+    const id = keyValue(table, key);
+    const version = reader.versionLong.toSqlValue();
+    const statements = context.isDirty(table.tid, key)
+      ? guarded.map((text, i) => ({ sql: text, params: [values[i] as G9SqlValue, id, table.tid, key, version] }))
+      : [{ sql, params: [...values, id] }];
+    // Named in changedKeys, so a screen that shows the row reads it again; the version and the local sequence stay.
+    const full = context.batch.addStatements(statements, (results) => {
+      if (!results.some((r) => (r.changes ?? 0) > 0)) return;
+      context.report.upserts++;
+      context.addChanged(localName, key);
+    });
     context.tick();
+    if (full) await context.flush();
   }
 }
 
@@ -706,6 +728,7 @@ export async function applyStagedPull(
       let index = 0;
       const started = Date.now();
       let sliceBudget = sliceRows;
+      let due = false;
 
       // do/while: a pull with no payload chunks still writes its cursors and clears its stage, exactly once.
       do {
@@ -777,14 +800,9 @@ export async function applyStagedPull(
                 await connection.exec(update, params);
               }
             }
-            for (const backfill of staged.backfills) {
-              const table = store.byServerId.get(backfill.tableId);
-              if (!table) continue;
-              const synced = table.syncedColumns.slice();
-              for (const column of backfill.columns) if (!synced.some((s) => s.toLowerCase() === column.toLowerCase())) synced.push(column);
-              await connection.exec('UPDATE g9_tables SET synced_columns = $c WHERE tid = $t', { $c: persistedJson(synced), $t: table.tid });
-              syncedUpdates.push({ table, synced });
-            }
+            await context.flush();
+            for (const update of await settleBackfills(store, connection, staged)) syncedUpdates.push(update);
+            if (await markMaintenanceDue(store, connection, appliedTotal + context.rows)) due = true;
           }
 
           await endApply(context);
@@ -811,7 +829,7 @@ export async function applyStagedPull(
 
       total.diagnostics.elapsedMs = Date.now() - started;
       if (total.diagnostics.transactions > 0 && appliedTotal > 0) store.log('information', 20112, `G9SyncData applied ${appliedTotal} row(s): ${total.diagnostics.toString()}`);
-      await maintainAfterApply(store, connection, appliedTotal);
+      if (due) store.maintenanceDue = true;
       return total;
       } finally {
         await detach();
@@ -830,26 +848,6 @@ function cancellation(): Error {
 
 async function stagedRowCount(connection: G9SqliteConnection, runId: string, slice: number[]): Promise<number> {
   return asNumber(await connection.scalar('SELECT coalesce(sum(row_count), 0) FROM g9_stage WHERE run_id = $r AND seq IN (' + slice.join(',') + ')', { $r: runId }));
-}
-
-/** Best-effort housekeeping after a large apply (`MaintainAfterApply`): planner statistics and one WAL checkpoint attempt. */
-async function maintainAfterApply(store: StoreInternals, connection: G9SqliteConnection, appliedRows: number): Promise<void> {
-  if (store.options.maintenanceAfterRows <= 0 || appliedRows < store.options.maintenanceAfterRows) return;
-  try {
-    await connection.exec('PRAGMA analysis_limit = 1000; PRAGMA optimize;');
-    if (asString(await connection.scalar('PRAGMA journal_mode')).toLowerCase() !== 'wal') return;
-    await connection.exec('PRAGMA busy_timeout = 250');
-    try {
-      const rows = await connection.query('PRAGMA wal_checkpoint(TRUNCATE)');
-      if (rows[0] && asNumber(rows[0][0]) !== 0) {
-        store.log('debug', 20113, `The WAL checkpoint after applying ${appliedRows} row(s) was blocked by a reader; the next one retries`);
-      }
-    } finally {
-      await connection.exec('PRAGMA busy_timeout = ' + store.options.busyTimeoutMs);
-    }
-  } catch (error) {
-    store.log('warning', 20114, `Maintenance after an apply failed and was skipped: ${error instanceof Error ? error.message : String(error)}`);
-  }
 }
 
 /** `ApplyReconcileAsync`. */

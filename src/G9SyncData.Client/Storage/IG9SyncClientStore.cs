@@ -29,6 +29,13 @@ public interface IG9SyncClientStore : IAsyncDisposable
 
     Task<IReadOnlyList<G9DtBackfillRequest>> GetPendingBackfillsAsync(CancellationToken cancellationToken);
 
+    /// <summary>
+    ///     Of the pending backfills, what a pull of these subscriptions can fill (ADR-0103): the server answers for the subscriptions of the
+    ///     run alone. A store that does not track it asks for all, as before.
+    /// </summary>
+    Task<IReadOnlyList<G9DtBackfillRequest>> GetPendingBackfillsAsync(IReadOnlyCollection<string> subscriptions, CancellationToken cancellationToken) =>
+        GetPendingBackfillsAsync(cancellationToken);
+
     // ------------------------------------------------ subscriptions
 
     Task<IReadOnlyList<G9CSyncSubscriptionRecord>> GetSubscriptionsAsync(CancellationToken cancellationToken);
@@ -418,7 +425,7 @@ public sealed class G9CStagedPull
     public required G9DtPullPlan Plan { get; init; }
     public required DateTime CreatedUtc { get; init; }
 
-    /// <summary>The backfills requested with the plan: they give backfill sections their column order and are marked synced on apply.</summary>
+    /// <summary>The backfills requested with the plan: they give backfill sections their column order; the plan's parts say which subscriptions they cover.</summary>
     public IReadOnlyList<G9DtBackfillRequest> Backfills { get; init; } = [];
 
     /// <summary>

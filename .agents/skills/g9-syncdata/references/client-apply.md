@@ -16,7 +16,7 @@ Every apply is one write transaction with `applying = 1`:
 - Tombstones delete the row and clear its membership.
 - Move-outs clear the subscription's bit; with policy `Delete` the row is deleted only when no subscription holds it and
   it is not dirty.
-- Staged pulls apply every chunk, store cursors and mark backfilled columns synced in the same transaction.
+- Staged pulls apply every chunk, store cursors and record which subscriptions a backfill covered in the same transaction (ADR-0103).
 - The local clock advances once per applied row, so the change feed sees downloads too.
 - `ReadChangeFeedAsync(table, after, limit, G9CChangeFeedKeyFilter)` narrows the feed to the keys a query of the app's own
   tables selects (`pk IN (<KeySql>)`) plus every deletion, so a projection of one site never reads another site's entries: an
@@ -61,9 +61,10 @@ row-metadata statement per table are cached in the `ApplyContext`; the dirty-row
 ## Schema evolution
 
 - New model columns: `ALTER TABLE … ADD COLUMN` (NOT NULL columns get a type default).
-- Model hash change: triggers are recreated and pending dirty masks widened to all columns (bit positions may have moved).
-- A column the server newly negotiates for a table that already has rows is **backfilled**: requested with the next pull
-  plan, then added to `synced_columns`.
+- Model hash change: triggers are recreated and pending dirty masks widened to all columns (bit positions may have moved),
+  except a column added just then in a row the server sent (`subs <> 0`): it is empty only because its value has not come (ADR-0103).
+- A column the server newly negotiates for a table that already has rows is **backfilled**: requested by the pulls whose
+  subscriptions still lack it, and added to `synced_columns` when every subscription holding the table was covered (ADR-0103).
 - Tables that exist before capture is installed have their rows **adopted** automatically (metadata only).
 
 ## Storage mapping

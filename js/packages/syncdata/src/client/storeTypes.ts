@@ -693,7 +693,16 @@ export interface G9SyncClientStore {
    * trip (LES-0075); the offset is then exact up to the asymmetry of the two legs. Omitted: the time of this call.
    */
   saveHello(hello: G9DtHelloResult, signal?: AbortSignal, localMidpointMs?: number): Promise<void>;
-  getPendingBackfills(signal?: AbortSignal): Promise<G9DtBackfillRequest[]>;
+  /**
+   * Columns the server newly serves whose values the device's rows still lack. With `subscriptions` (1.6.0, ADR-0103): only what a pull
+   * of these can fill - the server answers for the subscriptions of the run alone.
+   */
+  getPendingBackfills(signal?: AbortSignal, subscriptions?: readonly string[]): Promise<G9DtBackfillRequest[]>;
+  /**
+   * Housekeeping a large apply left (planner statistics, at most once a day, and a WAL checkpoint), called by the engine after a run is
+   * reported (1.6.0, ADR-0104). In short steps; `stop` is asked before each. Never throws; false = stopped with work left.
+   */
+  maintain?(stop?: () => boolean): Promise<boolean>;
 
   getSubscriptions(signal?: AbortSignal): Promise<G9SyncSubscriptionRecord[]>;
   ensureSubscription(

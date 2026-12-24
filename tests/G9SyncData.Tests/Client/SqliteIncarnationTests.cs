@@ -34,6 +34,32 @@ public sealed class SqliteIncarnationTests : IDisposable
     }
 
     [Fact]
+    public async Task A_change_left_unsent_by_the_old_app_does_not_send_a_column_the_new_app_adds()
+    {
+        var database = Path.Combine(_directory, "updated.db");
+        await using (var old = new G9CSqliteSyncStore(new G9CSqliteSyncStoreOptions { DatabasePath = database })) await old.InitializeAsync(Model, CancellationToken.None);
+        await using (var connection = new AppConnection("Data Source=" + database))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            // One row the server sent (held by a subscription), one of the device's own.
+            command.CommandText = "INSERT INTO Pot (Id, Code) VALUES ('a', '1'), ('b', '2'); UPDATE g9_rows SET subs = 1, server_ver = 5 WHERE pk = 'a'";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var next = new G9CSyncClientModelBuilder()
+            .Table("farm.Pot", "Pot", t => t.Key("Id").Column("Code", G9ESyncColumnType.String, nullable: false).Column("Note", G9ESyncColumnType.String)).Build();
+        await using var store = new G9CSqliteSyncStore(new G9CSqliteSyncStoreOptions { DatabasePath = database });
+        await store.InitializeAsync(next, CancellationToken.None);
+
+        await using var check = new AppConnection("Data Source=" + database);
+        await check.OpenAsync();
+        await using var masks = check.CreateCommand();
+        masks.CommandText = "SELECT group_concat(dirty_mask) FROM (SELECT dirty_mask FROM g9_rows ORDER BY pk)";
+        Assert.Equal("1,3", await masks.ExecuteScalarAsync());
+    }
+
+    [Fact]
     public async Task The_same_installation_keeps_its_identity_across_restarts()
     {
         var (database, marker) = Paths("device");

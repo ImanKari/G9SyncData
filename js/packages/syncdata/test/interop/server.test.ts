@@ -124,7 +124,8 @@ function compareDatabases(dotnetPath: string, typescriptPath: string): void {
     same('g9_tables', 'SELECT tid, local_name, server_name, model_hash, server_table_id, synced_columns FROM g9_tables ORDER BY tid');
     same('g9_subscriptions', 'SELECT key, name, params, slot, ephemeral, ttl_seconds, definition_hash, auth_hash, state, error_code, move_out_policy, cursor IS NOT NULL FROM g9_subscriptions ORDER BY key');
     same('g9_stage', 'SELECT count(*) FROM g9_stage');
-    same('g9_meta keys', "SELECT key FROM g9_meta WHERE key NOT IN ('last_hello_utc', 'server_offset_ms') ORDER BY key");
+    // The TypeScript store keeps its housekeeping marks here (ADR-0104); the .NET store does that work inside the apply.
+    same('g9_meta keys', "SELECT key FROM g9_meta WHERE key NOT IN ('last_hello_utc', 'server_offset_ms', 'maintenance_due', 'optimized_utc') ORDER BY key");
     same('epoch', "SELECT value FROM g9_meta WHERE key IN ('epoch', 'next_batch_id') ORDER BY key");
     // The schema: every table, index and trigger, statement for statement.
     // (Line endings aside: a .NET build from a Windows checkout embeds CRLF in its trigger text; SQLite ignores it.)

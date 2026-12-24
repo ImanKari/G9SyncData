@@ -129,6 +129,7 @@ decoding itself, including that an unconfirmed batch is redelivered (LES-0015).
 
 Two tests fail in WAL mode on every run and are not yours (1.5.46 too): `RefetchRowsTests.A_column_…` (a push conflict) and
 `EpochAndRestoreTests.A_copy_whose_xid_counter_…` (no capture within 30 s). `CursorBatchTests` may fail once beside others: rerun it alone.
+On Windows `snapshotFiles.test.ts` (Lynx) may find `E.SQLITE.tmp` right after a delete, also on a released version: no code of ours makes it; rerun.
 
 **After every run, `select count(*) from pg_replication_slots` must be 0.** The harness drops each slot before its database;
 a leaked slot retains WAL on the machine indefinitely.

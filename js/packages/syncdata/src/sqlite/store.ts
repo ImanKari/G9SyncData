@@ -5,6 +5,8 @@ import { G9EMoveOutPolicy, G9ESyncDirection } from '../abstractions/enums.js';
 import { G9SyncErrorCodes, G9SyncException } from '../abstractions/errors.js';
 import { guidToN, newGuid } from '../abstractions/guid.js';
 import { G9Long } from '../abstractions/long.js';
+import { backfillsFor } from './backfill.js';
+import { maintain } from './maintenance.js';
 import { G9SyncParameters } from '../abstractions/parameters.js';
 import type { G9SyncClientModel, G9SyncClientTable } from '../client/model.js';
 import type { G9SyncLogger, G9SyncLogLevel } from '../client/runs.js';
@@ -105,6 +107,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
   replicaIdentityWasReplaced = false;
 
   readonly definitions = new ParsedOnce(readPersistedDefinitions);
+  maintenanceDue: boolean | null = null;
   private readonly _tables = new ParsedOnce(readPersistedTables);
   /** Each table's columns still to backfill, kept while its negotiated table and synced columns are the same objects. */
   private readonly _missing = new WeakMap<LocalTable, { negotiated: G9DtNegotiatedTable; synced: string[]; columns: string[] }>();
@@ -280,13 +283,15 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         batch.add("INSERT INTO g9_tables (tid, local_name, server_name, model_hash) VALUES ($t, $n, $s, '')", { $t: tid, $n: table.localName, $s: table.serverName });
       }
 
+      const addedColumns: number[] = [];
       const exists = existingTables.has(table.localName.toLowerCase());
       if (!exists) {
         batch.add(createTable(table, this.options));
       } else {
         const existing = columnsByTable.get(table.localName.toLowerCase()) ?? new Set<string>();
-        for (const column of table.columns) {
+        for (const [index, column] of table.columns.entries()) {
           if (existing.has(column.name.toLowerCase())) continue;
+          addedColumns.push(index);
           batch.add('ALTER TABLE ' + quote(table.localName) + ' ADD COLUMN ' + columnDefinition(column, this.options));
           this.log('information', 20102, `Added column ${table.localName}.${column.name} from the client model`);
         }
@@ -307,7 +312,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         batch.add(createCommandTriggers(table, tid));
         if (existingHash !== null && existingHash.length > 0 && existingHash !== hash) {
           // Column order may have changed: pending rows upload every column rather than trusting old mask bits.
-          batch.add('UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1', { $m: allColumnsMask(table.columns.length), $t: tid });
+          const all = allColumnsMask(table.columns.length);
+          batch.add('UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1', { $m: all, $t: tid });
+          // Not the columns added just now, in a row that came from the server: they are empty because this device never held them, and
+          // the push goes before the backfill - the server's value would be overwritten with nothing (1.6.0, ADR-0103).
+          if (addedColumns.length > 0 && table.columns.length < 63) {
+            const known = addedColumns.reduce((mask, i) => mask.and(G9Long.ONE.shiftLeft(i).not()), all);
+            batch.add('UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1 AND subs <> 0', { $m: known, $t: tid });
+          }
         }
         batch.add('UPDATE g9_tables SET model_hash = $h WHERE tid = $t', { $h: hash, $t: tid });
       }
@@ -490,7 +502,7 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     });
   }
 
-  async getPendingBackfills(): Promise<G9DtBackfillRequest[]> {
+  async getPendingBackfills(_signal?: AbortSignal, subscriptions?: readonly string[]): Promise<G9DtBackfillRequest[]> {
     this.ensureInitialized();
     const backfills: G9DtBackfillRequest[] = [];
     this.byLocal.forEach((table) => {
@@ -502,7 +514,12 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
       }
       if (missing.columns.length > 0) backfills.push({ tableId: table.negotiated.tableId, columns: missing.columns.slice() });
     });
-    return backfills;
+    return subscriptions ? backfillsFor(this, this.reader(), backfills, subscriptions) : backfills;
+  }
+
+  async maintain(stop?: () => boolean): Promise<boolean> {
+    this.ensureInitialized();
+    return maintain(this, stop ?? (() => false));
   }
 
   // ================================================================ subscriptions

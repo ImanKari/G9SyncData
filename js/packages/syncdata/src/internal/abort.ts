@@ -134,6 +134,28 @@ export function delay(ms: number, signal?: AbortSignal | null): Promise<void> {
   });
 }
 
+/**
+ * Calls `expired` after `ms` of time the process was AWAKE; returns the function that stops it. A phone that sleeps fires a timer late:
+ * each step counts at most twice its own length, so an hour asleep costs a second, not the limit. 0 or less = never.
+ */
+export function awakeTimeout(ms: number, expired: () => void): () => void {
+  if (!(ms > 0)) return noop;
+  const step = Math.max(1, Math.min(1000, ms / 4));
+  let left = ms;
+  let timer: ReturnType<typeof setTimeout>;
+  const next = (): void => {
+    const wait = Math.min(step, left);
+    const from = Date.now();
+    timer = setTimeout(() => {
+      left -= Math.min(Math.max(Date.now() - from, wait), 2 * step);
+      if (left <= 0) expired();
+      else next();
+    }, wait);
+  };
+  next();
+  return () => clearTimeout(timer);
+}
+
 /** Lets the event loop run (Lynx: keeps the background thread responsive during long applies). */
 export function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));

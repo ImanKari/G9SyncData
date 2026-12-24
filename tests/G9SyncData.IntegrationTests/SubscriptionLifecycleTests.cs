@@ -173,8 +173,46 @@ public sealed class SubscriptionLifecycleTests(ITestOutputHelper output)
 
         Assert.Equal(0L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Note IS NULL"));
         Assert.Equal("note-P00001", await client.ScalarAsync("SELECT Note FROM Pot WHERE Code = 'P00001'"));
-        Assert.Equal(0L, result.Changes.Upserts);
+        Assert.Equal(5, result.Changes.ChangedKeys["Pot"].Count); // an open screen is told (ADR-0103)
         Assert.Equal(0, (await client.Engine.GetPendingSummaryAsync()).TotalRows);
+    }
+
+    [PostgresFact]
+    public async Task A_newly_served_column_is_filled_for_every_subscription_whatever_the_first_run_selects()
+    {
+        await using var harness = await SyncHarness.CreateAsync(output, model: m => ConfigureServer(m, new ServerModelOptions(IncludePotNote: false)));
+        var north = Guid.NewGuid();
+        var south = Guid.NewGuid();
+        await harness.InsertSiteAsync(north, "North");
+        await harness.InsertSiteAsync(south, "South");
+        await harness.InsertPotsAsync(north, 5);
+        await harness.InsertPotsAsync(south, 3);
+        await harness.ExecServerAsync("""UPDATE farm."Pot" SET "Note" = 'note-' || "Code" """);
+        await using var client = await harness.CreateSubscribedClientAsync(north);
+        var second = await client.Engine.SubscribeAsync("site-pots", new G9CSyncParameters().Set("SiteId", south));
+        await client.SyncOkAsync();
+        var first = (await client.Engine.GetSubscriptionsAsync()).Single(s => s.Name == "site-pots" && s.Key != second.Key);
+        client.InMemory.Engine = await harness.CreateAdditionalServerAsync(m => ConfigureServer(m));
+
+        // The first run after the deployment is one without the table: until 1.5.46 it used the backfill up.
+        await client.SyncOkAsync(new G9CSyncRequest { Subscriptions = ["sites"] });
+        Assert.Equal(8L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Note IS NULL"));
+
+        // One row carries an unsent change when its values come.
+        var pot = (await harness.PotIdsAsync(north))[0];
+        await client.ExecAsync("UPDATE Pot SET Status = 9 WHERE Id = $p0", Key(pot));
+        await client.SyncOkAsync(new G9CSyncRequest { Subscriptions = [first.Key], Push = false });
+        Assert.Equal(3L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Note IS NULL"));
+        Assert.Equal(9L, await client.ScalarAsync("SELECT Status FROM Pot WHERE Id = $p0", Key(pot)));
+        Assert.Equal(1, (await client.Engine.GetPendingSummaryAsync()).TotalRows);
+
+        // Not downloaded again for the subscription that has it; the other one brings its own.
+        Assert.Equal(0, (await client.SyncOkAsync(new G9CSyncRequest { Subscriptions = [first.Key], Push = false })).Downloaded);
+        await client.SyncOkAsync(new G9CSyncRequest { Subscriptions = [second.Key] });
+        Assert.Equal(0L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Note IS NULL"));
+        await client.SyncOkAsync(); // the pushed row comes back once
+        Assert.Equal(0, (await client.SyncOkAsync()).Downloaded);
+        Assert.Equal(8L, await harness.ScalarServerAsync<long>("""SELECT count(*) FROM farm."Pot" WHERE "Note" IS NOT NULL"""));
     }
 
     [PostgresFact]

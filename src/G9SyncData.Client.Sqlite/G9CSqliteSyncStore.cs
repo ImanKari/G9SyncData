@@ -158,6 +158,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
         }
 
         var exists = Scalar(connection, transaction, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $n COLLATE NOCASE", ("$n", table.LocalName)) is not null;
+        var addedColumns = new List<int>();
         if (!exists)
         {
             Exec(connection, transaction, SqliteSql.CreateTable(table, _options));
@@ -174,6 +175,7 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
 
             foreach (var column in table.Columns.Where(c => !existing.Contains(c.Name)))
             {
+                addedColumns.Add(table.IndexOf(column.Name));
                 Exec(connection, transaction, "ALTER TABLE " + SqliteSql.Quote(table.LocalName) + " ADD COLUMN " + SqliteSql.ColumnDefinition(column, _options));
                 LogColumnAdded(_logger, table.LocalName, column.Name);
             }
@@ -200,6 +202,13 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                 // Column order may have changed: pending rows upload every column rather than trusting old mask bits.
                 Exec(connection, transaction, "UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1",
                     ("$m", SqliteSql.AllColumnsMask(table.Columns.Count)), ("$t", tid));
+                // Not the columns added just now, in a row that came from the server: they are empty because this device never held them,
+                // and the push goes before the backfill - the server's value would be overwritten with nothing (ADR-0103).
+                if (addedColumns.Count > 0 && table.Columns.Count < 63)
+                {
+                    Exec(connection, transaction, "UPDATE g9_rows SET dirty_mask = $m WHERE tid = $t AND dirty = 1 AND subs <> 0",
+                        ("$m", addedColumns.Aggregate(SqliteSql.AllColumnsMask(table.Columns.Count), (mask, i) => mask & ~(1L << i))), ("$t", tid));
+                }
             }
 
             Exec(connection, transaction, "UPDATE g9_tables SET model_hash = $h WHERE tid = $t", ("$h", hash), ("$t", tid));

@@ -548,6 +548,8 @@ export class G9SyncEngine {
       // A pre-empted background run still owes its work: queue it again behind the run that pre-empted it. Not a comparison the host
       // asked for: the host decides when (ADR-0102), and its result says what is owed.
       if (run.preempted && run.request.reconcileSubscriptions.length === 0 && run.request.priority === G9ESyncPriority.Background) this._tryQueueBackground(run.request.subscriptions);
+      // The run is reported; the next one waits for one short step at most (ADR-0104).
+      await this._store.maintain?.(() => this._queue.length > 0 || this._lifetime.signal.aborted);
     }
   }
 
@@ -663,7 +665,8 @@ export class G9SyncEngine {
         // split logged once per run (event 20030) — the transport, the ephemeral sweep, reading the subscriptions, the
         // Hello round trip and the save of its answer are separate costs with separate cures.
         const connectT0 = Date.now();
-        await this._ensureConnected(ct);
+        // The first connect has the retries of every later one (1.6.0, ADR-0105).
+        await this._withRetry(null, ct);
         const connectT1 = Date.now();
         await this._store.collectExpiredEphemeral(Date.now(), ct);
         const connectT2 = Date.now();
@@ -911,7 +914,7 @@ export class G9SyncEngine {
                   runId = staged.runId;
                   this._log('information', 20012, `Resuming staged pull ${runId} (${plan.totalRows} rows planned)`);
                 } else {
-                  const backfills = await this._store.getPendingBackfills(ct);
+                  const backfills = await this._store.getPendingBackfills(ct, plannable.map((s) => s.key));
                   const files = allowFiles && this._store.describeSnapshotFiles ? this._store.describeSnapshotFiles(negotiated) : null;
                   plan = await this._withRetry(
                     (token) =>
@@ -1447,10 +1450,12 @@ export class G9SyncEngine {
     }
   }
 
-  private async _withRetry<T>(operation: (signal: AbortSignal) => Promise<T>, ct: AbortSignal): Promise<T> {
+  /** `operation` null = only connect. */
+  private async _withRetry<T>(operation: ((signal: AbortSignal) => Promise<T>) | null, ct: AbortSignal): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
         await this._ensureConnected(ct);
+        if (operation === null) return undefined as T;
         const link = this._link;
         link?.linkWait();
         try {

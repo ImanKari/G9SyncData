@@ -185,14 +185,7 @@ public sealed partial class G9CSqliteSyncStore
                         Exec(connection, transaction, update, [.. parameters]);
                     }
 
-                    foreach (var backfill in staged.Backfills)
-                    {
-                        if (!_byServerId.TryGetValue(backfill.TableId, out var table)) continue;
-                        var synced = table.SyncedColumns.Union(backfill.Columns, StringComparer.OrdinalIgnoreCase).ToList();
-                        Exec(connection, transaction, "UPDATE g9_tables SET synced_columns = $c WHERE tid = $t",
-                            ("$c", JsonSerializer.Serialize(synced, G9SyncClientJsonContext.Default.ListString)), ("$t", table.Tid));
-                        syncedUpdates.Add((table, synced));
-                    }
+                    syncedUpdates.AddRange(SettleBackfills(connection, transaction, staged));
                 }
 
                 EndApply(context);
@@ -818,10 +811,12 @@ public sealed partial class G9CSqliteSyncStore
 
         var targets = names.Select((name, i) => (Name: name, Index: i, Local: table.Model.IndexOf(name))).Where(t => t.Local >= 0).ToList();
         if (targets.Count == 0) return;
+        var name = table.Model.LocalName;
         var update = context.GetCommand("backfill:" + table.Tid + ":" + string.Join(',', names), () =>
         {
             var command = Command(context.Connection, context.Transaction,
-                $"UPDATE {table.Quoted} SET {string.Join(", ", targets.Select((t, i) => SqliteSql.Quote(t.Name) + " = $p" + i))} WHERE {table.KeyQuoted} = $k");
+                $"UPDATE {table.Quoted} SET {string.Join(", ", targets.Select((t, i) => SqliteSql.Quote(t.Name) + " = $p" + i))} WHERE {table.KeyQuoted} = $k " +
+                $"AND ({string.Join(" OR ", targets.Select((t, i) => SqliteSql.Quote(t.Name) + " IS NOT $p" + i))})");
             for (var i = 0; i < targets.Count; i++) command.Parameters.Add("$p" + i, SqliteType.Text);
             command.Parameters.Add("$k", SqliteType.Text);
             return command;
@@ -830,15 +825,48 @@ public sealed partial class G9CSqliteSyncStore
         while (reader.ReadRow())
         {
             var key = reader.Key;
+            var changed = 0;
             if (context.Dirty.Contains((table.Tid, key)))
             {
-                context.Report.SkippedDirty++;
-                continue;
+                // A row with a change the server has not seen gets the value too, column by column, unless the user edited that very column
+                // or the row already holds a newer version with a value. Its pending change stays: capture is off and no metadata moves.
+                foreach (var target in targets)
+                {
+                    var column = SqliteSql.Quote(target.Name);
+                    var guarded = context.GetCommand("backfill-dirty:" + table.Tid + ":" + target.Name, () =>
+                    {
+                        var untouched = target.Local < 63 ? $"(r.dirty = 0 OR ((r.dirty_mask >> {target.Local}) & 1) = 0)" : "r.dirty = 0";
+                        var command = Command(context.Connection, context.Transaction,
+                            $"UPDATE {table.Quoted} SET {column} = $v WHERE {table.KeyQuoted} = $k AND {column} IS NOT $v AND EXISTS (SELECT 1 FROM g9_rows AS r " +
+                            $"WHERE r.tid = $t AND r.pk = $pk AND r.deleted = 0 AND r.dirty <> 2 AND {untouched} AND (r.server_ver <= $ver OR {table.Quoted}.{column} IS NULL))");
+                        command.Parameters.Add("$v", SqliteType.Text);
+                        command.Parameters.Add("$k", SqliteType.Text);
+                        command.Parameters.AddWithValue("$t", table.Tid);
+                        command.Parameters.Add("$pk", SqliteType.Text);
+                        command.Parameters.Add("$ver", SqliteType.Integer);
+                        return command;
+                    });
+                    guarded.Parameters["$v"].Value = ToDbValue(reader, target.Index, table.Model.Columns[target.Local].Type);
+                    guarded.Parameters["$k"].Value = KeyValue(table, key);
+                    guarded.Parameters["$pk"].Value = key;
+                    guarded.Parameters["$ver"].Value = reader.Version;
+                    changed += guarded.ExecuteNonQuery();
+                }
+            }
+            else
+            {
+                for (var i = 0; i < targets.Count; i++) update.Parameters[i].Value = ToDbValue(reader, targets[i].Index, table.Model.Columns[targets[i].Local].Type);
+                update.Parameters[targets.Count].Value = KeyValue(table, key);
+                changed = update.ExecuteNonQuery();
             }
 
-            for (var i = 0; i < targets.Count; i++) update.Parameters[i].Value = ToDbValue(reader, targets[i].Index, table.Model.Columns[targets[i].Local].Type);
-            update.Parameters[targets.Count].Value = KeyValue(table, key);
-            update.ExecuteNonQuery();
+            if (changed > 0)
+            {
+                // Named in ChangedKeys, so a screen that shows the row reads it again; the version and the local sequence stay.
+                context.Report.Upserts++;
+                if (context.WantsChangedKey(name)) context.AddChanged(name, key);
+            }
+
             context.Tick();
         }
     }

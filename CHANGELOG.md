@@ -2,6 +2,21 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0-rc.2
+
+- **A newly served column is filled for every subscription** (ADR-0103, both clients). The server fills it only for the subscriptions of
+  the run that asks, and the client marked it filled everywhere: after a first run without the table's subscription its rows stayed empty.
+  The client now records which subscriptions brought it and asks until all are covered. Rows with unsent changes get the value too (not a
+  column the user edited), and filled rows are in `changedKeys` and counted in `changes.upserts`. A device that already lost a column
+  needs `refetchRows(table)` once.
+- **A change left unsent by the old app no longer sends a new column empty** (both clients): after an update that adds a column, a pending
+  row that came from the server was uploaded with that column too, before its value had arrived, and could clear it on the server.
+- **The end of a run waits for nothing** (ADR-0104, `@g9tm/syncdata`): planner statistics and the WAL checkpoint run after the run is
+  reported, table by table, stop when a run is waiting, and the statistics at most once a day. `maintenanceAfterRows` is unchanged.
+- **The first connect** (ADR-0105): it has the retries of every later one (`maxRetries`, both clients), so a run without a network now ends
+  after them, not after one attempt. In `@g9tm/syncdata` every caller has its own `connectTimeoutMs` (default 20000, also in
+  `createLynxSyncTransport`), a run that joins an early connect no longer inherits its clock, and sleep is not counted.
+
 ## 1.6.0-rc.1
 
 Pre-release: new data before checking (ADR-0102). Deploy the server first or together; older clients work with it unchanged.

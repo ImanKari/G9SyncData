@@ -5,7 +5,7 @@
 import { G9Client, type G9ClientOptions } from '@g9tm/signalr-supernetcore-client';
 import { HubConnectionState, Subject, type IHubProtocol, type IStreamResult, type ISubscription } from '@microsoft/signalr';
 import { G9SyncErrorCodes, G9SyncException, isSyncException } from '../abstractions/errors.js';
-import { createAbortController, onAbort } from '../internal/abort.js';
+import { awakeTimeout, createAbortController, onAbort } from '../internal/abort.js';
 import type { G9SyncTransport } from '../client/transport.js';
 import type {
   G9DtChangesAvailable,
@@ -53,7 +53,7 @@ export interface G9SignalRSyncTransportOptions {
   accessTokenFactory?: () => string | Promise<string>;
   /** SignalR stateful reconnect (ADR-0069); off by default, the server must allow it too. */
   statefulReconnect?: boolean;
-  /** How long one connect may take before it counts as a network failure. */
+  /** How long a caller waits for the connection, token refresh to handshake, in awake time; then a retryable network failure. Default 20000; 0 = no limit. */
   connectTimeoutMs?: number;
   serverTimeoutMs?: number;
   keepAliveIntervalMs?: number;
@@ -89,7 +89,8 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
   readonly format: G9WireFormat;
   private readonly _options: G9SignalRSyncTransportOptions;
   private readonly _handlers: ((changes: G9DtChangesAvailable) => void)[] = [];
-  private _connecting: Promise<void> | null = null;
+  /** The connect in progress, and how many callers' limits still run on it. */
+  private _attempt: { clocks: number; done: Promise<void>; end: () => void } | null = null;
   private _lastHello: G9DtHelloRequest | null = null;
   /** The model this connection already sent in full, and the server's id for it (1.5.21, twin of .NET `_modelOnConnection`). */
   private _modelOnConnection: { connectionId: string | null; tables: G9DtHelloRequest['tables']; modelHash: string } | null = null;
@@ -130,25 +131,32 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
     };
   }
 
-  /** Connects (joins a connect in progress); a connect that takes longer than connectTimeoutMs is a network failure. */
+  /**
+   * Connects, or joins the connect in progress. Every caller has its own limit of `connectTimeoutMs` of awake time (1.6.0, ADR-0105): a run
+   * that joins an app's early connect does not inherit what is left of its clock, and a phone's sleep is not counted. A caller that is
+   * cancelled leaves the attempt to the others and to the rest of its own limit; the attempt ends with the last limit.
+   */
   connect(signal?: AbortSignal): Promise<void> {
     if (this.isConnected) return Promise.resolve();
-    if (!this._connecting) {
-      const connecting = this._connectCore().finally(() => {
-        if (this._connecting === connecting) this._connecting = null;
-      });
-      this._connecting = connecting;
-    }
-    const connecting = this._connecting;
-    if (!signal) return connecting;
+    const attempt = this._attempt ?? (this._attempt = this._startAttempt());
     return new Promise<void>((resolve, reject) => {
-      const unsubscribe = onAbort(signal, () => reject(new G9SyncException(G9SyncErrorCodes.Canceled, 'The connect was canceled.')));
-      connecting.then(
+      let unsubscribe: () => void = () => undefined;
+      attempt.clocks++;
+      const stopClock = awakeTimeout(this._options.connectTimeoutMs ?? 20000, () => {
+        attempt.clocks--;
+        unsubscribe();
+        reject(new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync connection to ${this._options.url} did not open in time.`, { retryable: true, timedOut: true }));
+        if (attempt.clocks === 0) attempt.end();
+      });
+      unsubscribe = onAbort(signal, () => reject(new G9SyncException(G9SyncErrorCodes.Canceled, 'The connect was canceled.')));
+      attempt.done.then(
         () => {
+          stopClock();
           unsubscribe();
           resolve();
         },
         (error) => {
+          stopClock();
           unsubscribe();
           reject(error);
         },
@@ -156,18 +164,27 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
     });
   }
 
-  private async _connectCore(): Promise<void> {
-    const timeout = createAbortController();
-    const timer = setTimeout(() => timeout.abort(), this._options.connectTimeoutMs ?? 20000);
+  private _startAttempt(): { clocks: number; done: Promise<void>; end: () => void } {
+    const controller = createAbortController();
+    const clear = (): void => {
+      if (this._attempt === attempt) this._attempt = null;
+    };
+    const attempt = {
+      clocks: 0,
+      done: this._connectCore(controller.signal).finally(clear),
+      end: (): void => {
+        clear(); // the next caller starts afresh
+        controller.abort();
+      },
+    };
+    return attempt;
+  }
+
+  private async _connectCore(signal: AbortSignal): Promise<void> {
     try {
-      await this.client.start(timeout.signal);
+      await this.client.start(signal);
     } catch (error) {
-      const mapped = mapError(error, false) ?? new G9SyncException(G9SyncErrorCodes.NetworkFailure, messageOf(error), { retryable: true, cause: error });
-      throw mapped.code === G9SyncErrorCodes.Canceled
-        ? new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync connection to ${this._options.url} did not open in time.`, { retryable: true, timedOut: true, cause: error })
-        : mapped;
-    } finally {
-      clearTimeout(timer);
+      throw mapError(error, false) ?? new G9SyncException(G9SyncErrorCodes.NetworkFailure, messageOf(error), { retryable: true, cause: error });
     }
     if (!this.isConnected) {
       throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, `The sync connection is ${String(this.client.connection.state)}.`, { retryable: true });
