@@ -33,6 +33,8 @@ import {
   type G9SyncRejection,
   type G9SyncRunReport,
   type G9SyncSubscriptionRecord,
+  type G9WaitingGroup,
+  type G9WaitingRow,
 } from '../client/storeTypes.js';
 import type { G9DtBackfillRequest, G9DtHelloResult, G9DtNegotiatedTable, G9DtPushResult, G9DtSnapshotFileRequest, G9DtSyncChunk, G9DtTableDigest } from '../protocol/dtos.js';
 import * as apply from './apply.js';
@@ -79,7 +81,7 @@ import {
   keyExpression,
   METADATA,
   UNCONFIRMED_INDEX,
-  REVERTED_INDEX,
+  WAITING_INDEX,
   modelHash,
   quote,
 } from './sql.js';
@@ -204,8 +206,8 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
               'ALTER TABLE g9_rows ADD COLUMN rh INTEGER NULL; ALTER TABLE g9_rows ADD COLUMN rh_ver INTEGER NULL',
           );
         }
-        // One round trip for both partial indexes (the reverted one is 1.5.32, ADR-0090): provisioning counts bridge calls.
-        await connection.exec(UNCONFIRMED_INDEX + '; ' + REVERTED_INDEX);
+        // One round trip for both partial indexes (the waiting one: ADR-0102): provisioning counts bridge calls.
+        await connection.exec(UNCONFIRMED_INDEX + '; ' + WAITING_INDEX);
         if ((await meta(connection, 'client_id')) === null) await setMeta(connection, 'client_id', newGuid());
         if ((await meta(connection, 'next_batch_id')) === null) await setMeta(connection, 'next_batch_id', '1');
         await this._verifyIncarnation(connection);
@@ -833,6 +835,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
 
   readRevertedRows(): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
     return revocation.readRevertedRows(this);
+  }
+
+  readWaitingGroups(): Promise<G9WaitingGroup[]> {
+    return revocation.readWaitingGroups(this);
+  }
+
+  readWaitingRows(group: string, after: G9WaitingRow | null, limit: number): Promise<G9WaitingRow[]> {
+    return revocation.readWaitingRows(this, group, after, limit);
   }
 
   markDirty(localTable: string, keys: readonly string[]): Promise<number> {

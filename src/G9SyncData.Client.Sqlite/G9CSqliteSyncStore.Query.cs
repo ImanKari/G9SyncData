@@ -675,7 +675,7 @@ public sealed partial class G9CSqliteSyncStore
     /// <summary>
     ///     The rows waiting for the server's copy (1.5.32, ADR-0090): clean (no pending change, no refusal; a reverted local delete is
     ///     included, it comes back) at <c>server_ver = -1</c>, once per PERSISTENT subscription holding each, in slot order, with the
-    ///     table's server name. Served by the partial index <c>g9_rows_reverted</c>.
+    ///     table's server name. Served by the partial index <c>g9_rows_waiting</c>.
     /// </summary>
     public async Task<IReadOnlyList<(string SubscriptionKey, string Table, string Key)>> ReadRevertedRowsAsync(CancellationToken cancellationToken)
     {

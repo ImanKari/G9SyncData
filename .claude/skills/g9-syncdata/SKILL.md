@@ -21,7 +21,7 @@ its server: `.agents/skills/g9-syncdata-host/SKILL.md`.
 | Change DTOs, hub names, cursors, tokens, the frame format | `protocol.md`, `protocol-frames.md`, then `decisions-2.md`, `decisions-3.md` |
 | Change the server model, subscriptions, authorisation, conflicts | `server-model.md`, `server-efcore.md`, `server-options.md`; JSON/array merges: `server-merge.md` |
 | Change PostgreSQL capture, reads, scopes, push apply, reconcile | `server-postgresql.md`, `server-scopes.md`, `server-push.md` |
-| Change the client engine (runs, retries, reconcile, subscriptions) | `client-engine.md`, `progress.md` |
+| Change the client engine (runs, retries, reconcile, subscriptions) | `client-engine.md`, `client-pull-first.md` (TypeScript), `progress.md` |
 | Change the SQLite store (objects, triggers, apply, push batches) | `client-sqlite.md`, `client-apply.md`, `client-push.md` |
 | Snapshot files (large first downloads as SQLite files) | `snapshot-files.md`, `snapshot-files-device.md` |
 | The TypeScript / Lynx client, or anything both clients share | `typescript-lynx.md` |

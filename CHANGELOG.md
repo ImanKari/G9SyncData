@@ -2,6 +2,26 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0-rc.1
+
+Pre-release: new data before checking (ADR-0102). Deploy the server first or together; older clients work with it unchanged.
+
+- **A due comparison can wait** (`@g9tm/syncdata`): with `deferDueReconciles: true` (default false) a run no longer compares a subscription
+  only because the server's `ReconcileEvery` passed. It pulls, ends, and lists the keys in `result.dueReconciles`. The host compares them
+  with `engine.reconcileSubscriptions(keys)`: a Background run that pulls first. The engine never queues them itself. A changed definition,
+  permission or epoch, `NeedsReconcile` and `forceReconcile` compare inside the run as before.
+- The result, the run report and event 20020 say which subscriptions were compared and why (`reconciles`).
+- `reconcileApplyBytes` (default 4 MiB, 0 = off): a repair also commits by size, at a bucket boundary.
+- **`refetchRows` and `revertRejected` fetch by key after the pull**, in commits of about 1,000 rows or 1 MiB, and go on after a cut where they
+  stopped. `refetchRows` no longer makes the subscription compare, so it no longer downloads a whole subscription again. Rows of a
+  subscription without a cursor come with its download; of subscriptions a run did not select at most 500 rows come with it.
+  `result.downloaded` counts these rows.
+- **Server (PostgreSQL)**: each table's digest returns to the cache as soon as a comparison is finished with it, also when the device is
+  gone. A device that was always cut derived the same digests again every time.
+- **Both clients no longer cancel a finished stream** (LES-0114): a cancel after the last chunk of a pull or comparison could meet its
+  completion, and the server's SignalR then closed the whole connection.
+- SQLite: the partial index `g9_rows_waiting` replaces `g9_rows_reverted` (built once at the first start, both clients).
+
 ## 1.5.46
 
 - **Node SQLite** (`@g9tm/syncdata/node`): an atomic batch (`run(session, statements, { atomic: true })`) that meets another

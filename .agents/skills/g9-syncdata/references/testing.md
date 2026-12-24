@@ -127,6 +127,9 @@ consumer stopped, column merge against an unrecorded server edit, a push recorde
 predate WAL mode, and a capture gap repaired by a rescan. `Capture/LogicalReplicationChangeSourceTests` covers pgoutput
 decoding itself, including that an unconfirmed batch is redelivered (LES-0015).
 
+Two tests fail in WAL mode on every run and are not yours (1.5.46 too): `RefetchRowsTests.A_column_…` (a push conflict) and
+`EpochAndRestoreTests.A_copy_whose_xid_counter_…` (no capture within 30 s). `CursorBatchTests` may fail once beside others: rerun it alone.
+
 **After every run, `select count(*) from pg_replication_slots` must be 0.** The harness drops each slot before its database;
 a leaked slot retains WAL on the machine indefinitely.
 

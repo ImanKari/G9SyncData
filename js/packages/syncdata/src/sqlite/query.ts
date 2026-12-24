@@ -13,6 +13,7 @@ import type {
   G9ResumePoint,
   G9StagedPull,
   G9SyncRejection,
+  G9ReconcileRecord,
   G9SyncRunReport,
 } from '../client/storeTypes.js';
 import { validateChangeFeedKeyFilter } from '../client/storeTypes.js';
@@ -739,6 +740,8 @@ function reportToJson(report: G9SyncRunReport): string {
     indexesDeferred: report.indexesDeferred,
     indexRebuildMs: report.indexRebuildMs,
     liveIndexReasons: report.liveIndexReasons,
+    reconciles: report.reconciles ?? [],
+    dueReconciles: report.dueReconciles ?? [],
     unchangedRows: report.unchangedRows,
   });
 }
@@ -770,6 +773,8 @@ function reportFromJson(json: string): G9SyncRunReport | null {
     indexesDeferred: num(v.indexesDeferred),
     indexRebuildMs: num(v.indexRebuildMs),
     liveIndexReasons: (v.liveIndexReasons as { [table: string]: string }) ?? {},
+    reconciles: (v.reconciles as G9ReconcileRecord[]) ?? [],
+    dueReconciles: (v.dueReconciles as string[]) ?? [],
     unchangedRows: num(v.unchangedRows),
   };
 }

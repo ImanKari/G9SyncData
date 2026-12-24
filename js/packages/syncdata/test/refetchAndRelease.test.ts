@@ -62,7 +62,7 @@ async function open() {
 }
 
 describe('refetchRows (RefetchRowsAsync twin)', () => {
-  it('marks only CLEAN rows a subscription holds (version -1) and sets exactly their holders to NeedsReconcile', async () => {
+  it('marks only CLEAN rows a subscription holds (version -1) and leaves their persistent holders alone: the rows are fetched by key (ADR-0102)', async () => {
     const { store, one, all, seed } = await open();
     const holder = await store.ensureSubscription('site', G9SyncParameters.fromValues({ site: 'a' }), false, null, false);
     const other = await store.ensureSubscription('site', G9SyncParameters.fromValues({ site: 'b' }), false, null, false);
@@ -89,10 +89,10 @@ describe('refetchRows (RefetchRowsAsync twin)', () => {
       [N(5), 7],
       [N(6), 0],
     ]);
-    // Both subscriptions that hold a marked row reconcile next; the other table's does not.
+    // No subscription is compared for them (until 1.5.46 every holder was).
     expect(await all('SELECT key, state FROM g9_subscriptions ORDER BY slot')).toEqual([
-      [holder.key, 1],
-      [other.key, 1],
+      [holder.key, 0],
+      [other.key, 0],
       [bystander.key, 0],
     ]);
     expect(await one('SELECT server_ver FROM g9_rows WHERE tid = 2')).toEqual([4]);

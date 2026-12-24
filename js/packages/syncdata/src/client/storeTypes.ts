@@ -387,6 +387,10 @@ export interface G9SyncRejection {
 
 /** A persisted summary of one run (`G9CSyncRunReport`); serialized with the .NET JSON names into g9_runs. */
 export interface G9SyncRunReport {
+  /** The subscriptions compared with the server in this run, and why (1.6.0, ADR-0102); absent in a report written before. */
+  reconciles?: G9ReconcileRecord[];
+  /** The subscriptions whose comparison is due and was not done in this run (1.6.0, ADR-0102). */
+  dueReconciles?: string[];
   runId: string;
   startedUtcMs: number;
   durationMs: number;
@@ -409,6 +413,46 @@ export interface G9SyncRunReport {
   indexRebuildMs: number;
   liveIndexReasons: { [table: string]: string };
   unchangedRows: number;
+}
+
+/** Why a subscription was compared with the server (1.6.0, ADR-0102). */
+export type G9ReconcileReason =
+  /** The device's own state asked for it: adopted rows, an ephemeral refetch, or a plan the server refused before. */
+  | 'needs-reconcile'
+  /** The subscription's definition on the server changed. */
+  | 'definition'
+  /** What this user may see changed. */
+  | 'auth'
+  /** The server's database is another one than the device last saw. */
+  | 'epoch'
+  /** The server can no longer answer from this cursor (too old, or ahead of the database). */
+  | 'resync'
+  /** `forceReconcile`. */
+  | 'forced'
+  /** The server's `ReconcileEvery` passed since the last one. */
+  | 'interval'
+  /** Named by the run's `reconcileSubscriptions`. */
+  | 'requested';
+
+/** One comparison of a run: which subscription, and why. */
+export interface G9ReconcileRecord {
+  key: string;
+  reason: G9ReconcileReason;
+}
+
+/** Waiting rows that share one membership (1.6.0, ADR-0102). */
+export interface G9WaitingGroup {
+  /** The store's name of the membership. */
+  id: string;
+  /** Keys of the persistent subscriptions holding these rows, in slot order. */
+  holders: string[];
+}
+
+/** A row waiting for the server's copy; `table` is the server's name, null for a table no longer in the model. */
+export interface G9WaitingRow {
+  tid: number;
+  table: string | null;
+  key: string;
 }
 
 // ---------------------------------------------------------------- local commands (ADR-0025)
@@ -756,8 +800,18 @@ export interface G9SyncClientStore {
    * order; `table` is the server's name. Optional: without it a reverted row comes back through a reconcile.
    */
   readRevertedRows?(signal?: AbortSignal): Promise<{ subscriptionKey: string; table: string; key: string }[]>;
+  /**
+   * The waiting rows' distinct memberships with their persistent holders in slot order (1.6.0, ADR-0102); its cost does not grow with
+   * the rows. Optional, with {@link readWaitingRows}: without them nothing is fetched by key.
+   */
+  readWaitingGroups?(signal?: AbortSignal): Promise<G9WaitingGroup[]>;
+  /** Up to `limit` waiting rows of one membership in a stable order, after `after`. A row that got its server copy has left the list. */
+  readWaitingRows?(group: string, after: G9WaitingRow | null, limit: number, signal?: AbortSignal): Promise<G9WaitingRow[]>;
   markDirty(localTable: string, keys: readonly string[], signal?: AbortSignal): Promise<number>;
-  /** `RefetchRowsAsync` (1.5.19): clean held rows get `server_ver = -1` and their subscriptions NeedsReconcile. Returns the rows marked. */
+  /**
+   * `RefetchRowsAsync` (1.5.19): clean held rows get `server_ver = -1` and wait to be fetched by key; only the holders of a row held by
+   * nothing but ephemeral subscriptions become NeedsReconcile (1.6.0, ADR-0102). Returns the rows marked.
+   */
   refetchRows(localTable: string, keys: readonly string[] | null, signal?: AbortSignal): Promise<number>;
   /** `ReleaseUnclaimedRowsAsync` (1.5.19): disposes adopted rows nothing holds and the server never claimed, capture off. */
   releaseUnclaimedRows(localTable: string, keys: readonly string[] | null, includePending: boolean, signal?: AbortSignal): Promise<G9ApplyReport>;

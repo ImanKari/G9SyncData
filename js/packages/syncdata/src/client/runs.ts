@@ -14,6 +14,7 @@ import {
   isLocalStoreFailure,
   type G9ApplySlice,
   type G9PendingSummary,
+  type G9ReconcileRecord,
   type G9SyncRunReport,
   type G9SyncSubscriptionRecord,
 } from './storeTypes.js';
@@ -78,6 +79,12 @@ export interface G9SyncRequest {
   pull?: boolean;
   /** Reconcile the selected subscriptions even when nothing asks for it. */
   forceReconcile?: boolean;
+  /**
+   * Compare exactly these subscriptions (keys or names) with the server, AFTER the run's pull (1.6.0, ADR-0102) - the other half of
+   * `deferDueReconciles`. They join `subscriptions`; their dependencies are pulled, not compared. A Background run with it that is
+   * pre-empted is not queued again by the engine: its result lists what is still owed in `dueReconciles`.
+   */
+  reconcileSubscriptions?: readonly string[] | null;
   priority?: G9ESyncPriority;
   postSteps?: readonly G9SyncPostStep[];
   progress?: ((progress: G9DtSyncProgress) => void) | null;
@@ -90,6 +97,7 @@ export interface G9ResolvedSyncRequest {
   push: boolean;
   pull: boolean;
   forceReconcile: boolean;
+  reconcileSubscriptions: readonly string[];
   priority: G9ESyncPriority;
   postSteps: readonly G9SyncPostStep[];
   progress: ((progress: G9DtSyncProgress) => void) | null;
@@ -97,11 +105,14 @@ export interface G9ResolvedSyncRequest {
 }
 
 export function resolveRequest(request: G9SyncRequest | null | undefined): G9ResolvedSyncRequest {
+  const compare = request?.reconcileSubscriptions ?? [];
+  const selected = request?.subscriptions ?? null;
   return {
-    subscriptions: request?.subscriptions ?? null,
+    subscriptions: selected === null || compare.length === 0 ? selected : selected.concat(compare.filter((s) => selected.indexOf(s) < 0)),
     push: request?.push ?? true,
     pull: request?.pull ?? true,
     forceReconcile: request?.forceReconcile ?? false,
+    reconcileSubscriptions: compare.slice(),
     priority: request?.priority ?? 1,
     postSteps: request?.postSteps ?? [],
     progress: request?.progress ?? null,
@@ -117,7 +128,8 @@ export function canCoalesce(request: G9ResolvedSyncRequest): boolean {
 /** `G9CSyncRequest.Signature`. */
 export function requestSignature(request: G9ResolvedSyncRequest): string {
   const subscriptions = request.subscriptions === null ? '*' : request.subscriptions.slice().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join(',');
-  return `${request.push ? 'True' : 'False'}|${request.pull ? 'True' : 'False'}|${request.forceReconcile ? 'True' : 'False'}|${subscriptions}`;
+  const compare = request.reconcileSubscriptions.length === 0 ? '' : '|' + request.reconcileSubscriptions.slice().sort().join(',');
+  return `${request.push ? 'True' : 'False'}|${request.pull ? 'True' : 'False'}|${request.forceReconcile ? 'True' : 'False'}|${subscriptions}${compare}`;
 }
 
 /** One defect of the client model, as the server sees it (`G9CSyncModelProblem`). */
@@ -145,6 +157,7 @@ export interface G9SyncRunResult {
   /** Rows refused by the server, or on the device before sending (too large). */
   rejected: number;
   conflicts: number;
+  /** Rows the pull brought, and rows fetched by key (`refetchRows`, `revertRejected`). What a comparison repaired is in `changes`. */
   downloaded: number;
   applied: number;
   durationMs: number;
@@ -155,6 +168,13 @@ export interface G9SyncRunResult {
   problems: G9DtSubscriptionState[];
   /** Defects of the client model the server reported in this run's hello (ADR-0061). */
   modelProblems: G9SyncModelProblem[];
+  /** The subscriptions this run compared with the server, and why (1.6.0, ADR-0102). */
+  reconciles: G9ReconcileRecord[];
+  /**
+   * Keys of the subscriptions of this run whose comparison is still owed: due by the server's `ReconcileEvery` and left to the host by
+   * `deferDueReconciles`, or named by `reconcileSubscriptions` and not reached. Pass them to `reconcileSubscriptions` when it suits.
+   */
+  dueReconciles: string[];
   changes: G9ApplyReport;
   isSuccess: boolean;
 }
@@ -173,6 +193,8 @@ export function makeRunResult(fields: Partial<G9SyncRunResult> & { runId: string
     subscriptions: [],
     problems: [],
     modelProblems: [],
+    reconciles: [],
+    dueReconciles: [],
     changes: new G9ApplyReport(),
     ...fields,
     isSuccess: fields.outcome === G9ESyncOutcome.Succeeded || fields.outcome === G9ESyncOutcome.CompletedWithRejections,
@@ -351,6 +373,14 @@ export interface G9SyncEngineOptions {
   fetchKeysPerRequest?: number;
   /** Rows a reconciliation fetches before it applies them (ADR-0066). */
   reconcileApplyRows?: number;
+  /** Downloaded bytes a reconciliation holds before it applies them (1.6.0, ADR-0102). Default 4 MiB; 0 = rows alone decide. */
+  reconcileApplyBytes?: number;
+  /**
+   * A comparison due ONLY because the server's `ReconcileEvery` passed is not done by the run (1.6.0, ADR-0102): the run pulls, ends and
+   * lists the keys in `dueReconciles`; the host compares them when it suits with `reconcileSubscriptions`. The engine never queues them
+   * itself. A changed definition, permission or epoch, a subscription that needs it and `forceReconcile` stay in the run. Default false.
+   */
+  deferDueReconciles?: boolean;
   /**
    * Repair or download (ADR-0066, ADR-0091): a reconciliation that would fetch at least this many rows - the subscription's TOTAL, every
    * table - hands the subscription to the snapshot pull of the run; from 2,000 rows it also does when the device's measured repair cost
@@ -407,6 +437,8 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     linkSlowAfterMs: options?.linkSlowAfterMs ?? 8000,
     fetchKeysPerRequest: options?.fetchKeysPerRequest ?? 10000,
     reconcileApplyRows: options?.reconcileApplyRows ?? 20000,
+    reconcileApplyBytes: options?.reconcileApplyBytes ?? 4 * 1024 * 1024,
+    deferDueReconciles: options?.deferDueReconciles ?? false,
     reconcileSnapshotThreshold: options?.reconcileSnapshotThreshold ?? 100000,
     reconcileHandOverOnNewEpoch: options?.reconcileHandOverOnNewEpoch ?? true,
     maxDecodedFrameBytes: options?.maxDecodedFrameBytes ?? 64 * 1024 * 1024,

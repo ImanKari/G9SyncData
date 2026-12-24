@@ -90,7 +90,8 @@ describe.skipIf(skip !== null)('a fresh database (LES-0100)', () => {
       before = calls(fresh.transport);
       const refetch = await fresh.engine.sync();
       expect(refetch.outcome).toBe(G9ESyncOutcome.Succeeded);
-      expect(since(fresh.transport, before).reconcile).toBe(1);
+      // By key since 1.6.0 (ADR-0102), in requests of 2,000 keys; no comparison.
+      expect(since(fresh.transport, before)).toEqual({ plan: 1, pull: 1, reconcile: 0, fetch: Math.ceil(marked / 2000) });
       expect(refetch.downloaded).toBeGreaterThanOrEqual(marked);
     } finally {
       for (const d of opened) {

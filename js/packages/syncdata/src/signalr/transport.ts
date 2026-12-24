@@ -340,6 +340,9 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
         let failure: unknown = null;
         let wake: (() => void) | null = null;
         let subscription: ISubscription<unknown> | null = null;
+        // The final chunk is here: the server is completing the stream. A cancel now helps nobody, and one that meets the completion makes
+        // the server's SignalR close the whole connection (LES-0114), so from here the completion is left to arrive by itself.
+        let ended = false;
         const notify = (): void => {
           const w = wake;
           wake = null;
@@ -382,7 +385,9 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
           }
           subscription = stream.subscribe({
             next: (item) => {
-              queue.push(readSyncChunk(self._read(item)));
+              const chunk = readSyncChunk(self._read(item));
+              if (chunk.isFinal) ended = true;
+              queue.push(chunk);
               notify();
             },
             error: (error) => {
@@ -398,14 +403,14 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
           unsubscribeAbort = onAbort(signal, () => {
             failure = new G9SyncException(G9SyncErrorCodes.Canceled, 'The stream was canceled.');
             done = true;
-            subscription?.dispose();
+            if (!ended) subscription?.dispose();
             notify();
           });
         };
         const finish = (): void => {
           stopIdle();
           unsubscribeAbort();
-          if (subscription && !done) subscription.dispose();
+          if (subscription && !done && !ended) subscription.dispose();
           done = true;
         };
         return {

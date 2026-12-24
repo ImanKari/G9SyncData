@@ -3,6 +3,7 @@ using G9SyncData.Client.Runs;
 using G9SyncData.Client.Transport;
 using G9SyncData.IntegrationTests.Infrastructure;
 using G9SyncData.IntegrationTests.Scopes;
+using G9SyncData.Server.Auth;
 using G9SyncData.Server.Caching;
 using G9SyncData.Protocol;
 using G9SyncData.Server.Model;
@@ -222,6 +223,64 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
         Assert.Equal(0, await client.CountAsync("Pot"));
     }
 
+    [PostgresFact]
+    public async Task A_digest_a_cut_reconciliation_finished_is_kept_so_a_device_that_is_always_cut_still_ends()
+    {
+        // ADR-0102: entries were given back only after the whole reconciliation, so a phone that dropped during 30 s of digests paid for them
+        // again on every retry.
+        await using var harness = await CreateHarnessAsync();
+        var north = Guid.NewGuid();
+        await harness.InsertSiteAsync(north, "North");
+        await harness.InsertPotsAsync(north, 40);
+        G9DtReconcileRequest Request() => new()
+        {
+            ClientId = Guid.NewGuid(), Subscription = new G9DtSubscriptionRef { Name = "sites-and-pots" },
+            Tables = new[] { "farm.Site", "farm.Pot" }.Select(name => Enumerable.Range(1, 50).First(id => harness.Store.FindTable(id)?.LogicalName == name)).Select(table => new G9DtTableDigest
+            {
+                TableId = table, Counts = new int[256], Digests = new long[256]
+            }).ToList()
+        };
+
+        // The pots cannot be read: the reconciliation finishes the sites and waits. The device goes away there.
+        await using (var blocker = await harness.DataSource.OpenConnectionAsync())
+        await using (var transaction = await blocker.BeginTransactionAsync())
+        {
+            await using (var command = new Npgsql.NpgsqlCommand("""LOCK TABLE farm."Pot" IN ACCESS EXCLUSIVE MODE""", blocker, transaction)) await command.ExecuteNonQueryAsync();
+            using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await Assert.ThrowsAnyAsync<Exception>(async () =>
+            {
+                await foreach (var _ in harness.Engine.ReconcileAsync(G9CSyncCaller.Anonymous, Request(), gone.Token)) { }
+            });
+        }
+
+        Assert.Equal(1, Statistics(harness).Entries);
+
+        // Cut a second time, while the listing is on its way: both are kept now.
+        await foreach (var chunk in harness.Engine.ReconcileAsync(G9CSyncCaller.Anonymous, Request()))
+        {
+            if (chunk.Payload is not null) break;
+        }
+
+        Assert.Equal(2, Statistics(harness).Entries);
+
+        // Cut while the cache's entry is being brought forward: it is not lost either.
+        await using (var blocker = await harness.DataSource.OpenConnectionAsync())
+        await using (var transaction = await blocker.BeginTransactionAsync())
+        {
+            await using (var command = new Npgsql.NpgsqlCommand("""LOCK TABLE g9sync."farm__Site", g9sync."farm__Pot" IN ACCESS EXCLUSIVE MODE""", blocker, transaction)) await command.ExecuteNonQueryAsync();
+            using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await Assert.ThrowsAnyAsync<Exception>(async () =>
+            {
+                await foreach (var _ in harness.Engine.ReconcileAsync(G9CSyncCaller.Anonymous, Request(), gone.Token)) { }
+            });
+        }
+
+        G9DtReconcileSummary? summary = null;
+        await foreach (var chunk in harness.Engine.ReconcileAsync(G9CSyncCaller.Anonymous, Request())) summary = chunk.ReconcileSummary ?? summary;
+        Assert.Equal(2, summary!.CachedTables);
+        Assert.Equal(2, summary.Mismatched.Count);
+    }
+
     // ================================================================ fixture
 
     private readonly RecordingOutput recorded = new(output);
@@ -235,6 +294,7 @@ public sealed class DigestCacheIntegrationTests(ITestOutputHelper output)
                     .Include("farm.Pot", """EXISTS (SELECT 1 FROM farm."Site" AS s WHERE s."Id" = {row}."SiteId" AND s."IsActive")""",
                         "NOT {row}.\"IsDeleted\"")
                     .DependsOn("sites"));
+                model.Subscription("sites-and-pots", s => s.Include("farm.Site", "true").Include("farm.Pot", "true"));
             },
             server: builder => builder.UseDigestCache(cache));
 

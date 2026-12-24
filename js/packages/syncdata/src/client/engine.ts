@@ -71,6 +71,9 @@ import {
   type G9LocalRowEntry,
   type G9PendingSummary,
   type G9PushBatch,
+  type G9ReconcileReason,
+  type G9ReconcileRecord,
+  type G9WaitingRow,
   type G9QuarantinedRow,
   type G9RetainedRow,
   type G9SyncClientStore,
@@ -93,6 +96,13 @@ interface QueuedRun {
 
 /** Memberships and move-outs one reconciliation group carries (1.5.28): a transaction per group, not a fetch. */
 const RECONCILE_MARK_ROWS = 200_000;
+
+/** The fetch by key (ADR-0102): keys per request, and the rows or bytes after which what arrived is committed (at the page that reaches it). */
+const WAITING_KEYS_PER_REQUEST = 2_000;
+const WAITING_COMMIT_ROWS = 1_000;
+const WAITING_COMMIT_BYTES = 1024 * 1024;
+/** Waiting rows of subscriptions the run did not select: enough for rows a person gave up (ADR-0090), never a farm's refetch. */
+const WAITING_OTHER_ROWS = 500;
 
 /**
  * The client sync engine (`G9CSyncEngine`): one per local database. Owns a prioritised run queue, so status queries
@@ -266,6 +276,14 @@ export class G9SyncEngine {
     return this.run(request).completion;
   }
 
+  /**
+   * Queues a run that pulls these subscriptions (keys or names) and then compares exactly them with the server (1.6.0, ADR-0102): what a
+   * host does with `dueReconciles` when nobody waits. Background by default, so a person's run pre-empts it; the repaired groups stay.
+   */
+  reconcileSubscriptions(subscriptions: readonly string[], request?: Pick<G9SyncRequest, 'priority' | 'progress' | 'signal'> | null): G9SyncRun {
+    return this.run({ priority: G9ESyncPriority.Background, ...(request ?? {}), push: false, subscriptions, reconcileSubscriptions: subscriptions });
+  }
+
   /** While the returned scope is alive, background runs are skipped. Call the returned function to end it. */
   suppressBackground(): () => void {
     this._suppressions++;
@@ -424,8 +442,9 @@ export class G9SyncEngine {
    * `RefetchRowsAsync` (1.5.19): has the next sync fetch these rows again and overwrite their local values with the server's
    * (all of a table, or `keys`) - for a server whose READ of a column changed while the rows did not, e.g. a column it now
    * serves empty (a reconcile compares key + version, never values). Only clean rows a subscription holds; a row with a pending
-   * change, a rejection or a delete is left alone. Nothing is uploaded. Their subscriptions become NeedsReconcile, so the next
-   * sync of any kind does it, offline in between or not. Returns the rows marked.
+   * change, a rejection or a delete is left alone. Nothing is uploaded. The rows wait in the database (offline in between or not): a run
+   * that pulls a subscription holding them fetches them by key after its pull, in commits of about 1,000 rows, so an interrupted one goes
+   * on where it stopped (1.6.0, ADR-0102); no subscription is compared for them. Returns the rows marked.
    */
   async refetchRows(localTable: string, keys: readonly string[] | null = null, signal?: AbortSignal): Promise<number> {
     if (!localTable || !localTable.trim()) throw new Error('localTable is required');
@@ -526,8 +545,9 @@ export class G9SyncEngine {
       } finally {
         this._current = null;
       }
-      // A pre-empted background run still owes its work: queue it again behind the run that pre-empted it.
-      if (run.preempted && run.request.priority === G9ESyncPriority.Background) this._tryQueueBackground(run.request.subscriptions);
+      // A pre-empted background run still owes its work: queue it again behind the run that pre-empted it. Not a comparison the host
+      // asked for: the host decides when (ADR-0102), and its result says what is owed.
+      if (run.preempted && run.request.reconcileSubscriptions.length === 0 && run.request.priority === G9ESyncPriority.Background) this._tryQueueBackground(run.request.subscriptions);
     }
   }
 
@@ -605,7 +625,11 @@ export class G9SyncEngine {
     let conflicts = 0;
     let downloaded = 0;
     let downloadedBytes = 0;
+    // Rows that came by key: downloaded too, but not what a pull's cost is learned from.
+    const byKey = { rows: 0, bytes: 0 };
     let reconciled = 0;
+    const reconciles: G9ReconcileRecord[] = [];
+    const dueReconciles: string[] = [];
     let error: G9SyncException | null = null;
     let outcome: G9ESyncOutcome = G9ESyncOutcome.Succeeded;
 
@@ -774,28 +798,23 @@ export class G9SyncEngine {
             usable.push(subscription);
           }
 
-          // ------------------------------------------------------------ 4. reconcile
+          // ------------------------------------------------------------ 4. reconcile what cannot wait for the pull
           const now = Date.now();
-          const toReconcile = usable.filter((s) => needsReconcile(s, request, states, definitions, now));
           // A subscription handed over to the snapshot is swept after the apply: the bar keeps a tail of the Applying span for it.
           let handedOver = false;
-          // Rows given up for the server's copy (1.5.32, ADR-0090) are fetched by key after the reconciliations: one more slot.
-          const hasReverted = typeof this._store.readRevertedRows === 'function' && (await this._store.readRevertedRows(ct)).length > 0;
-          const slots = toReconcile.length + (hasReverted ? 1 : 0);
-          tracker.expect(G9ESyncPhase.Reconciling, slots * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
-          if (slots > 0) tracker.enter(G9ESyncPhase.Reconciling, slots);
-          if (toReconcile.length > 0) {
+          const reconcile = async (work: { subscription: G9SyncSubscriptionRecord; reason: G9ReconcileReason }[], afterPull: boolean): Promise<void> => {
             let done = 0;
-            for (const subscription of toReconcile) {
+            for (const { subscription, reason } of work) {
+              // One report across the attempts of a retried comparison.
+              const report = new G9ApplyReport();
               try {
                 // Real counts inside the step (ADR-0083): the bar moves by the subscription's share, the app shows the counts.
                 const index = done;
-                const atOnce = epochChanged && this._options.reconcileHandOverOnNewEpoch && states[subscription.key]?.action === G9ESubscriptionAction.ResyncRequired;
+                const atOnce = !afterPull && epochChanged && this._options.reconcileHandOverOnNewEpoch && states[subscription.key]?.action === G9ESubscriptionAction.ResyncRequired;
                 // A lost connection is retried like a call (1.5.29, ADR-0087): the link says retrying, the backoff counts down, the
                 // connection is opened again and the subscription reconciled again - its committed groups made their buckets equal, so
                 // the next digest lists only what is left; the subscriptions done before it in this run are not repeated.
                 // One report across the attempts: the groups an interrupted attempt committed are applied rows too.
-                const report = new G9ApplyReport();
                 for (let failures = 0; ; failures++) {
                   try {
                     await this._ensureConnected(ct);
@@ -806,12 +825,13 @@ export class G9SyncEngine {
                       hello.maxFetchKeys ?? 0,
                       (step, stepDone, stepTotal, table, fraction) => {
                         if (step === G9EReconcileStep.HandedOver) handedOver = true;
-                        tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / slots, table, subscription.key);
+                        tracker.reportReconcile(step, stepDone, stepTotal, (index + fraction) / work.length, table, subscription.key);
                       },
                       ct,
                       atOnce,
                       report,
                       history,
+                      reason,
                     );
                     break;
                   } catch (exception) {
@@ -823,9 +843,8 @@ export class G9SyncEngine {
                     throw exception;
                   }
                 }
-                changes.merge(report);
-                reconciled += report.total;
-                if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
+                reconciles.push({ key: subscription.key, reason });
+                remove(dueReconciles, subscription.key);
               } catch (exception) {
                 if (isSyncException(exception) && !exception.retryable && exception.code !== G9SyncErrorCodes.Canceled) {
                   problems.push({ key: subscription.key, action: G9ESubscriptionAction.Reconcile, message: exception.message });
@@ -833,146 +852,184 @@ export class G9SyncEngine {
                 } else {
                   throw exception;
                 }
+              } finally {
+                // Also when the run was cut: the groups it committed are on the device, and an open screen has to know (ADR-0102).
+                changes.merge(report);
+                reconciled += report.total;
+                if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
               }
               tracker.report(++done, -1, null, subscription.key);
             }
+          };
+          // A comparison only the clock asks for can wait (ADR-0102): it is left to the host, or done after the pull when the run names it.
+          const requested = usable.filter((s) => isNamed(s, request.reconcileSubscriptions));
+          const before: { subscription: G9SyncSubscriptionRecord; reason: G9ReconcileReason }[] = [];
+          for (const subscription of usable) {
+            const reason = reconcileReason(subscription, request, states, definitions, now, epochChanged);
+            const named = requested.indexOf(subscription) >= 0;
+            if (reason !== null && (reason !== 'interval' || !(named || this._options.deferDueReconciles))) before.push({ subscription, reason });
+            else if (reason !== null || named) dueReconciles.push(subscription.key);
           }
-          if (hasReverted) {
-            const reconciledKeys = new Set<string>(toReconcile.map((s) => s.key));
-            const report = await this._fetchRevertedRows(negotiated, definitions, states, reconciledKeys, hello.maxFetchKeys ?? 0, ct, (step, stepDone, stepTotal, table, key, fraction) =>
-              tracker.reportReconcile(step, stepDone, stepTotal, (toReconcile.length + fraction) / slots, table, key),
-            );
-            changes.merge(report);
-            reconciled += report.total;
-            if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
-            tracker.report(slots, -1, null, null);
+          tracker.expect(G9ESyncPhase.Reconciling, before.length * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
+          if (before.length > 0) {
+            tracker.enter(G9ESyncPhase.Reconciling, before.length);
+            await reconcile(before, false);
           }
 
           // ------------------------------------------------------------ 5. plan (or resume a staged pull)
-          tracker.enter(G9ESyncPhase.Planning);
-          const failedKeys: { [key: string]: true } = {};
-          for (const p of problems) failedKeys[p.key] = true;
-          const current: { [key: string]: G9SyncSubscriptionRecord } = {};
-          for (const s of await this._store.getSubscriptions(ct)) current[s.key] = s;
-          const plannable = usable.filter((s) => !failedKeys[s.key] && current[s.key] !== undefined).map((s) => current[s.key] as G9SyncSubscriptionRecord);
+          /** One pull of the usable subscriptions; returns them with the cursors it started from. */
+          const pull = async (): Promise<G9SyncSubscriptionRecord[]> => {
+            tracker.enter(G9ESyncPhase.Planning);
+            const failedKeys: { [key: string]: true } = {};
+            for (const p of problems) failedKeys[p.key] = true;
+            const current: { [key: string]: G9SyncSubscriptionRecord } = {};
+            for (const s of await this._store.getSubscriptions(ct)) current[s.key] = s;
+            const plannable = usable.filter((s) => !failedKeys[s.key] && current[s.key] !== undefined).map((s) => current[s.key] as G9SyncSubscriptionRecord);
 
-          // A stage is kept PER GENERATION (ADR-0060); what makes one resumable is that the epoch, permissions, columns and
-          // the cursors it was planned from are all still exactly what they were.
-          const generation = this._stageGeneration(hello, plannable, states, negotiated);
-          const pruned = await this._store.pruneStagedPulls(Date.now() - this._options.stagedPullMaxAgeMs, this._options.stagedPullsMaxBytes, generation, ct);
-          if (pruned > 0) this._log('information', 20021, `Removed ${pruned} staged pull(s) past their age or the byte cap`);
+            // A stage is kept PER GENERATION (ADR-0060); what makes one resumable is that the epoch, permissions, columns and
+            // the cursors it was planned from are all still exactly what they were.
+            const generation = this._stageGeneration(hello, plannable, states, negotiated);
+            const pruned = await this._store.pruneStagedPulls(Date.now() - this._options.stagedPullMaxAgeMs, this._options.stagedPullsMaxBytes, generation, ct);
+            if (pruned > 0) this._log('information', 20021, `Removed ${pruned} staged pull(s) past their age or the byte cap`);
 
-          // Snapshot files are offered unless one already failed in this run (ADR-0072): a file is a faster way to the same rows,
-          // never the only one, so a file the server cannot build or the device rejects costs one replan as rows - not the run.
-          let allowFiles = this._options.acceptSnapshotFiles;
-          // A pull token the server no longer accepts (its signing key changed under a restart or a deploy without
-          // TokenSigningKey, or the token outlived TokenLifetime) costs ONE replan from the same cursors before it fails the run:
-          // nothing of a staged pull is applied before its download completes, so only the download is lost (ADR-0099).
-          let tokenReplanned = false;
-          for (let attempt = 0; ; attempt++) {
-            const problemsBefore = problems.length;
-            const syncedBefore = synced.length;
-            let runId: string | null = null;
-            try {
-              const staged = await this._store.getStagedPullForGeneration(generation, ct);
-              let plan: G9DtPullPlan;
-              if (staged && staged.createdUtcMs > Date.now() - this._options.stagedPullMaxAgeMs) {
-                plan = staged.plan;
-                runId = staged.runId;
-                this._log('information', 20012, `Resuming staged pull ${runId} (${plan.totalRows} rows planned)`);
-              } else {
-                const backfills = await this._store.getPendingBackfills(ct);
-                const files = allowFiles && this._store.describeSnapshotFiles ? this._store.describeSnapshotFiles(negotiated) : null;
-                plan = await this._withRetry(
-                  (token) =>
-                    this._transport.planPull(
-                      {
-                        clientId: this._clientId,
-                        subscriptions: plannable.map(toSubscriptionRef),
-                        tables: this._negotiatedFacts(negotiated).planTables,
-                        backfills: backfills.slice(),
-                        frameVersion: this._options.maxFrameVersion,
-                        ...(files ? { snapshotFiles: files } : {}),
-                      },
-                      token,
-                    ),
-                  ct,
-                );
-                if (plan.error) throw syncErrorToException(plan.error);
-                runId = guidToN(newGuid());
-                const plannedFromCursors: { [key: string]: string | null } = {};
-                for (const s of plannable) plannedFromCursors[s.key] = s.cursor;
-                await this._store.beginStagedPull(
-                  { runId, plan, createdUtcMs: Date.now(), backfills, generation, plannedFromCursors, stageSequence: 0 },
-                  ct,
-                );
-              }
-
-              for (const skipped of plan.skipped) {
-                problems.push(skipped);
-                if (skipped.action === G9ESubscriptionAction.Reconcile || skipped.action === G9ESubscriptionAction.ResyncRequired) {
-                  await this._store.updateSubscription(skipped.key, { state: G9ESubscriptionState.NeedsReconcile }, ct);
+            // Snapshot files are offered unless one already failed in this run (ADR-0072): a file is a faster way to the same rows,
+            // never the only one, so a file the server cannot build or the device rejects costs one replan as rows - not the run.
+            let allowFiles = this._options.acceptSnapshotFiles;
+            // A pull token the server no longer accepts (its signing key changed under a restart or a deploy without
+            // TokenSigningKey, or the token outlived TokenLifetime) costs ONE replan from the same cursors before it fails the run:
+            // nothing of a staged pull is applied before its download completes, so only the download is lost (ADR-0099).
+            let tokenReplanned = false;
+            for (let attempt = 0; ; attempt++) {
+              const problemsBefore = problems.length;
+              const syncedBefore = synced.length;
+              let runId: string | null = null;
+              try {
+                const staged = await this._store.getStagedPullForGeneration(generation, ct);
+                let plan: G9DtPullPlan;
+                if (staged && staged.createdUtcMs > Date.now() - this._options.stagedPullMaxAgeMs) {
+                  plan = staged.plan;
+                  runId = staged.runId;
+                  this._log('information', 20012, `Resuming staged pull ${runId} (${plan.totalRows} rows planned)`);
+                } else {
+                  const backfills = await this._store.getPendingBackfills(ct);
+                  const files = allowFiles && this._store.describeSnapshotFiles ? this._store.describeSnapshotFiles(negotiated) : null;
+                  plan = await this._withRetry(
+                    (token) =>
+                      this._transport.planPull(
+                        {
+                          clientId: this._clientId,
+                          subscriptions: plannable.map(toSubscriptionRef),
+                          tables: this._negotiatedFacts(negotiated).planTables,
+                          backfills: backfills.slice(),
+                          frameVersion: this._options.maxFrameVersion,
+                          ...(files ? { snapshotFiles: files } : {}),
+                        },
+                        token,
+                      ),
+                    ct,
+                  );
+                  if (plan.error) throw syncErrorToException(plan.error);
+                  runId = guidToN(newGuid());
+                  const plannedFromCursors: { [key: string]: string | null } = {};
+                  for (const s of plannable) plannedFromCursors[s.key] = s.cursor;
+                  await this._store.beginStagedPull(
+                    { runId, plan, createdUtcMs: Date.now(), backfills, generation, plannedFromCursors, stageSequence: 0 },
+                    ct,
+                  );
                 }
-              }
 
-              for (const c of plan.cursors) synced.push(c.key);
-              const fileParts = plan.parts.filter((p) => p.kind === G9EPullPartKind.SnapshotFile);
-              if (fileParts.length > 0) {
-                this._log('information', 20025, `The pull carries ${fileParts.length} snapshot file(s) for ${fileParts.reduce((sum, p) => sum + p.rows, 0)} row(s)`);
-              }
-              tracker.expect(G9ESyncPhase.Downloading, Math.max(200, expectedMs(DOWNLOAD_COST, history, plan.totalRows)));
-              tracker.expect(G9ESyncPhase.Applying, Math.max(100, expectedMs(APPLY_COST, history, plan.totalRows)));
+                for (const skipped of plan.skipped) {
+                  problems.push(skipped);
+                  if (skipped.action === G9ESubscriptionAction.Reconcile || skipped.action === G9ESubscriptionAction.ResyncRequired) {
+                    await this._store.updateSubscription(skipped.key, { state: G9ESubscriptionState.NeedsReconcile }, ct);
+                  }
+                }
 
-              // ------------------------------------------------------------ 6. download (resumable)
-              tracker.enter(G9ESyncPhase.Downloading, plan.totalRows, plan.estimatedBytes);
-              const totals = await this._download(runId, plan, tracker, ct);
-              downloaded = totals.rows;
-              downloadedBytes = totals.bytes;
+                for (const c of plan.cursors) if (synced.indexOf(c.key) < 0) synced.push(c.key);
+                const fileParts = plan.parts.filter((p) => p.kind === G9EPullPartKind.SnapshotFile);
+                if (fileParts.length > 0) {
+                  this._log('information', 20025, `The pull carries ${fileParts.length} snapshot file(s) for ${fileParts.reduce((sum, p) => sum + p.rows, 0)} row(s)`);
+                }
+                tracker.expect(G9ESyncPhase.Downloading, Math.max(200, expectedMs(DOWNLOAD_COST, history, plan.totalRows)));
+                tracker.expect(G9ESyncPhase.Applying, Math.max(100, expectedMs(APPLY_COST, history, plan.totalRows)));
 
-              // ------------------------------------------------------------ 7. apply (atomic, or in committed slices)
-              if (handedOver) tracker.reserveApplyTail(0.1);
-              tracker.enter(G9ESyncPhase.Applying, downloaded);
-              const applied = await this._store.applyStagedPull(
-                runId,
-                (rows, step) => (step ? tracker.reportApplyStep(step.step, step.done, step.total, step.table) : tracker.report(rows)),
-                (slice) => {
-                  if (slice.report.total > 0) this._raiseRowsApplied(slice.report, G9ESyncPhase.Applying, slice);
-                },
-                ct,
-              );
-              changes.merge(applied);
-              break;
-            } catch (exception) {
-              if (
-                attempt === 0 &&
-                !ct.aborted &&
-                isSyncException(exception) &&
-                (exception.code === G9SyncErrorCodes.SnapshotFileUnavailable || exception.code === G9SyncErrorCodes.SnapshotFileCorrupt)
-              ) {
-                this._log('warning', 20026, `A snapshot file failed (${exception.code}); the staged download was discarded and the pull is planned again as rows`, exception);
-                if (runId !== null) await this._store.discardStagedPull(runId);
-                problems.length = problemsBefore;
-                synced.length = syncedBefore;
-                allowFiles = false;
-                tracker.enter(G9ESyncPhase.Planning);
-                continue;
+                // ------------------------------------------------------------ 6. download (resumable)
+                tracker.enter(G9ESyncPhase.Downloading, plan.totalRows, plan.estimatedBytes);
+                const totals = await this._download(runId, plan, tracker, ct);
+                downloaded += totals.rows;
+                downloadedBytes += totals.bytes;
+
+                // ------------------------------------------------------------ 7. apply (atomic, or in committed slices)
+                if (handedOver) tracker.reserveApplyTail(0.1);
+                tracker.enter(G9ESyncPhase.Applying, totals.rows);
+                const applied = await this._store.applyStagedPull(
+                  runId,
+                  (rows, step) => (step ? tracker.reportApplyStep(step.step, step.done, step.total, step.table) : tracker.report(rows)),
+                  (slice) => {
+                    if (slice.report.total > 0) this._raiseRowsApplied(slice.report, G9ESyncPhase.Applying, slice);
+                  },
+                  ct,
+                );
+                changes.merge(applied);
+                return plannable;
+              } catch (exception) {
+                if (
+                  attempt === 0 &&
+                  !ct.aborted &&
+                  isSyncException(exception) &&
+                  (exception.code === G9SyncErrorCodes.SnapshotFileUnavailable || exception.code === G9SyncErrorCodes.SnapshotFileCorrupt)
+                ) {
+                  this._log('warning', 20026, `A snapshot file failed (${exception.code}); the staged download was discarded and the pull is planned again as rows`, exception);
+                  if (runId !== null) await this._store.discardStagedPull(runId);
+                  problems.length = problemsBefore;
+                  synced.length = syncedBefore;
+                  allowFiles = false;
+                  tracker.enter(G9ESyncPhase.Planning);
+                  continue;
+                }
+                if (
+                  !tokenReplanned &&
+                  !ct.aborted &&
+                  isSyncException(exception) &&
+                  (exception.code === G9SyncErrorCodes.TokenInvalid || exception.code === G9SyncErrorCodes.TokenExpired)
+                ) {
+                  this._log('warning', 20037, `The server refused the pull token (${exception.code}); the staged download was discarded and the pull is planned again once`, exception);
+                  if (runId !== null) await this._store.discardStagedPull(runId);
+                  problems.length = problemsBefore;
+                  synced.length = syncedBefore;
+                  tokenReplanned = true;
+                  tracker.enter(G9ESyncPhase.Planning);
+                  continue;
+                }
+                throw exception;
               }
-              if (
-                !tokenReplanned &&
-                !ct.aborted &&
-                isSyncException(exception) &&
-                (exception.code === G9SyncErrorCodes.TokenInvalid || exception.code === G9SyncErrorCodes.TokenExpired)
-              ) {
-                this._log('warning', 20037, `The server refused the pull token (${exception.code}); the staged download was discarded and the pull is planned again once`, exception);
-                if (runId !== null) await this._store.discardStagedPull(runId);
-                problems.length = problemsBefore;
-                synced.length = syncedBefore;
-                tokenReplanned = true;
-                tracker.enter(G9ESyncPhase.Planning);
-                continue;
-              }
-              throw exception;
             }
+          };
+          const pulled = await pull();
+
+          // ------------------------------------------------------------ 7b. rows waiting for the server's copy, by key (ADR-0090, ADR-0102)
+          const fetched = await this._fetchWaitingRows(negotiated, definitions, states, pulled, hello.maxFetchKeys ?? 0, tracker, changes, byKey, ct);
+          reconciled += fetched;
+
+          // ------------------------------------------------------------ 7c. the comparisons this run was asked for (ADR-0102)
+          // After the pull, so a digest finds only what a delta cannot say. A subscription without a cursor was just downloaded whole.
+          const comparable: { subscription: G9SyncSubscriptionRecord; reason: G9ReconcileReason }[] = [];
+          if (requested.length > 0) {
+            const started: { [key: string]: G9SyncSubscriptionRecord } = {};
+            for (const s of pulled) started[s.key] = s;
+            // As the pull left them: the server reads the cursor of the request.
+            for (const subscription of await this._store.getSubscriptions(ct)) {
+              if (!requested.some((r) => r.key === subscription.key) || dueReconciles.indexOf(subscription.key) < 0 || synced.indexOf(subscription.key) < 0) continue;
+              if ((started[subscription.key]?.cursor ?? null) === null) remove(dueReconciles, subscription.key);
+              else comparable.push({ subscription, reason: 'requested' });
+            }
+          }
+          if (comparable.length > 0) {
+            tracker.enter(G9ESyncPhase.Reconciling, comparable.length);
+            handedOver = false;
+            await reconcile(comparable, true);
+            // Judged a download after all: its cursor is gone and the marked rows wait for a snapshot, so it comes now.
+            if (handedOver) await pull();
           }
         }
 
@@ -1024,18 +1081,20 @@ export class G9SyncEngine {
         accepted,
         rejected,
         conflicts,
-        downloaded,
+        downloaded: downloaded + byKey.rows,
         applied: changes.total,
         durationMs: Date.now() - startedUtcMs,
         subscriptions: synced,
         problems,
         modelProblems,
+        reconciles,
+        dueReconciles,
         changes,
         phaseMs,
       });
 
       try {
-        await this._persistRun(run, result, durations, startedUtcMs, downloadedBytes, reconciled);
+        await this._persistRun(run, result, durations, startedUtcMs, downloadedBytes + byKey.bytes, downloaded, reconciled);
       } catch (exception) {
         this._log('warning', 20004, 'A run report handler threw', exception);
       }
@@ -1043,7 +1102,7 @@ export class G9SyncEngine {
       this._log(
         'information',
         20010,
-        `Run ${run.runId} finished ${outcomeName(outcome)}: pushed ${pushed}, downloaded ${downloaded}, applied ${changes.total} in ${result.durationMs} ms`,
+        `Run ${run.runId} finished ${outcomeName(outcome)}: pushed ${pushed}, downloaded ${result.downloaded}, applied ${changes.total} in ${result.durationMs} ms`,
       );
       run.complete(result);
       for (const listener of this._runCompletedListeners.slice()) {
@@ -1072,6 +1131,9 @@ export class G9SyncEngine {
       tracker.plan(G9ESyncPhase.Planning, planning);
       tracker.plan(G9ESyncPhase.Downloading, downloading);
       tracker.plan(G9ESyncPhase.Applying, applying);
+      // The comparisons the run was asked for come after its pull (ADR-0102).
+      const compare = request.reconcileSubscriptions.length;
+      if (compare > 0) tracker.plan(G9ESyncPhase.Reconciling, compare * historyOf(history, STAT_RECONCILE_PER_SUBSCRIPTION, 2500));
     }
     const core = connecting + pushing + planning + downloading + applying;
     for (const step of request.postSteps) {
@@ -1090,9 +1152,10 @@ export class G9SyncEngine {
     const byKey: { [key: string]: G9SyncSubscriptionRecord } = {};
     for (const s of all) byKey[s.key] = s;
     const wanted = request.subscriptions;
+    const compare = request.reconcileSubscriptions;
     let roots = wanted === null ? all.slice() : all.filter((s) => wanted.indexOf(s.key) >= 0 || wanted.indexOf(s.name) >= 0);
     if (request.priority === G9ESyncPriority.Background && wanted === null) {
-      roots = roots.filter((s) => !(definitions[s.name] && (definitions[s.name] as G9DtSubscriptionDefinition).heavy));
+      roots = roots.filter((s) => isNamed(s, compare) || !(definitions[s.name] && (definitions[s.name] as G9DtSubscriptionDefinition).heavy));
     }
     const ordered: G9SyncSubscriptionRecord[] = [];
     const visiting: { [key: string]: true } = {};
@@ -1488,6 +1551,7 @@ export class G9SyncEngine {
     durations: { [key: string]: number },
     startedUtcMs: number,
     downloadedBytes: number,
+    pulledRows: number,
     reconciledRows: number,
   ): Promise<void> {
     const diagnostics = result.changes.diagnostics;
@@ -1509,6 +1573,8 @@ export class G9SyncEngine {
       downloadedBytes,
       subscriptions: result.subscriptions.slice(),
       phaseMs,
+      reconciles: result.reconciles.slice(),
+      dueReconciles: result.dueReconciles.slice(),
       triggersSkipped: diagnostics.triggersSkipped,
       foreignTriggers: diagnostics.foreignTriggers.slice(),
       applyTransactions: diagnostics.transactions,
@@ -1528,12 +1594,12 @@ export class G9SyncEngine {
     const pushingMs = durations[phaseName(G9ESyncPhase.Pushing)];
     if (result.pushed >= 100 && pushingMs !== undefined) samples[STAT_PUSH_PER_K_ROW] = pushingMs / (result.pushed / 1000);
     // A fixed part and a rate, learned apart (1.5.35, ADR-0093): they are what the repair-or-download rule weighs.
-    if (result.downloaded > 0) {
+    if (pulledRows > 0) {
       const history = await this._store.getPhaseStatistics();
       const downloadingMs = durations[phaseName(G9ESyncPhase.Downloading)];
-      if (downloadingMs !== undefined) sampleCost(DOWNLOAD_COST, samples, history, result.downloaded, downloadingMs);
+      if (downloadingMs !== undefined) sampleCost(DOWNLOAD_COST, samples, history, pulledRows, downloadingMs);
       const applyingMs = durations[phaseName(G9ESyncPhase.Applying)];
-      if (applyingMs !== undefined) sampleCost(APPLY_COST, samples, history, result.downloaded, applyingMs);
+      if (applyingMs !== undefined) sampleCost(APPLY_COST, samples, history, pulledRows, applyingMs);
     }
     const reconcilingMs = durations[phaseName(G9ESyncPhase.Reconciling)];
     if (reconcilingMs !== undefined && reconciledRows >= 0 && run.request.pull) {
@@ -1550,120 +1616,199 @@ export class G9SyncEngine {
   // ================================================================ reconciliation (D-07)
 
   /**
-   * Rows given up for the server's copy (`revertRejected`, 1.5.32, ADR-0090), fetched BY KEY: each through the first persistent
-   * subscription holding it that this run did not reconcile and that is neither waiting for a reconcile nor failed. The rows come
-   * back through `applyReconcile` with their real version; a key the server no longer returns left that subscription and is moved out
-   * of it. No digest, no listing, no cursor change: the pull of the run brings everything else. A row with no such holder waits.
+   * The rows of one FetchRows answer, handed to `flush` as they come (ADR-0102): whenever `sink` holds its limit of rows or bytes, at
+   * the page that reaches it. What is left stays in the sink. Returns the keys that came - only after a COMPLETE answer (its final
+   * chunk), so a missing key really is gone. A cut answer throws, and what was flushed is committed.
    */
-  private async _fetchRevertedRows(
+  private async _streamRows(
+    subscription: G9SyncSubscriptionRecord,
+    table: G9DtNegotiatedTable,
+    keys: string[],
+    sink: RowSink,
+    flush: () => Promise<void>,
+    received: (rows: number) => void,
+    ct: AbortSignal,
+  ): Promise<Set<string>> {
+    const returned = new Set<string>();
+    let complete = false;
+    const request = {
+      clientId: this._clientId,
+      subscription: toSubscriptionRef(subscription),
+      tableId: table.tableId,
+      keys,
+      columns: table.columns.map((c) => c.name),
+      frameVersion: this._options.maxFrameVersion,
+    };
+    for await (const chunk of this._watch(this._transport.fetchRows(request, ct))) {
+      if (chunk.isFinal) complete = true;
+      // No payload: the final chunk, or a heartbeat while the server's query runs (ADR-0083).
+      if (chunk.isFinal || !chunk.payload) continue;
+      const reader = await openRowBatch(chunk.payload, { maxBodyBytes: this._options.maxDecodedFrameBytes });
+      while (reader.nextSection()) {
+        while (reader.readRow()) {
+          returned.add(reader.key);
+          sink.keys.push(reader.key);
+        }
+      }
+      sink.frames.push(chunk.payload);
+      sink.bytes += chunk.payload.length;
+      received(returned.size);
+      if (sink.keys.length >= sink.maxRows || sink.bytes >= sink.maxBytes) await flush();
+    }
+    if (!complete) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The row stream ended before its final chunk.');
+    return returned;
+  }
+
+  /**
+   * Rows waiting for the server's copy (`revertRejected`, `refetchRows`; ADR-0090, ADR-0102), fetched BY KEY after the pull, which may
+   * have brought some of them. The queue is the database: a row leaves it with the commit that writes it, so a run that is cut goes on
+   * where it stopped and repeats at most one commit. Each row goes through the first subscription holding it that this run pulled from a
+   * cursor - one without a cursor was downloaded whole. Of rows only OTHER subscriptions hold, a run takes a few hundred: a reverted row
+   * comes back with any selection, and a farm's refetch waits for that farm's own run. Returns the rows applied.
+   */
+  private async _fetchWaitingRows(
     negotiated: G9DtNegotiatedTable[],
     definitions: { [name: string]: G9DtSubscriptionDefinition },
     states: { [key: string]: G9DtSubscriptionState },
-    reconciledKeys: ReadonlySet<string>,
+    pulled: readonly G9SyncSubscriptionRecord[],
     serverMaxFetchKeys: number,
+    tracker: G9SyncProgressTracker,
+    changes: G9ApplyReport,
+    received: { rows: number; bytes: number },
     ct: AbortSignal,
-    progress: (step: G9EReconcileStep, done: number, total: number, table: string | null, subscriptionKey: string | null, fraction: number) => void,
-  ): Promise<G9ApplyReport> {
-    const report = new G9ApplyReport();
-    if (typeof this._store.readRevertedRows !== 'function') return report;
-    const started = Date.now();
+  ): Promise<number> {
+    const store = this._store;
+    if (!store.readWaitingGroups || !store.readWaitingRows) return 0;
+    const groups = await store.readWaitingGroups(ct);
+    if (groups.length === 0) return 0;
+
+    const selected = new Set<string>();
+    for (const s of pulled) if (s.cursor !== null) selected.add(s.key);
+    const inRun = new Set<string>(pulled.map((s) => s.key));
     const eligible = new Map<string, G9SyncSubscriptionRecord>();
-    for (const s of await this._store.getSubscriptions(ct)) {
-      if (s.ephemeral || reconciledKeys.has(s.key) || !definitions[s.name]) continue;
+    for (const s of await store.getSubscriptions(ct)) {
+      if (s.ephemeral || s.cursor === null || !definitions[s.name] || (inRun.has(s.key) && !selected.has(s.key))) continue;
       if (s.state === G9ESubscriptionState.NeedsReconcile || s.state === G9ESubscriptionState.Failed) continue;
       const state = states[s.key];
       if (!state || state.action === G9ESubscriptionAction.Unknown || state.action === G9ESubscriptionAction.InvalidParameters || state.action === G9ESubscriptionAction.Forbidden) continue;
       eligible.set(s.key, s);
     }
-    // subscription key -> server table name -> keys; each row once, through its first eligible holder (slot order).
-    const work = new Map<string, Map<string, string[]>>();
-    const seen = new Set<string>();
-    let total = 0;
-    for (const row of await this._store.readRevertedRows(ct)) {
-      const id = row.table.toLowerCase() + '\u0000' + row.key;
-      if (seen.has(id) || !eligible.has(row.subscriptionKey)) continue;
-      seen.add(id);
-      let tables = work.get(row.subscriptionKey);
-      if (!tables) work.set(row.subscriptionKey, (tables = new Map()));
-      let keys = tables.get(row.table);
-      if (!keys) tables.set(row.table, (keys = []));
-      keys.push(row.key);
-      total++;
+    // Holder -> its memberships. The run's own subscriptions first, in the run's order.
+    const work = new Map<string, string[]>();
+    for (const s of pulled) if (selected.has(s.key)) work.set(s.key, []);
+    for (const group of groups) {
+      const holder = group.holders.find((k) => selected.has(k) && eligible.has(k)) ?? group.holders.find((k) => eligible.has(k));
+      if (holder === undefined) continue;
+      const list = work.get(holder);
+      if (list) list.push(group.id);
+      else work.set(holder, [group.id]);
     }
-    if (total === 0) return report;
+    for (const [holder, list] of Array.from(work)) if (list.length === 0) work.delete(holder);
+    if (work.size === 0) return 0;
 
-    const fetchPerRequest = Math.max(1, Math.min(this._options.fetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : 2000));
+    const started = Date.now();
+    const perRequest = Math.max(1, Math.min(WAITING_KEYS_PER_REQUEST, this._options.fetchKeysPerRequest, serverMaxFetchKeys > 0 ? serverMaxFetchKeys : WAITING_KEYS_PER_REQUEST));
     let done = 0;
     let left = 0;
-    for (const [subscriptionKey, tables] of work) {
-      const subscription = eligible.get(subscriptionKey) as G9SyncSubscriptionRecord;
+    let applied = 0;
+    let others = WAITING_OTHER_ROWS;
+    let entered = false;
+
+    for (const [holder, memberships] of work) {
+      const subscription = eligible.get(holder) as G9SyncSubscriptionRecord;
       const definition = definitions[subscription.name] as G9DtSubscriptionDefinition;
-      try {
-        for (const [tableName, keys] of tables) {
-          const table = negotiated.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
-          if (!table || table.direction === G9ESyncDirection.UploadOnly) continue;
-          for (const page of chunked(keys, fetchPerRequest)) {
-            progress(G9EReconcileStep.Fetching, done, total, table.name, subscriptionKey, done / total);
-            const fetchRequest = {
-              clientId: this._clientId,
-              subscription: toSubscriptionRef(subscription),
-              tableId: table.tableId,
-              keys: page,
-              columns: table.columns.map((c) => c.name),
-              frameVersion: this._options.maxFrameVersion,
-            };
-            let frames: Uint8Array[] = [];
-            let returned = new Set<string>();
-            for (let failures = 0; ; failures++) {
-              try {
-                frames = [];
-                returned = new Set<string>();
-                await this._ensureConnected(ct);
-                for await (const chunk of this._watch(this._transport.fetchRows(fetchRequest, ct))) {
-                  if (chunk.isFinal || !chunk.payload) continue;
-                  frames.push(chunk.payload);
-                  const reader = await openRowBatch(chunk.payload, { maxBodyBytes: this._options.maxDecodedFrameBytes });
-                  while (reader.nextSection()) {
-                    while (reader.readRow()) returned.add(reader.key);
-                  }
-                }
-                break;
-              } catch (exception) {
-                if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
-                  this._log('warning', 20013, `Transient failure fetching reverted rows, retry ${failures + 1}: ${messageOf(exception)}`);
-                  await this._backoffWait(exception, failures, ct);
-                  continue;
-                }
-                throw exception;
-              }
-            }
+      const own = selected.has(holder);
+      const waiting = new Map<string, string[]>();
+      const fetchPage = async (tableName: string, page: string[]): Promise<void> => {
+        const table = negotiated.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+        if (!table || table.direction === G9ESyncDirection.UploadOnly || !definition.tables.some((t) => t.toLowerCase() === tableName.toLowerCase())) return;
+        if (!entered) tracker.enter(G9ESyncPhase.Reconciling);
+        entered = true;
+        // The total is not known without counting the queue: the counts are real, the bar moves towards the end of its span.
+        const say = (step: G9EReconcileStep, rows: number): void => tracker.reportReconcile(step, rows, 0, rows / (rows + 5000), table.name, holder);
+        const sink: RowSink = { frames: [], keys: [], bytes: 0, maxRows: WAITING_COMMIT_ROWS, maxBytes: WAITING_COMMIT_BYTES };
+        const pending = new Set<string>(page);
+        const commit = async (moveOut: string[]): Promise<void> => {
+          if (sink.frames.length === 0 && moveOut.length === 0) return;
+          say(G9EReconcileStep.Applying, done);
+          const report = await store.applyReconcile(holder, table, sink.frames, [], moveOut, definition.moveOutPolicy, ct);
+          for (const key of sink.keys) if (pending.delete(key)) done++;
+          received.rows += sink.keys.length;
+          received.bytes += sink.bytes;
+          sink.frames = [];
+          sink.keys = [];
+          sink.bytes = 0;
+          applied += report.total;
+          changes.merge(report);
+          if (report.total > 0) this._raiseRowsApplied(report, G9ESyncPhase.Reconciling);
+        };
+        for (let failures = 0; pending.size > 0; ) {
+          const before = pending.size;
+          const asked = Array.from(pending);
+          sink.frames = [];
+          sink.keys = [];
+          sink.bytes = 0;
+          try {
+            await this._ensureConnected(ct);
+            say(G9EReconcileStep.Fetching, done);
+            const returned = await this._streamRows(subscription, table, asked, sink, () => commit([]), (rows) => say(G9EReconcileStep.Fetching, done + Math.min(rows, pending.size)), ct);
             // A key the server did not return is no longer this subscription's: it leaves it (another holder may keep the row).
-            const moveOut = page.filter((k) => !returned.has(k));
-            left += moveOut.length;
-            progress(G9EReconcileStep.Applying, done, total, table.name, subscriptionKey, done / total);
-            report.merge(await this._store.applyReconcile(subscriptionKey, table, frames, [], moveOut, definition.moveOutPolicy, ct));
-            done += page.length;
-            progress(G9EReconcileStep.Applying, done, total, table.name, subscriptionKey, done / total);
+            const gone = asked.filter((k) => !returned.has(k));
+            await commit(gone);
+            left += gone.length;
+            done += gone.length;
+            return;
+          } catch (exception) {
+            // What was committed is progress: only failures in a row without any count (like a download's).
+            if (pending.size < before) failures = 0;
+            if (ct.aborted || !isTransientError(exception) || failures >= this._options.maxRetries) throw exception;
+            this._log('warning', 20013, `Transient failure fetching rows by key, retry ${failures + 1}: ${messageOf(exception)}`);
+            await this._backoffWait(exception, failures, ct);
+            failures++;
           }
         }
+      };
+      try {
+        for (const membership of memberships) {
+          let after: G9WaitingRow | null = null;
+          for (;;) {
+            const limit = own ? perRequest : Math.min(perRequest, others);
+            if (limit <= 0) break;
+            const rows: G9WaitingRow[] = await store.readWaitingRows(membership, after, limit, ct);
+            if (!own) others -= rows.length;
+            for (const row of rows) {
+              if (row.table === null) continue;
+              let keys = waiting.get(row.table);
+              if (!keys) waiting.set(row.table, (keys = []));
+              keys.push(row.key);
+              if (keys.length < perRequest) continue;
+              waiting.delete(row.table);
+              await fetchPage(row.table, keys);
+            }
+            if (rows.length < limit) break;
+            after = rows[rows.length - 1] as G9WaitingRow;
+          }
+        }
+        for (const [table, keys] of waiting) await fetchPage(table, keys);
       } catch (exception) {
         if (isSyncException(exception) && !exception.retryable && exception.code !== G9SyncErrorCodes.Canceled) {
-          // The rows stay at version -1 and are tried again by the next run. Not a problem of the subscription: a problem would
-          // keep it out of this run's pull.
-          this._log('warning', 20035, `Fetching reverted rows through ${subscriptionKey} failed (${exception.code}); they are tried again by the next run: ${exception.message}`);
+          // The rows stay in the queue for the next run. Not a problem of the subscription: its pull is done.
+          this._log('warning', 20035, `Fetching rows by key through ${holder} failed (${exception.code}); they are tried again by the next run: ${exception.message}`);
         } else {
           throw exception;
         }
       }
     }
-    this._log(
-      'information',
-      20034,
-      `Fetched ${done} reverted row(s) by key through ${work.size} subscription(s) in ${Date.now() - started} ms; ${left} no longer in the subscription they were fetched through`,
-    );
+    if (done > 0) {
+      this._log(
+        'information',
+        20034,
+        `Fetched ${done} waiting row(s) by key through ${work.size} subscription(s) in ${Date.now() - started} ms; ${left} no longer in the subscription they were fetched through`,
+      );
+    }
     // A by-key fetch is a repair's fetch + apply: it teaches the repair's cost too (1.5.35, ADR-0093; 22,835 rows in 31.5 s taught nothing).
-    if (done >= RECONCILE_COST_SAMPLE_ROWS) await this._store.recordPhaseStatistics({ [STAT_RECONCILE_FETCH_PER_K_ROW]: (Date.now() - started) / (done / 1000) });
-    return report;
+    if (done >= RECONCILE_COST_SAMPLE_ROWS) await store.recordPhaseStatistics({ [STAT_RECONCILE_FETCH_PER_K_ROW]: (Date.now() - started) / (done / 1000) });
+    return applied;
   }
 
   private async _reconcileSubscription(
@@ -1678,7 +1823,13 @@ export class G9SyncEngine {
     into: G9ApplyReport = new G9ApplyReport(),
     /** This device's learned phase costs (`g9_stats`): the repair-or-download decision (ADR-0091). */
     history: { [key: string]: number } = {},
+    reason: G9ReconcileReason = 'forced',
   ): Promise<G9ApplyReport> {
+    this._log(
+      'information',
+      20020,
+      `Reconciling ${subscription.key}: ${reason}` + (subscription.lastReconcileUtcMs ? `, last compared ${new Date(subscription.lastReconcileUtcMs).toISOString()}` : ', never compared before'),
+    );
     const tables: G9DtNegotiatedTable[] = [];
     for (const name of definition.tables) {
       const table = negotiated.find((t) => t.name.toLowerCase() === name.toLowerCase());
@@ -1892,47 +2043,50 @@ export class G9SyncEngine {
       const fraction = (done: number): number => tableStart + tableSpan * (fetchCount === 0 ? 1 : Math.min(1, done / (2 * fetchCount)));
       progress?.(G9EReconcileStep.Fetching, 0, fetchCount, table.name, tableStart);
       let pending: BucketWork = { fetch: [], adopt: [], moveOut: [] };
+      // Rows fetched and not yet applied. A group closes at a bucket boundary by the bytes a row of this table has cost so far; when
+      // that guess is wrong (or one bucket alone is larger) the rows are committed inside the group at the limit (ADR-0102).
+      const maxBytes = this._options.reconcileApplyBytes > 0 ? this._options.reconcileApplyBytes : Number.MAX_SAFE_INTEGER;
+      const sink: RowSink = { frames: [], keys: [], bytes: 0, maxRows: Number.MAX_SAFE_INTEGER, maxBytes };
+      let tableRows = 0;
+      let tableBytes = 0;
+      const applySink = async (adopt: string[], moveOut: string[], total: number): Promise<void> => {
+        const started = Date.now();
+        const from = counts.applied;
+        // Rows applied inside the one transaction (1.5.33, ADR-0091): a large commit does not hold the bar still.
+        const inGroup = (rows: number): void => {
+          const done = from + Math.min(rows, total);
+          progress?.(G9EReconcileStep.Applying, done, fetchCount, table.name, fraction(counts.fetched + done));
+        };
+        tableRows += sink.keys.length;
+        tableBytes += sink.bytes;
+        const frames = sink.frames;
+        sink.frames = [];
+        sink.keys = [];
+        sink.bytes = 0;
+        progress?.(G9EReconcileStep.Applying, from, fetchCount, table.name, fraction(counts.fetched + from));
+        report.merge(await this._store.applyReconcile(subscription.key, table, frames, adopt, moveOut, definition.moveOutPolicy, ct, inGroup));
+        counts.applied += total;
+        tableTiming.applyMs += Date.now() - started;
+      };
       const repair = async (group: BucketWork): Promise<void> => {
-        let started = Date.now();
-        const frames: Uint8Array[] = [];
+        const started = Date.now();
+        const applyBefore = tableTiming.applyMs;
         const returned = new Set<string>();
+        const appliedBefore = counts.applied;
         for (const keys of chunked(group.fetch, fetchPerRequest)) {
-          const fetchRequest = {
-            clientId: this._clientId,
-            subscription: toSubscriptionRef(subscription),
-            tableId: table.tableId,
-            keys,
-            columns: table.columns.map((c) => c.name),
-            frameVersion: this._options.maxFrameVersion,
+          const before = returned.size;
+          const received = (rows: number): void => {
+            const arrived = counts.fetched + before + rows;
+            progress?.(G9EReconcileStep.Fetching, arrived, fetchCount, table.name, fraction(arrived + counts.applied));
           };
-          for await (const chunk of this._watch(this._transport.fetchRows(fetchRequest, ct))) {
-            // No payload: the final chunk, or a heartbeat while the server's query runs (ADR-0083).
-            if (chunk.isFinal || !chunk.payload) continue;
-            frames.push(chunk.payload);
-            const reader = await openRowBatch(chunk.payload, { maxBodyBytes: this._options.maxDecodedFrameBytes });
-            while (reader.nextSection()) {
-              while (reader.readRow()) returned.add(reader.key);
-            }
-            progress?.(G9EReconcileStep.Fetching, counts.fetched + returned.size, fetchCount, table.name, fraction(counts.fetched + returned.size + counts.applied));
-          }
+          for (const key of await this._streamRows(subscription, table, keys, sink, () => applySink([], [], sink.keys.length), received, ct)) returned.add(key);
         }
         // A key listed but not returned left the subscription between listing and fetch.
         const moveOut = group.fetch.filter((k) => !returned.has(k) && (localByKey.get(k)?.member ?? false));
         for (const key of group.moveOut) moveOut.push(key);
         counts.fetched += group.fetch.length;
-        progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
-        tableTiming.fetchMs += Date.now() - started;
-        started = Date.now();
-        // Rows applied inside the group's one transaction (1.5.33, ADR-0091): a 20,000-row group no longer holds the bar still.
-        const groupStart = counts.applied;
-        const groupTotal = group.fetch.length;
-        const inGroup = (rows: number): void => {
-          const done = groupStart + Math.min(rows, groupTotal);
-          progress?.(G9EReconcileStep.Applying, done, fetchCount, table.name, fraction(counts.fetched + done));
-        };
-        report.merge(await this._store.applyReconcile(subscription.key, table, frames, group.adopt, moveOut, definition.moveOutPolicy, ct, inGroup));
-        tableTiming.applyMs += Date.now() - started;
-        counts.applied += group.fetch.length;
+        tableTiming.fetchMs += Date.now() - started - (tableTiming.applyMs - applyBefore);
+        await applySink(group.adopt, moveOut, group.fetch.length - (counts.applied - appliedBefore));
         progress?.(G9EReconcileStep.Applying, counts.applied, fetchCount, table.name, fraction(counts.fetched + counts.applied));
       };
       for (const bucket of ordered) {
@@ -1940,7 +2094,8 @@ export class G9SyncEngine {
         for (const k of w.fetch) pending.fetch.push(k);
         for (const k of w.adopt) pending.adopt.push(k);
         for (const k of w.moveOut) pending.moveOut.push(k);
-        if (pending.fetch.length < groupRows && pending.adopt.length + pending.moveOut.length < RECONCILE_MARK_ROWS) continue;
+        const bytes = tableRows > 0 ? (pending.fetch.length * tableBytes) / tableRows : 0;
+        if (pending.fetch.length < groupRows && bytes < maxBytes && pending.adopt.length + pending.moveOut.length < RECONCILE_MARK_ROWS) continue;
         await repair(pending);
         pending = { fetch: [], adopt: [], moveOut: [] };
       }
@@ -1964,7 +2119,7 @@ export class G9SyncEngine {
     this._log(
       'information',
       20020,
-      `Reconciled ${subscription.key} in steps: digest ${timing.digestMs} ms, listing ${timing.listingMs} ms (${listed} keys), local read ${timing.localMs} ms ` +
+      `Reconciled ${subscription.key} (${reason}) in steps: digest ${timing.digestMs} ms, listing ${timing.listingMs} ms (${listed} keys), local read ${timing.localMs} ms ` +
         `(${timing.localRows} rows), compare ${timing.compareMs} ms, fetch ${timing.fetchMs} ms, apply ${timing.applyMs} ms` +
         serverPart(summary, tables.length, timing.listingMs),
     );
@@ -2005,6 +2160,15 @@ interface TablePlan {
   adoptCount: number;
   moveOutCount: number;
   timing: { localMs: number; compareMs: number; fetchMs: number; applyMs: number };
+}
+
+/** Rows downloaded and not yet applied, with the limit at which they are (ADR-0102). */
+interface RowSink {
+  frames: Uint8Array[];
+  keys: string[];
+  bytes: number;
+  maxRows: number;
+  maxBytes: number;
 }
 
 interface BucketWork {
@@ -2049,24 +2213,34 @@ function serverPart(summary: G9DtReconcileSummary, tables: number, listingMs: nu
   );
 }
 
-function needsReconcile(
+function isNamed(subscription: G9SyncSubscriptionRecord, names: readonly string[]): boolean {
+  return names.indexOf(subscription.key) >= 0 || names.indexOf(subscription.name) >= 0;
+}
+
+/** Why a subscription must be compared before this run's pull, 'interval' when only the clock says so, or null (ADR-0102). */
+function reconcileReason(
   subscription: G9SyncSubscriptionRecord,
   request: G9ResolvedSyncRequest,
   states: { [key: string]: G9DtSubscriptionState },
   definitions: { [name: string]: G9DtSubscriptionDefinition },
   nowMs: number,
-): boolean {
-  if (subscription.state === G9ESubscriptionState.NeedsReconcile) return true;
+  epochChanged: boolean,
+): G9ReconcileReason | null {
+  if (subscription.state === G9ESubscriptionState.NeedsReconcile) return 'needs-reconcile';
   const state = states[subscription.key];
-  if (state && (state.action === G9ESubscriptionAction.Reconcile || state.action === G9ESubscriptionAction.ResyncRequired)) return true;
-  if (subscription.cursor === null) return false;
-  if (request.forceReconcile) return true;
+  if (state && state.action === G9ESubscriptionAction.ResyncRequired) return epochChanged ? 'epoch' : 'resync';
+  if (state && state.action === G9ESubscriptionAction.Reconcile) {
+    // The server compares the authorisation too: it is named only when the definition is the same.
+    return state.definitionHash && state.definitionHash === subscription.definitionHash ? 'auth' : 'definition';
+  }
+  if (subscription.cursor === null) return null;
+  if (request.forceReconcile) return 'forced';
   const definition = definitions[subscription.name];
-  return (
-    definition !== undefined &&
+  return definition !== undefined &&
     definition.reconcileIntervalMinutes > 0 &&
     (subscription.lastReconcileUtcMs ?? subscription.lastSuccessUtcMs ?? subscription.createdUtcMs) < nowMs - definition.reconcileIntervalMinutes * 60000
-  );
+    ? 'interval'
+    : null;
 }
 
 /**

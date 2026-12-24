@@ -29,7 +29,7 @@ public sealed partial class G9CPostgresSyncStore
 
         // Phase 1: every table's digest, so a hand-over is decided on the whole subscription before a single key is listed (ADR-0083).
         var mismatched = new List<G9DtTableBuckets>();
-        var exactEntries = new List<G9SyncData.Server.Caching.G9CDigestCacheEntry>();
+        await using var held = new HeldDigestEntries(DigestCache);
         var differing = new List<(int Index, PgTable Table, PgScope Scope, G9SyncData.Server.Caching.G9CDigestCacheEntry? Entry, List<int> Buckets)>();
         var serverDigests = new List<G9CStoreTableDigest>();
         var cached = new StrongBox<int>(0);
@@ -42,12 +42,18 @@ public sealed partial class G9CPostgresSyncStore
 
             // The digest cache (ADR-0024) answers only with an entry proven exact at this snapshot; otherwise the database does.
             var entry = await GetExactDigestEntryAsync(connection, transaction, table, request, item, scope, snapshot, cached, sources, cancellationToken).ConfigureAwait(false);
-            if (entry is not null) exactEntries.Add(entry);
+            if (entry is not null) held.Add(entry);
             var digest = entry is not null
                 ? DigestFromEntry(entry, item.Digest)
                 : await ReadServerDigestAsync(connection, transaction, table, request.Subscription, item, scope, cancellationToken).ConfigureAwait(false);
             var buckets = MismatchedBuckets(digest, item.Digest);
-            if (buckets.Count == 0) continue;
+            if (buckets.Count == 0)
+            {
+                // Nothing to list from it: other devices may use it while this reconciliation reads its next tables.
+                if (entry is not null) held.Return(entry);
+                continue;
+            }
+
             mismatched.Add(new G9DtTableBuckets { TableId = table.TableId, Buckets = buckets });
             differing.Add((index, table, scope, entry, buckets));
             serverDigests.Add(digest);
@@ -55,6 +61,8 @@ public sealed partial class G9CPostgresSyncStore
 
         var digestMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         var handedOver = differing.Count > 0 && request.HandOver?.Invoke(serverDigests) == true;
+
+        if (handedOver) held.ReturnAll();
 
         // Phase 2: the keys of the mismatched buckets - none when the difference went to a snapshot.
         foreach (var (index, table, scope, entry, buckets) in differing)
@@ -68,6 +76,7 @@ public sealed partial class G9CPostgresSyncStore
                     yield return new G9CStoreReconcileItem { Frame = frame, RowCount = rows };
                 }
 
+                held.Return(entry);
                 continue;
             }
 
@@ -89,14 +98,42 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-        // Only after commit: an entry is exact at a snapshot this transaction really read.
-        foreach (var entry in exactEntries) DigestCache.CheckIn(entry);
         yield return new G9CStoreReconcileItem
         {
             IsFinal = true, Snapshot = snapshot, Mismatched = mismatched, HandedOver = handedOver, DigestMilliseconds = digestMs, CachedTables = cached.Value,
             DigestSources = string.Join(", ", sources)
         };
+    }
+
+    /// <summary>
+    ///     The digest entries this reconciliation holds, given back to the cache as soon as it is done with each - and all of them when it
+    ///     ends in any way (1.6.0, ADR-0102). A device that goes away disposes the stream or cancels the next query: until 1.5.46 every
+    ///     digest it had paid for (32 s for a large farm) went with it, and its retry began at zero. An entry needs no commit to be exact:
+    ///     the transaction is REPEATABLE READ and only reads, so what it read is the committed state at its snapshot.
+    /// </summary>
+    private sealed class HeldDigestEntries(G9SyncData.Server.Caching.IG9DigestCache cache) : IAsyncDisposable
+    {
+        private readonly List<G9SyncData.Server.Caching.G9CDigestCacheEntry> _entries = [];
+
+        public void Add(G9SyncData.Server.Caching.G9CDigestCacheEntry entry) => _entries.Add(entry);
+
+        /// <summary>The caller must not read the entry after this: another reconciliation may bring it forward.</summary>
+        public void Return(G9SyncData.Server.Caching.G9CDigestCacheEntry entry)
+        {
+            if (_entries.Remove(entry)) cache.CheckIn(entry);
+        }
+
+        public void ReturnAll()
+        {
+            foreach (var entry in _entries) cache.CheckIn(entry);
+            _entries.Clear();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            ReturnAll();
+            return ValueTask.CompletedTask;
+        }
     }
 
     /// <summary>

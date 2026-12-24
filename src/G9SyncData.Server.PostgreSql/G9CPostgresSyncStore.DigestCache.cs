@@ -48,7 +48,7 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>
     ///     Returns the view's entry exact at <paramref name="snapshot" /> (brought forward or derived), or null when the view cannot
-    ///     be cached. The entry is checked OUT: the caller checks it in after its transaction commits. <paramref name="broughtForward" />
+    ///     be cached. The entry is checked OUT: the caller checks it in when it has read it. <paramref name="broughtForward" />
     ///     counts the entries the cache answered (1.5.31: the reconcile summary's <c>CachedTables</c>); <paramref name="sources" /> gets
     ///     one item per table: where its digest came from, or why not from the cache (1.5.40, event 21004).
     /// </summary>
@@ -75,7 +75,18 @@ public sealed partial class G9CPostgresSyncStore
         if (entry is not null)
         {
             var stopwatch = Stopwatch.StartNew();
-            var reason = await BringForwardAsync(connection, transaction, table, request, item, scope, dependencies.Others, entry, ct).ConfigureAwait(false);
+            string? reason;
+            try
+            {
+                reason = await BringForwardAsync(connection, transaction, table, request, item, scope, dependencies.Others, entry, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Cut while asking what changed (the device went away): the entry is untouched and still exact at its own snapshot.
+                cache.CheckIn(entry);
+                throw;
+            }
+
             if (reason is null)
             {
                 entry.ValidAt = snapshot;

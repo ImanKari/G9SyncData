@@ -45,8 +45,13 @@ export const COMMAND_MODE = '(SELECT applying FROM g9_ctx WHERE id = 1) = 2';
  * end of the snapshot pull. Created after the migration that adds the column.
  */
 export const UNCONFIRMED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_unconfirmed ON g9_rows (tid) WHERE unconfirmed <> 0';
-/** Rows given up for the server's copy, fetched by key by the next run (1.5.32, ADR-0090; .NET `SqliteSql.RevertedIndex`). */
-export const REVERTED_INDEX = 'CREATE INDEX IF NOT EXISTS g9_rows_reverted ON g9_rows (tid) WHERE server_ver = -1';
+/** What makes a row wait for the server's copy, exactly as the partial index `g9_rows_waiting` says it (SQLite matches the terms). */
+export const WAITING = 'server_ver = -1 AND dirty = 0 AND rejected = 0';
+/**
+ * Rows waiting for the server's copy, fetched by key by the next run (ADR-0090, ADR-0102; .NET `SqliteSql.WaitingIndex`): by membership,
+ * and - g9_rows is WITHOUT ROWID - then by primary key, so it covers every read of the list. It replaces `g9_rows_reverted`.
+ */
+export const WAITING_INDEX = `DROP INDEX IF EXISTS g9_rows_reverted; CREATE INDEX IF NOT EXISTS g9_rows_waiting ON g9_rows (subs) WHERE ${WAITING}`;
 
 export const METADATA = `CREATE TABLE IF NOT EXISTS g9_meta (key TEXT NOT NULL PRIMARY KEY, value TEXT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_clock (id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);

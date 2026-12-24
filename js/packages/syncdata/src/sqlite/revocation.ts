@@ -16,11 +16,13 @@ import {
   type G9RetainedRow,
   type G9RevokedRow,
   type G9RevokedRowEditor,
+  type G9WaitingGroup,
+  type G9WaitingRow,
 } from '../client/storeTypes.js';
 import { asLong, asNumber, asOptionalString, asString, G9StatementBatch, statementsOf, type G9Params, type G9SqliteConnection } from './connection.js';
 import type { G9SqlValue } from './driver.js';
 import { byTid, deserializeValues, getLocal, keyValue, nowMs, readLocalValues, serializeValues, type LocalTable, type StoreInternals } from './internals.js';
-import { quote } from './sql.js';
+import { quote, WAITING } from './sql.js';
 
 export const REVOKED_REJECTION_CODE = 'G9S-REJ-REVOKED';
 const NEXT_SEQ = '(SELECT seq FROM g9_clock WHERE id = 1) + 1';
@@ -455,8 +457,8 @@ export async function revertRejected(store: StoreInternals, localTable: string |
 /**
  * `ReadRevertedRowsAsync` (1.5.32, ADR-0090): the rows waiting for the server's copy - clean (no pending change, no refusal; a
  * reverted local delete is included, it comes back) at `server_ver = -1` - once per PERSISTENT subscription holding each, in slot
- * order, with the table's server name. The engine fetches them by key through a holder it is not reconciling. Served by the partial
- * index `g9_rows_reverted`.
+ * order, with the table's server name. The whole list at once: the engine reads it in pages (`readWaitingRows`). Served by the
+ * partial index `g9_rows_waiting`.
  */
 export async function readRevertedRows(store: StoreInternals): Promise<{ subscriptionKey: string; table: string; key: string }[]> {
   store.ensureInitialized();
@@ -474,6 +476,47 @@ export async function readRevertedRows(store: StoreInternals): Promise<{ subscri
   return result;
 }
 
+/**
+ * The distinct memberships among the waiting rows and their persistent holders (ADR-0102). One index seek per membership, never a walk
+ * over the rows: 100,000 waiting rows of one farm are one step.
+ */
+export async function readWaitingGroups(store: StoreInternals): Promise<G9WaitingGroup[]> {
+  store.ensureInitialized();
+  const least = `SELECT min(subs) FROM g9_rows INDEXED BY g9_rows_waiting WHERE ${WAITING}`;
+  const rows = await store
+    .reader()
+    .query(
+      `WITH RECURSIVE m(subs) AS (SELECT (${least}) UNION ALL SELECT (${least} AND subs > m.subs) FROM m WHERE m.subs IS NOT NULL) ` +
+        'SELECT CAST(m.subs AS TEXT), s.key FROM m JOIN g9_subscriptions AS s ON ((m.subs >> s.slot) & 1) = 1 ' +
+        'WHERE m.subs IS NOT NULL AND s.ephemeral = 0 ORDER BY m.subs, s.slot',
+    );
+  const groups = new Map<string, G9WaitingGroup>();
+  for (const r of rows) {
+    const id = asString(r[0]);
+    let group = groups.get(id);
+    if (!group) groups.set(id, (group = { id, holders: [] }));
+    group.holders.push(asString(r[1]));
+  }
+  return Array.from(groups.values());
+}
+
+/** One page of a membership's waiting rows in (table, key) order, after a row already read (ADR-0102). */
+export async function readWaitingRows(store: StoreInternals, group: string, after: G9WaitingRow | null, limit: number): Promise<G9WaitingRow[]> {
+  store.ensureInitialized();
+  const rows = await store
+    .reader()
+    .query(
+      `SELECT tid, pk FROM g9_rows INDEXED BY g9_rows_waiting WHERE ${WAITING} AND subs = CAST($g AS INTEGER)` +
+        (after === null ? '' : ' AND (tid, pk) > ($t, $pk)') +
+        ' ORDER BY tid, pk LIMIT $n',
+      after === null ? { $g: group, $n: limit } : { $g: group, $t: after.tid, $pk: after.key, $n: limit },
+    );
+  return rows.map((r) => {
+    const tid = asNumber(r[0]);
+    return { tid, table: byTid(store, tid)?.model.serverName ?? null, key: asString(r[1]) };
+  });
+}
+
 /** Canonical keys of `keys` (a GUID key in any spelling finds its row), distinct, as JSON pages of 5000; `[null]` = the whole table. */
 function keyPages(table: LocalTable, keys: readonly string[] | null): (string | null)[] {
   if (keys === null) return [null];
@@ -485,9 +528,9 @@ function keyPages(table: LocalTable, keys: readonly string[] | null): (string | 
 
 /**
  * `RefetchRowsAsync` (1.5.19): the next sync fetches these rows again and overwrites their values. Every CLEAN row a subscription
- * holds (no pending change, no rejection, not deleted) gets `server_ver = -1` - a version no server issues, so the reconcile's
- * digest differs and the apply writes the server's values and real version - and the subscriptions holding them become
- * NeedsReconcile. Metadata only: the app's table and the change feed are untouched, nothing uploads.
+ * holds (no pending change, no rejection, not deleted) gets `server_ver = -1` - a version no server issues - and waits in the list the
+ * engine drains by key after its pull (ADR-0102). Only a row nothing but an ephemeral subscription holds still marks its holders
+ * NeedsReconcile (until 1.5.46 every holder was, and a farm was compared whole for a few rows). Metadata only: the app's table and the change feed are untouched, nothing uploads.
  */
 export async function refetchRows(store: StoreInternals, localTable: string, keys: readonly string[] | null): Promise<number> {
   store.ensureInitialized();
@@ -501,9 +544,10 @@ export async function refetchRows(store: StoreInternals, localTable: string, key
       for (const page of pages) {
         const where = clean + (page === null ? '' : ' AND pk IN (SELECT value FROM json_each($keys))');
         const params: G9Params = page === null ? { $t: table.tid } : { $t: table.tid, $keys: page };
-        // The holders first: every subscription with its bit in one of these rows.
+        // An ephemeral subscription's bit is shared, so nothing can fetch such a row by key: its holders are reconciled.
         await connection.exec(
-          `UPDATE g9_subscriptions SET state = $needs WHERE EXISTS (SELECT 1 FROM g9_rows WHERE ${where} AND ((subs >> g9_subscriptions.slot) & 1) = 1)`,
+          `UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND EXISTS (SELECT 1 FROM g9_rows WHERE ${where} AND ((subs >> g9_subscriptions.slot) & 1) = 1 ` +
+            'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((g9_rows.subs >> p.slot) & 1) = 1))',
           { ...params, $needs: G9ESubscriptionState.NeedsReconcile },
         );
         marked += await connection.exec('UPDATE g9_rows SET server_ver = -1 WHERE ' + where, params);

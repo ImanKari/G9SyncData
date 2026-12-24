@@ -126,6 +126,22 @@ describe('transport limits (ADR-0074)', () => {
     await iterator.return?.();
   });
 
+  it('a stream is cancelled on the server when it is left early, never after its final chunk (LES-0114)', async () => {
+    for (const final of [false, true]) {
+      const fake = fakeClient();
+      let cancels = 0;
+      const abort = new AbortController();
+      const iterator = transport(fake, {}).pull('token', null, abort.signal)[Symbol.asyncIterator]();
+      const first = iterator.next();
+      (fake.streams[0] as unknown as { cancelCallback: () => Promise<void> }).cancelCallback = async () => void cancels++;
+      fake.streams[0]!.next({ sequence: 0, rowCount: 1, isFinal: final });
+      expect((await first).done).toBe(false);
+      await iterator.return?.();
+      abort.abort();
+      expect(cancels).toBe(final ? 0 : 1);
+    }
+  });
+
   it('a limit of zero waits as before', async () => {
     const fake = fakeClient();
     const outcome = await Promise.race([

@@ -5,7 +5,7 @@
 
 typedef void (^G9SyncDataReply)(id envelope);
 
-static NSString *const G9SyncDataLynxVersion = @"1.5.46";
+static NSString *const G9SyncDataLynxVersion = @"1.6.0-rc.1";
 
 /** The platform's decoder, or NULL before iOS 15 (no Brotli in the Compression framework). */
 static G9SyncDataBrotliDecoder G9SyncDataPlatformDecoder(void) {

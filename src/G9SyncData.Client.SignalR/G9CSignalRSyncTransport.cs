@@ -316,12 +316,30 @@ public sealed partial class G9CSignalRSyncTransport
                     throw mapped;
                 }
 
+                // The caller stops at the final chunk, and disposing then sends a cancel. One that meets the server completing the stream
+                // makes its SignalR close the whole connection (LES-0114), so the completion, already on its way, is taken in first.
+                if (chunk.IsFinal) await TakeCompletionAsync(enumerator, idle).ConfigureAwait(false);
                 yield return chunk;
+                if (chunk.IsFinal) yield break;
             }
         }
         finally
         {
             await enumerator.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Waits a moment for the end of a stream whose final chunk has arrived. Never throws: everything it carried is here.</summary>
+    private static async Task TakeCompletionAsync(IAsyncEnumerator<G9DtSyncChunk> enumerator, CancellationTokenSource idle)
+    {
+        try
+        {
+            idle.CancelAfter(TimeSpan.FromSeconds(5));
+            await enumerator.MoveNextAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // The connection's own state tells the next call; this stream is complete.
         }
     }
 

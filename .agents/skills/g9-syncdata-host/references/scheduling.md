@@ -6,6 +6,7 @@ policy. These are the patterns a field app settled on, and the traps behind them
 ## Contents
 - One gate for silent syncs
 - Two schedulers: refresh and upload
+- Comparisons at a moment you choose
 - Exclusive sessions
 - Pokes
 - Progressive apply and a map
@@ -31,6 +32,21 @@ The engine's own suppression is `engine.SuppressBackground()` (a disposable).
 - A heavy subscription (every user with an avatar) yields to any user-started sync and resumes behind it, a bounded number
   of times. A pre-empted background run is queued again by the engine (ADR-0020). Since 1.5.39 the engine never pre-empts a
   run inside a push batch (ADR-0097): an app need not defer its own pre-emption for that.
+
+## Comparisons at a moment you choose
+
+TypeScript client, 1.6.0. With `ReconcileEvery` a run that finds the interval passed compares the subscription before it pulls. With
+`deferDueReconciles: true` it pulls, ends, and names what is owed:
+
+```ts
+const result = await engine.sync();
+owed = result.dueReconciles;                             // also in the run report; keep the newest list
+// later: on Wi-Fi, no map open
+const compared = await engine.reconcileSubscriptions([owed[0]]).completion;   // Background, no push, pulls first
+```
+- ⛔ With the option on, nothing compares unless you call it. A row that left the scope stays on the device until then.
+- One key per call yields sooner. A user's sync cancels it; it is not queued again, its key stays in `dueReconciles`, its progress stays.
+- A changed permission or definition still compares inside the normal run.
 
 ## Exclusive sessions
 
