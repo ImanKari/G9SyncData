@@ -29,7 +29,8 @@ a row leaves it in the commit that writes it, so a cut run repeats at most one c
 
 - Through a subscription that is persistent, HAS a cursor, is not Failed / NeedsReconcile / refused at Hello; one the run pulls first.
   Without a cursor the subscription's rows come with its own download.
-- Subscriptions the run did not select: at most 500 rows a run. The groups are read by seeks on distinct `subs`, never by a scan:
+- Subscriptions the run did not select: none in a UserInteractive run, at most `otherWaitingRows` (500) in the others; a run that
+  selects nothing takes at least 500 whatever its priority (ADR-0110). The groups are read by seeks on distinct `subs`, never by a scan:
   100,000 waiting rows of another subscription cost a run under 50 ms.
 - At most 2,000 keys a request; a commit at 1,000 rows or 1 MiB, taken at the end of a server page (a page is up to 2,000 small rows).
 - A key the server did not return is moved out only after the stream's final chunk arrived.

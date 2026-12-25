@@ -2,6 +2,13 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.3
+
+- **A run a person waits for fetches no marked rows of subscriptions it did not select** (`@g9tm/syncdata`, ADR-0110). It took up to 500 of
+  them along, 1.5-2 s a run on a slow phone with many rows marked by an older build. Foreground and Background runs still do.
+- New engine option `otherWaitingRows` (default 500; 0 = they come only with their own subscription's runs). A run that selects nothing
+  (`subscriptions: []`, how a host takes the server's copy of a row given up) works as before, whatever its priority and the option.
+
 ## 1.6.2
 
 - **A run that resumes an earlier pull also brings what changed since that pull was planned** (ADR-0109, both clients). It ended with the old

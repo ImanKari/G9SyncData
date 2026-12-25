@@ -589,6 +589,35 @@ describe('rows waiting for the server’s copy (ADR-0102)', () => {
     expect(await d.waiting()).toBe(0);
   });
 
+  it('a run a person waits for takes no rows of what it did not select; other runs take the option’s number', async () => {
+    for (const [otherWaitingRows, taken] of [[undefined, 500], [70, 70], [0, 0]] as const) {
+      const d = await setup(otherWaitingRows === undefined ? {} : { otherWaitingRows });
+      seed(d.server, 'a', 0, 1300);
+      seed(d.server, 'b', 5000, 30);
+      const a = await d.subscribe('a');
+      const b = await d.subscribe('b');
+      await d.engine.sync({ push: false });
+      await d.engine.refetchRows('Note');
+      const left = async (group: string) => d.one(`SELECT count(*) FROM g9_rows WHERE server_ver = -1 AND pk IN (SELECT Id FROM Note WHERE ${group === 'b' ? 'Id >= ?1' : 'Id < ?1'})`, [key(5000)]);
+
+      // The person's run brings its own rows and nothing else, however many wait elsewhere.
+      d.server.fetched.length = 0;
+      await d.engine.sync({ push: false, subscriptions: [b], priority: G9ESyncPriority.UserInteractive });
+      expect([await left('a'), await left('b'), d.server.fetched.length]).toEqual([1300, 0, 1]);
+      for (const priority of [G9ESyncPriority.Foreground, G9ESyncPriority.Background]) {
+        const before = await left('a');
+        await d.engine.sync({ push: false, subscriptions: [b], priority });
+        expect(before - (await left('a'))).toBe(taken);
+      }
+      // "Take the server's copy": nothing is selected, so the row is what the person waits for, whatever the option says.
+      await d.engine.sync({ push: false, subscriptions: [a], priority: G9ESyncPriority.UserInteractive });
+      expect(await left('a')).toBe(0);
+      await d.query('UPDATE g9_rows SET server_ver = -1 WHERE pk = ?1', [key(7)]);
+      await d.engine.sync({ push: false, subscriptions: [], priority: G9ESyncPriority.UserInteractive });
+      expect(await left('a')).toBe(0);
+    }
+  });
+
   it('a user’s edit between two commits survives', async () => {
     const d = await setup();
     seed(d.server, 'a', 0, 3000);

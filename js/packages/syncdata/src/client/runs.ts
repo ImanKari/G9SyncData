@@ -382,6 +382,12 @@ export interface G9SyncEngineOptions {
    */
   deferDueReconciles?: boolean;
   /**
+   * Rows marked for the server's copy (`refetchRows`, `revertRejected`) of subscriptions a run did NOT select that it takes along, at most
+   * (1.6.3, ADR-0110). Only in runs nobody waits for: a UserInteractive run that selects something takes none; one that selects nothing
+   * (`subscriptions: []`, "take the server's copy") takes at least 500. 0 = they come with their own subscription's runs. Default 500.
+   */
+  otherWaitingRows?: number;
+  /**
    * Repair or download (ADR-0066, ADR-0091): a reconciliation that would fetch at least this many rows - the subscription's TOTAL, every
    * table - hands the subscription to the snapshot pull of the run; from 2,000 rows it also does when the device's measured repair cost
    * (`ReconcileFetchPerKRow`) exceeds downloading every row of the subscription (a download's and an apply's measured fixed part plus
@@ -439,6 +445,7 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     reconcileApplyRows: options?.reconcileApplyRows ?? 20000,
     reconcileApplyBytes: options?.reconcileApplyBytes ?? 4 * 1024 * 1024,
     deferDueReconciles: options?.deferDueReconciles ?? false,
+    otherWaitingRows: options?.otherWaitingRows ?? 500,
     reconcileSnapshotThreshold: options?.reconcileSnapshotThreshold ?? 100000,
     reconcileHandOverOnNewEpoch: options?.reconcileHandOverOnNewEpoch ?? true,
     maxDecodedFrameBytes: options?.maxDecodedFrameBytes ?? 64 * 1024 * 1024,

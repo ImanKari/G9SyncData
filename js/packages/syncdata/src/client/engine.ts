@@ -102,7 +102,7 @@ const WAITING_KEYS_PER_REQUEST = 2_000;
 const WAITING_COMMIT_ROWS = 1_000;
 const WAITING_COMMIT_BYTES = 1024 * 1024;
 /** Waiting rows of subscriptions the run did not select: enough for rows a person gave up (ADR-0090), never a farm's refetch. */
-const WAITING_OTHER_ROWS = 500;
+const WAITING_ROWS_OF_NO_SELECTION = 500;
 
 /**
  * The client sync engine (`G9CSyncEngine`): one per local database. Owns a prioritised run queue, so status queries
@@ -1028,7 +1028,7 @@ export class G9SyncEngine {
           const pulled = await pull();
 
           // ------------------------------------------------------------ 7b. rows waiting for the server's copy, by key (ADR-0090, ADR-0102)
-          const fetched = await this._fetchWaitingRows(negotiated, definitions, states, pulled, hello.maxFetchKeys ?? 0, tracker, changes, byKey, ct);
+          const fetched = await this._fetchWaitingRows(negotiated, definitions, states, pulled, hello.maxFetchKeys ?? 0, this._otherWaitingRows(request), tracker, changes, byKey, ct);
           reconciled += fetched;
 
           // ------------------------------------------------------------ 7c. the comparisons this run was asked for (ADR-0102)
@@ -1733,15 +1733,25 @@ export class G9SyncEngine {
    * Rows waiting for the server's copy (`revertRejected`, `refetchRows`; ADR-0090, ADR-0102), fetched BY KEY after the pull, which may
    * have brought some of them. The queue is the database: a row leaves it with the commit that writes it, so a run that is cut goes on
    * where it stopped and repeats at most one commit. Each row goes through the first subscription holding it that this run pulled from a
-   * cursor - one without a cursor was downloaded whole. Of rows only OTHER subscriptions hold, a run takes a few hundred: a reverted row
-   * comes back with any selection, and a farm's refetch waits for that farm's own run. Returns the rows applied.
+   * cursor - one without a cursor was downloaded whole. Of rows only OTHER subscriptions hold it takes at most `others`
+   * ({@link _otherWaitingRows}); a farm's refetch waits for that farm's own run. Returns the rows applied.
    */
+  /**
+   * How many waiting rows of subscriptions the run did NOT select it takes along (1.6.3, ADR-0110): none when a person waits for what they
+   * selected. A run that selects nothing is how a host takes the server's copy of a row given up (ADR-0090): it always takes some.
+   */
+  private _otherWaitingRows(request: G9ResolvedSyncRequest): number {
+    if (request.subscriptions !== null && request.subscriptions.length === 0) return Math.max(WAITING_ROWS_OF_NO_SELECTION, this._options.otherWaitingRows);
+    return request.priority === G9ESyncPriority.UserInteractive ? 0 : this._options.otherWaitingRows;
+  }
+
   private async _fetchWaitingRows(
     negotiated: G9DtNegotiatedTable[],
     definitions: { [name: string]: G9DtSubscriptionDefinition },
     states: { [key: string]: G9DtSubscriptionState },
     pulled: readonly G9SyncSubscriptionRecord[],
     serverMaxFetchKeys: number,
+    others: number,
     tracker: G9SyncProgressTracker,
     changes: G9ApplyReport,
     received: { rows: number; bytes: number },
@@ -1781,7 +1791,6 @@ export class G9SyncEngine {
     let done = 0;
     let left = 0;
     let applied = 0;
-    let others = WAITING_OTHER_ROWS;
     let entered = false;
 
     for (const [holder, memberships] of work) {
