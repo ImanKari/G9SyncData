@@ -881,8 +881,8 @@ export class G9SyncEngine {
           }
 
           // ------------------------------------------------------------ 5. plan (or resume a staged pull)
-          /** One pull of the usable subscriptions; returns them with the cursors it started from. */
-          const pull = async (): Promise<G9SyncSubscriptionRecord[]> => {
+          /** One pull of the usable subscriptions; returns them with the cursors it started from, and whether it resumed an earlier plan. */
+          const pullOnce = async (): Promise<{ pulled: G9SyncSubscriptionRecord[]; resumed: boolean }> => {
             tracker.enter(G9ESyncPhase.Planning);
             const failedKeys: { [key: string]: true } = {};
             for (const p of problems) failedKeys[p.key] = true;
@@ -907,12 +907,14 @@ export class G9SyncEngine {
               const problemsBefore = problems.length;
               const syncedBefore = synced.length;
               let runId: string | null = null;
+              let resumed = false;
               try {
                 const staged = await this._store.getStagedPullForGeneration(generation, ct);
                 let plan: G9DtPullPlan;
                 if (staged && staged.createdUtcMs > Date.now() - this._options.stagedPullMaxAgeMs) {
                   plan = staged.plan;
                   runId = staged.runId;
+                  resumed = true;
                   this._log('information', 20012, `Resuming staged pull ${runId} (${plan.totalRows} rows planned)`);
                 } else {
                   const backfills = await this._store.getPendingBackfills(ct, plannable.map((s) => s.key));
@@ -975,7 +977,7 @@ export class G9SyncEngine {
                   ct,
                 );
                 changes.merge(applied);
-                return plannable;
+                return { pulled: plannable, resumed };
               } catch (exception) {
                 if (
                   attempt === 0 &&
@@ -1008,6 +1010,20 @@ export class G9SyncEngine {
                 throw exception;
               }
             }
+          };
+          /**
+           * A resumed pull ends where ITS plan was made, up to `stagedPullMaxAgeMs` ago. "Succeeded" means up to date now, so the run pulls
+           * once more from the cursors that plan brought (1.6.2, ADR-0109) - once, whatever that pull finds. Cut in between, the first one
+           * stays. Returns the subscriptions as the first pull found them: one without a cursor then was downloaded whole.
+           */
+          const pull = async (): Promise<G9SyncSubscriptionRecord[]> => {
+            const first = await pullOnce();
+            if (first.resumed) {
+              handedOver = false;
+              this._log('information', 20039, 'The resumed pull is applied; pulling once more for what changed since it was planned');
+              await pullOnce();
+            }
+            return first.pulled;
           };
           const pulled = await pull();
 

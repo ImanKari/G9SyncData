@@ -42,9 +42,9 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
             files?.Invoke(o);
         }));
 
-    private static async Task<SyncClient> SubscribedAsync(SyncHarness harness, Guid site, bool files, Action<G9CSqliteSyncStoreOptions>? store = null)
+    private static async Task<SyncClient> SubscribedAsync(SyncHarness harness, Guid site, bool files, Action<G9CSqliteSyncStoreOptions>? store = null, int? retries = null)
     {
-        var client = await harness.CreateClientAsync(store: o =>
+        var client = await harness.CreateClientAsync(configure: o => o.MaxRetries = retries ?? o.MaxRetries, store: o =>
         {
             o.AcceptSnapshotFiles = files;
             o.SnapshotFileCheckpointBytes = 128 * 1024;
@@ -133,6 +133,47 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         await using var reference = await SubscribedAsync(harness, site, files: false);
         await reference.SyncOkAsync();
         await AssertSameDatabaseAsync(reference, client, compareVersions: false);
+    }
+
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_run_that_resumes_a_download_also_brings_what_changed_since_it_was_planned(bool files)
+    {
+        await using var harness = await HarnessAsync(o => o.SegmentBytes = 16 * 1024);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 4000);
+        var pots = await harness.PotIdsAsync(site);
+        await using var client = await CutAsync();
+        await harness.ExecServerAsync("""UPDATE farm."Pot" SET "Status" = 9 WHERE "Id" = $1""", pots[0]);
+
+        // The pull after the resumed one is cut: the run is a link failure and keeps what the first one brought, cursors too.
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.PlanPull);
+        var cut = await client.Engine.SyncAsync(new G9CSyncRequest());
+        Assert.Equal((G9ESyncOutcome.Failed, G9SyncErrorCodes.NetworkFailure), (cut.Outcome, cut.Error!.Code));
+        // A pull of rows leaves the changed row to the next delta; a file holds it as it was.
+        Assert.Equal(files ? 4000 : 3999, await client.CountAsync("Pot"));
+        Assert.All(await client.Engine.GetSubscriptionsAsync(), s => Assert.NotNull(s.Cursor));
+        Assert.Equal(0L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Status = 9"));
+        Assert.Equal(1, (await client.SyncOkAsync()).Downloaded);
+        Assert.Equal(1L, await client.ScalarAsync("SELECT count(*) FROM Pot WHERE Status = 9"));
+
+        // One run when nothing is cut; its counts hold both pulls.
+        await using var second = await CutAsync();
+        await harness.ExecServerAsync("""UPDATE farm."Pot" SET "Status" = 7 WHERE "Id" = $1""", pots[1]);
+        var run = await second.SyncOkAsync();
+        Assert.Equal(1L, await second.ScalarAsync("SELECT count(*) FROM Pot WHERE Status = 7"));
+        Assert.True(run.Downloaded > 4000, $"downloaded {run.Downloaded}");
+        Assert.Equal(run.Subscriptions.Distinct().Count(), run.Subscriptions.Count);
+
+        async Task<SyncClient> CutAsync()
+        {
+            var device = await SubscribedAsync(harness, site, files, o => o.SnapshotFileCheckpointBytes = 64 * 1024, retries: 0);
+            device.InMemory.Faults.BreakStreamAfter(G9ETransportOperation.Pull, chunks: files ? 25 : 2);
+            Assert.Equal(G9ESyncOutcome.Failed, (await device.Engine.SyncAsync(new G9CSyncRequest())).Outcome);
+            return device;
+        }
     }
 
     [PostgresFact]

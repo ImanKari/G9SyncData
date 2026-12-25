@@ -56,6 +56,8 @@ class Server implements G9SyncTransport {
   fetched: string[][] = [];
   /** Breaks each fetch stream after this many pages, as often as the list says. */
   breakFetchAfter: number[] = [];
+  /** Breaks each pull stream after this many chunks (-1 = not), as often as the list says. */
+  breakPullAfter: number[] = [];
   beforeFetchPage: ((page: number) => void | Promise<void>) | null = null;
   /** Pages the running fetch sent. */
   sent: string[] = [];
@@ -119,6 +121,8 @@ class Server implements G9SyncTransport {
   }
 
   private _planned: { group: string; from: number }[] = [];
+  /** What a plan's token stands for: its rows as they were then. */
+  private readonly _tokens = new Map<string, { group: string; rows: [string, Row][] }[]>();
   private _counter(): number {
     let max = 0;
     this.rows.forEach((r) => (max = Math.max(max, r.version)));
@@ -135,8 +139,10 @@ class Server implements G9SyncTransport {
       rows: this._of(p.group).filter(([, r]) => r.version > p.from).length,
       estimatedBytes: 0,
     }));
+    const token = 't' + this._tokens.size;
+    this._tokens.set(token, this._planned.map((p) => ({ group: p.group, rows: this._of(p.group).filter(([, r]) => r.version > p.from) })));
     return {
-      token: 't',
+      token,
       parts,
       totalRows: parts.reduce((n, p) => n + p.rows, 0),
       estimatedBytes: 0,
@@ -159,13 +165,16 @@ class Server implements G9SyncTransport {
     writer.endSection();
     return writer.toFrame();
   }
-  async *pull(): AsyncGenerator<G9DtSyncChunk> {
+  async *pull(token: string): AsyncGenerator<G9DtSyncChunk> {
     this.calls.push('pull');
+    const breakAfter = this.breakPullAfter.shift() ?? -1;
     let sequence = 0;
-    for (const p of this._planned) {
-      const rows = this._of(p.group).filter(([, r]) => r.version > p.from);
+    for (const p of this._tokens.get(token)!) {
+      if (sequence === breakAfter) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'cut', { retryable: true });
+      const { rows } = p;
       if (rows.length > 0) yield { sequence: sequence++, payload: this._frame(rows), rowCount: rows.length, isFinal: false, subscriptionKey: 'notes?Group=' + p.group };
     }
+    if (sequence === breakAfter) throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'cut', { retryable: true });
     yield { sequence, payload: null, rowCount: 0, isFinal: true };
   }
   async *reconcile(request: G9DtReconcileRequest): AsyncGenerator<G9DtSyncChunk> {
@@ -288,6 +297,71 @@ const seed = (server: Server, group: string, from: number, count: number, versio
   for (let i = from; i < from + count; i++) server.rows.set(key(i), { version, text, group });
 };
 const ago = 'UPDATE g9_subscriptions SET last_reconcile_utc = 1000';
+
+describe('a run that resumes an earlier pull (1.6.2, ADR-0109)', () => {
+  /** A first download cut in the download or in the apply, then one more row and one changed row on the server. */
+  async function cut(where: 'download' | 'apply') {
+    const d = await setup();
+    seed(d.server, 'a', 1, 40);
+    const a = await d.subscribe('a');
+    if (where === 'download') d.server.breakPullAfter = [1];
+    else {
+      const apply = d.store.applyStagedPull.bind(d.store);
+      d.store.applyStagedPull = async () => {
+        d.store.applyStagedPull = apply;
+        throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'killed', { retryable: true });
+      };
+    }
+    expect((await d.engine.sync({ push: false })).outcome).toBe(G9ESyncOutcome.Failed);
+    await d.restart();
+    d.server.rows.set(key(1), { version: 2, text: 'changed since', group: 'a' });
+    d.server.rows.set(key(500), { version: 2, text: 'new since', group: 'a' });
+    d.server.calls.length = 0;
+    return { d, a };
+  }
+  const since = "SELECT count(*) FROM Note WHERE Text LIKE '% since'";
+
+  it.each(['download', 'apply'] as const)('cut in the %s, it also brings what changed since that plan, with one more pull', async (where) => {
+    const { d, a } = await cut(where);
+    const result = await d.engine.sync({ push: false });
+    expect(result.outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(await d.one(since)).toBe(2);
+    expect(await d.one('SELECT count(*) FROM Note')).toBe(41);
+    expect(d.server.calls.filter((c) => c === 'plan').length).toBe(1);
+    expect(result.downloaded).toBe(42); // the 40 rows of the old plan and the 2 since
+    expect(result.subscriptions).toEqual([a]);
+    expect(d.lines.filter((l) => l.startsWith('20039')).length).toBe(1);
+    // A plan made in this very run is not followed by another.
+    d.server.calls.length = 0;
+    await d.engine.sync({ push: false });
+    expect(d.server.calls).toEqual(['hello', 'plan', 'pull']);
+  });
+
+  it('the second pull fails: the first one stays with its cursors, the run is a link failure, and the next run ends it', async () => {
+    const { d } = await cut('download');
+    d.server.breakPullAfter = [-1, 0];
+    const result = await d.engine.sync({ push: false });
+    expect([result.outcome, result.error?.code]).toEqual([G9ESyncOutcome.Failed, G9SyncErrorCodes.NetworkFailure]);
+    expect(await d.one('SELECT count(*) FROM Note')).toBe(40);
+    expect((await d.query('SELECT cursor FROM g9_subscriptions'))[0]).toEqual(['1']);
+    expect(await d.one(since)).toBe(0);
+    expect((await d.engine.sync({ push: false })).outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(await d.one(since)).toBe(2);
+  });
+
+  it('is done once, also when the server changes again meanwhile', async () => {
+    const { d } = await cut('download');
+    const plan = d.server.planPull.bind(d.server);
+    d.server.planPull = async (request) => {
+      const planned = await plan(request);
+      d.server.rows.set(key(2), { version: 9, text: 'even later', group: 'a' });
+      return planned;
+    };
+    expect((await d.engine.sync({ push: false })).outcome).toBe(G9ESyncOutcome.Succeeded);
+    expect(d.server.calls.filter((c) => c === 'plan').length).toBe(1);
+    expect(await d.one(since)).toBe(2);
+  });
+});
 
 describe('a comparison only the clock asks for (ADR-0102)', () => {
   it('without the option it stays in the run, before the pull, and the run says why', async () => {

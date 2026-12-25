@@ -285,11 +285,13 @@ public sealed partial class G9CSyncEngine
                 // TokenSigningKey, or the token outlived TokenLifetime) costs ONE replan from the same cursors before it fails the run:
                 // nothing of a staged pull is applied before its download completes, so only the download is lost (ADR-0099).
                 var tokenReplanned = false;
+                var pulledAgain = false;
                 for (var attempt = 0; ; attempt++)
                 {
                     var problemsBefore = problems.Count;
                     var syncedBefore = synced.Count;
                     string? runId = null;
+                    var resumed = false;
                     try
                     {
                         var staged = await _store.GetStagedPullAsync(generation, ct).ConfigureAwait(false);
@@ -298,6 +300,7 @@ public sealed partial class G9CSyncEngine
                         {
                             plan = staged.Plan;
                             runId = staged.RunId;
+                            resumed = true;
                             LogResumingPull(_logger, runId, plan.TotalRows);
                         }
                         else
@@ -334,7 +337,7 @@ public sealed partial class G9CSyncEngine
                             }
                         }
 
-                        synced.AddRange(plan.Cursors.Select(c => c.Key));
+                        synced.AddRange(plan.Cursors.Select(c => c.Key).Where(k => !synced.Contains(k)).ToList());
                         var fileParts = plan.Parts.Count(p => p.Kind == G9EPullPartKind.SnapshotFile);
                         if (fileParts > 0) LogSnapshotFilesPlanned(_logger, fileParts, plan.Parts.Where(p => p.Kind == G9EPullPartKind.SnapshotFile).Sum(p => p.Rows));
                         tracker.Expect(G9ESyncPhase.Downloading, Math.Max(200, DownloadCost.Expected(history, plan.TotalRows)));
@@ -342,11 +345,13 @@ public sealed partial class G9CSyncEngine
 
                         // ------------------------------------------------------------ 6. download (resumable)
                         tracker.Enter(G9ESyncPhase.Downloading, plan.TotalRows, plan.EstimatedBytes);
-                        (downloaded, downloadedBytes) = await DownloadAsync(runId, plan, tracker, ct).ConfigureAwait(false);
+                        var (rows, bytes) = await DownloadAsync(runId, plan, tracker, ct).ConfigureAwait(false);
+                        downloaded += rows;
+                        downloadedBytes += bytes;
 
                         // ------------------------------------------------------------ 7. apply (atomic, or in committed slices)
                         if (handedOver) tracker.ReserveApplyTail(0.1);
-                        tracker.Enter(G9ESyncPhase.Applying, downloaded);
+                        tracker.Enter(G9ESyncPhase.Applying, rows);
 
                         // Each slice is committed and readable when it is announced, so the application can draw those rows immediately
                         // instead of waiting for the whole pull (ADR-0053). Without slicing configured, exactly one slice arrives at the end.
@@ -356,7 +361,22 @@ public sealed partial class G9CSyncEngine
                                 if (slice.Report.Total > 0) RaiseRowsApplied(slice.Report, G9ESyncPhase.Applying, slice);
                             }), ct).ConfigureAwait(false);
                         changes.Merge(applied);
-                        break;
+                        if (!resumed || pulledAgain) break;
+
+                        // A resumed pull ends where ITS plan was made, up to StagedPullMaxAge ago. "Succeeded" means up to date now, so the run
+                        // pulls once more from the cursors that plan brought (ADR-0109) - once, whatever that pull finds. Cut in between,
+                        // the first one stays.
+                        LogPullingAgain(_logger);
+                        pulledAgain = true;
+                        handedOver = false;
+                        tracker.Enter(G9ESyncPhase.Planning);
+                        failedKeys = problems.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+                        current = (await _store.GetSubscriptionsAsync(ct).ConfigureAwait(false)).ToDictionary(s => s.Key, StringComparer.Ordinal);
+                        plannable = usable.Where(s => !failedKeys.Contains(s.Key) && current.ContainsKey(s.Key)).Select(s => current[s.Key]).ToList();
+                        generation = StageGeneration(hello, plannable, states, negotiated);
+                        allowFiles = _options.AcceptSnapshotFiles;
+                        tokenReplanned = false;
+                        attempt = -1;
                     }
                     catch (G9CSyncException exception) when (attempt == 0 && !ct.IsCancellationRequested
                                                               && exception.Code is G9SyncErrorCodes.SnapshotFileUnavailable or G9SyncErrorCodes.SnapshotFileCorrupt)
@@ -1019,6 +1039,9 @@ public sealed partial class G9CSyncEngine
 
     [LoggerMessage(EventId = 20012, Level = LogLevel.Information, Message = "Resuming staged pull {StagedRunId} ({Rows} rows planned)")]
     private static partial void LogResumingPull(ILogger logger, string stagedRunId, long rows);
+
+    [LoggerMessage(EventId = 20039, Level = LogLevel.Information, Message = "The resumed pull is applied; pulling once more for what changed since it was planned")]
+    private static partial void LogPullingAgain(ILogger logger);
 
     [LoggerMessage(EventId = 20013, Level = LogLevel.Warning, Message = "Transient {Operation} failure, retry {Attempt}: {Message}")]
     private static partial void LogRetry(ILogger logger, string operation, int attempt, string message);

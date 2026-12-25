@@ -103,7 +103,7 @@ keep them quick and pure.
 4. **Reconcile** those that need it: server said so, definition/auth hash changed, `ForceReconcile`, adopted rows, or
    `ReconcileEvery` elapsed (TypeScript: `client-pull-first.md`). Then **reverted rows** (ADR-0090): clean rows at version -1 held by a persistent subscription not
    reconciled now (nor NeedsReconcile/Failed) are fetched by key (FetchRows) and applied - one Reconciling slot, events 20034/20035.
-5. **Plan** the pull (or resume a staged pull younger than `StagedPullMaxAge`). The plan has exact row counts per part.
+5. **Plan** the pull (or resume a staged pull younger than `StagedPullMaxAge`, then pull once more: ADR-0109). The plan has exact row counts per part.
 6. **Download** chunks into staging; each chunk carries a resume point.
 7. **Apply** the staged pull atomically and store the new cursors in the same transaction.
 8. **Post steps** (app-owned, with their own progress slice), then persist the run report and phase statistics.

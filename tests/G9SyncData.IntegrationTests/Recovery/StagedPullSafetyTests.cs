@@ -122,15 +122,17 @@ public sealed class StagedPullSafetyTests(ITestOutputHelper output)
         await harness.WaitForCaptureAsync();
         await StageFullyAsync(client);
 
-        // Nothing changed since the stage was planned: the run applies it without asking the server for the rows again.
+        // Nothing changed since the stage was planned: the run applies it without asking the server for its rows again.
         var plans = client.InMemory.CallCount(G9ETransportOperation.PlanPull);
         var pulls = client.InMemory.CallCount(G9ETransportOperation.Pull);
         var result = await client.SyncOkAsync();
 
         Assert.Equal(25, await client.CountAsync("Pot"));
-        Assert.Equal(plans, client.InMemory.CallCount(G9ETransportOperation.PlanPull));
-        Assert.Equal(pulls, client.InMemory.CallCount(G9ETransportOperation.Pull));
+        // One plan and one pull: what changed since the stage was planned (ADR-0109), here nothing.
+        Assert.Equal(plans + 1, client.InMemory.CallCount(G9ETransportOperation.PlanPull));
+        Assert.Equal(pulls + 1, client.InMemory.CallCount(G9ETransportOperation.Pull));
         Assert.Equal(5, result.Applied);
+        Assert.Equal(5, result.Downloaded);
     }
 
     [PostgresFact]
@@ -142,7 +144,7 @@ public sealed class StagedPullSafetyTests(ITestOutputHelper output)
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
         await harness.InsertPotsAsync(site, 20);
-        await using var client = await harness.CreateClientAsync();
+        await using var client = await harness.CreateClientAsync(o => o.MaxRetries = 0);
         await client.Engine.SubscribeAsync("sites");
         await client.Engine.SubscribeAsync("site-pots", SitePots(site));
         await client.SyncOkAsync();
@@ -162,16 +164,19 @@ public sealed class StagedPullSafetyTests(ITestOutputHelper output)
 
         var plans = client.InMemory.CallCount(G9ETransportOperation.PlanPull);
         var pulls = client.InMemory.CallCount(G9ETransportOperation.Pull);
+        // Only the old plan here: the pull that follows a resumed one (ADR-0109) is cut, so the cursors below are what that plan left.
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.PlanPull);
         var resumed = await client.Engine.SyncAsync(new G9CSyncRequest { Subscriptions = ["site-pots"] });
 
-        Assert.True(resumed.IsSuccess, resumed.Error?.Message);
+        Assert.Equal(G9SyncErrorCodes.NetworkFailure, resumed.Error?.Code);
         Assert.Equal(25, await client.CountAsync("Pot"));
-        Assert.Equal(plans, client.InMemory.CallCount(G9ETransportOperation.PlanPull));
+        Assert.Equal(plans + 1, client.InMemory.CallCount(G9ETransportOperation.PlanPull));
         Assert.Equal(pulls, client.InMemory.CallCount(G9ETransportOperation.Pull));
 
         // A cursor another run moved on in the meantime is not set back by the older plan.
         Assert.Equal(sitesCursor, await CursorAsync(client, "sites"));
         Assert.Equal(2, await client.CountAsync("Site"));
+        Assert.Equal(0, (await client.SyncOkAsync()).Downloaded);
     }
 
     [PostgresFact]

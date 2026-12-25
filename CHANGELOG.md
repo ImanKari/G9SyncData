@@ -2,6 +2,13 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.2
+
+- **A run that resumes an earlier pull also brings what changed since that pull was planned** (ADR-0109, both clients). It ended with the old
+  plan and reported `Succeeded`, up to `stagedPullMaxAgeMs` behind the server. It now pulls once more from the cursors that plan brought:
+  once, only after a resumed pull, and the result's counts hold both. If the second pull fails, the first one stays with its cursors and
+  the run fails with that error. Event 20039.
+
 ## 1.6.1
 
 - **A token refused at negotiate is `G9S-AUTH-401` at once** (`@g9tm/syncdata`, `@g9tm/syncdata-lynx`; 1.5.x too): SignalR keeps the 401 or
