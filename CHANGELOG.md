@@ -2,6 +2,13 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.1
+
+- **A token refused at negotiate is `G9S-AUTH-401` at once** (`@g9tm/syncdata`, `@g9tm/syncdata-lynx`; 1.5.x too): SignalR keeps the 401 or
+  403 only in the text of its error and the client went on trying, so a refused token ended as a retryable "did not open in time" after
+  every retry. The connect and reconnect loops now stop on a refusal, and the next connect asks the token factory again. The .NET client
+  already did. On Lynx this needs `skipNegotiation: false`: without negotiate SignalR drops the status of a refused WebSocket upgrade.
+
 ## 1.6.0
 
 The code of 1.6.0-rc.5; the entries of the release candidates below say each part in full. Deploy the server first or together with the

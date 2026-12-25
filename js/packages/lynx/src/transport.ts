@@ -22,9 +22,13 @@ export interface G9LynxSyncTransportOptions extends Omit<G9SignalRSyncTransportO
  * trip by default; long polling over `fetch` where no native module is linked.
  */
 export function createLynxSyncTransport(options: G9LynxSyncTransportOptions): G9SignalRSyncTransport {
+  // The transport wraps the reconnect policy (a refused token ends the retries): a policy of the host goes in before, not over it.
+  const reconnectPolicy = options.lynx?.reconnectPolicy ?? options.client?.reconnectPolicy;
   return new G9SignalRSyncTransport({
     ...options,
-    createClient: (clientOptions) => new G9Client(lynxClientOptions({ ...clientOptions, ...(options.client ?? {}), ...(options.lynx ?? {}) })),
+    client: { ...(options.client ?? {}), ...(reconnectPolicy === undefined ? {} : { reconnectPolicy }) },
+    createClient: (clientOptions) =>
+      new G9Client(lynxClientOptions({ ...clientOptions, ...(options.client ?? {}), ...(options.lynx ?? {}), reconnectPolicy: clientOptions.reconnectPolicy })),
   });
 }
 

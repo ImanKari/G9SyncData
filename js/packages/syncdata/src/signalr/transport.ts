@@ -2,8 +2,8 @@
 // (its jittered reconnect policy and connection states), every failure surfacing as a G9SyncException with the server's
 // stable code. Lynx hosts build the client with the native WebSocket of @g9tm/signalr-supernetcore-lynx
 // (`createLynxSyncTransport` in @g9tm/syncdata-lynx does).
-import { G9Client, type G9ClientOptions } from '@g9tm/signalr-supernetcore-client';
-import { HubConnectionState, Subject, type IHubProtocol, type IStreamResult, type ISubscription } from '@microsoft/signalr';
+import { G9Client, G9ReconnectPolicy, type G9ClientOptions, type G9ReconnectPolicyOptions } from '@g9tm/signalr-supernetcore-client';
+import { HubConnectionState, Subject, type IHubProtocol, type IRetryPolicy, type IStreamResult, type ISubscription } from '@microsoft/signalr';
 import { G9SyncErrorCodes, G9SyncException, isSyncException } from '../abstractions/errors.js';
 import { awakeTimeout, createAbortController, onAbort } from '../internal/abort.js';
 import type { G9SyncTransport } from '../client/transport.js';
@@ -111,6 +111,7 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
       serverTimeoutMs: options.serverTimeoutMs ?? 30000,
       keepAliveIntervalMs: options.keepAliveIntervalMs ?? 10000,
     };
+    clientOptions.reconnectPolicy = stopOnRefusal(options.client?.reconnectPolicy);
     if (options.accessTokenFactory) clientOptions.accessTokenFactory = options.accessTokenFactory;
     this.client = options.createClient ? options.createClient(clientOptions) : new G9Client(clientOptions);
     this.client.on(G9SyncProtocol.Listeners.OnChangesAvailable, (payload: unknown) => this._onChanges(payload));
@@ -478,6 +479,27 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * Whether the server refused the credentials (401 or 403). SignalR puts the status of a refused negotiate only into the TEXT of a
+ * `FailedToNegotiateWithServerError` (LES-0116).
+ */
+function isRefusal(error: unknown): boolean {
+  const status = (error as { statusCode?: unknown } | null | undefined)?.statusCode;
+  if (status === 401 || status === 403) return true;
+  const message = messageOf(error);
+  return message.indexOf('Failed to complete negotiation with the server') >= 0 && /status code\b[^']*'40[13]'/i.test(message);
+}
+
+/**
+ * The client's own connect and reconnect loops give up on a refusal: the same token is refused again, and every caller waiting on the loop
+ * would see a connection that "did not open in time" instead of the reason. The next connect asks the token factory afresh.
+ */
+function stopOnRefusal(policy: G9ClientOptions['reconnectPolicy']): IRetryPolicy {
+  const inner: IRetryPolicy =
+    policy && typeof (policy as IRetryPolicy).nextRetryDelayInMilliseconds === 'function' ? (policy as IRetryPolicy) : new G9ReconnectPolicy(policy as G9ReconnectPolicyOptions | undefined);
+  return { nextRetryDelayInMilliseconds: (context) => (isRefusal(context.retryReason) ? null : inner.nextRetryDelayInMilliseconds(context)) };
+}
+
+/**
  * The sync exception for a transport failure (`Map`): the server's `[G9S|code|retryable]` marker wins; any other hub
  * error is a retryable server error; 401/403 is Unauthorized; the rest is a retryable network failure. Null leaves the
  * error as it is (an already mapped one).
@@ -488,8 +510,7 @@ export function mapError(error: unknown, canceled: boolean): G9SyncException | n
   const message = messageOf(error);
   const marked = G9SyncHubErrors.tryParse(message);
   if (marked) return marked;
-  const status = (error as { statusCode?: unknown }).statusCode;
-  if (status === 401 || status === 403) return new G9SyncException(G9SyncErrorCodes.Unauthorized, 'The sync server refused the credentials.', { cause: error });
+  if (isRefusal(error)) return new G9SyncException(G9SyncErrorCodes.Unauthorized, 'The sync server refused the credentials.', { cause: error });
   if (error instanceof Error && error.name === 'AbortError') return new G9SyncException(G9SyncErrorCodes.Canceled, message, { cause: error });
   // A completion error from the hub: SignalR words it "An unexpected error occurred invoking '…' on the server."
   if (/on the server|HubException/i.test(message)) return new G9SyncException(G9SyncErrorCodes.ServerError, message, { retryable: true, cause: error });

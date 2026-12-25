@@ -126,7 +126,7 @@ services.AddG9SyncDataClient(model)
 | `StreamIdleTimeout` (between chunks of Pull, Reconcile, FetchRows) | 120 s |
 
 Error mapping: `HubException` with an envelope → that code; other `HubException` → `G9S-SRV-ERROR`; HTTP 401/403 →
-`G9S-AUTH-401` (not retryable); everything else (socket, timeout, "connection is not active") → `G9S-NET-FAILURE`
+`G9S-AUTH-401` (not retryable; TypeScript reads a refused negotiate from the message and stops SignalR's loops, LES-0116); everything else (socket, timeout, "connection is not active") → `G9S-NET-FAILURE`
 (retryable). Caller cancellation is rethrown as is.
 
 A call or stream that runs out of its limit is a retryable `G9S-NET-FAILURE`, and the transport STOPS the connection so the retry
