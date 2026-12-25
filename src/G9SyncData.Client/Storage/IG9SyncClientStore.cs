@@ -36,6 +36,11 @@ public interface IG9SyncClientStore : IAsyncDisposable
     Task<IReadOnlyList<G9DtBackfillRequest>> GetPendingBackfillsAsync(IReadOnlyCollection<string> subscriptions, CancellationToken cancellationToken) =>
         GetPendingBackfillsAsync(cancellationToken);
 
+    /// <summary>The size of snapshot-file messages an earlier life of the app learned for its link (ADR-0112); null = none, or a store that keeps none.</summary>
+    Task<int?> GetFileMessageBytesAsync(CancellationToken cancellationToken) => Task.FromResult<int?>(null);
+
+    Task SetFileMessageBytesAsync(int bytes, CancellationToken cancellationToken) => Task.CompletedTask;
+
     // ------------------------------------------------ subscriptions
 
     Task<IReadOnlyList<G9CSyncSubscriptionRecord>> GetSubscriptionsAsync(CancellationToken cancellationToken);

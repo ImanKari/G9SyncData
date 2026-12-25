@@ -328,13 +328,14 @@ internal sealed class SyncHarness : IAsyncDisposable
     /// <param name="clientModel">The device model; default <see cref="TestSchema.Client" />.</param>
     /// <param name="transportFactory">A transport of the test's own (e.g. routing calls across server instances); default in-memory or SignalR.</param>
     /// <param name="protocol">The hub protocol a SignalR client speaks.</param>
+    /// <param name="path">The database of an earlier client: the same device after its app was closed.</param>
     public async Task<SyncClient> CreateClientAsync(Action<G9CSyncEngineOptions>? configure = null, G9CSyncCaller? caller = null,
         Func<string, Task>? prepareDatabase = null, Action<G9CSqliteSyncStoreOptions>? store = null, Func<IG9SyncTransport>? transportFactory = null,
-        G9CSyncClientModel? clientModel = null, G9ESyncHubProtocol protocol = G9ESyncHubProtocol.MessagePack)
+        G9CSyncClientModel? clientModel = null, G9ESyncHubProtocol protocol = G9ESyncHubProtocol.MessagePack, string? path = null)
     {
         var directory = Path.Combine(Path.GetTempPath(), "g9sync-tests");
         Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".db");
+        path ??= Path.Combine(directory, Guid.NewGuid().ToString("N") + ".db");
         if (prepareDatabase is not null)
         {
             await prepareDatabase(path);

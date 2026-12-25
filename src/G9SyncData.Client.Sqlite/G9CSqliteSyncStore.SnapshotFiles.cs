@@ -136,8 +136,8 @@ public sealed partial class G9CSqliteSyncStore
             pending.Rows += chunk.RowCount;
             pending.Bytes += payload.Length;
             pending.Unsynced += segment.Length;
-            // A segment that came in parts came over a slow link (ADR-0111): what it took minutes to bring is kept at once.
-            if (!last && segment.Parts <= 1 && pending.Unsynced < Math.Max(1, _options.SnapshotFileCheckpointBytes)) return;
+            // The engine marks every segment that came over a link that is slow or broke (ADR-0111, ADR-0112): it is kept at once.
+            if (!last && segment.Parts < 1 && pending.Unsynced < Math.Max(1, _options.SnapshotFileCheckpointBytes)) return;
 
             // The checkpoint: data first, then the record that it is there.
             file.Flush(flushToDisk: true);
@@ -175,6 +175,32 @@ public sealed partial class G9CSqliteSyncStore
             throw Corrupt($"Snapshot file {fileId} has an inconsistent manifest.");
         }
     }
+
+    /// <inheritdoc />
+    public async Task<int?> GetFileMessageBytesAsync(CancellationToken cancellationToken)
+    {
+        EnsureInitialized();
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        return int.TryParse(Meta(connection, null, FileMessageBytesKey), NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : null;
+    }
+
+    /// <inheritdoc />
+    public async Task SetFileMessageBytesAsync(int bytes, CancellationToken cancellationToken)
+    {
+        EnsureInitialized();
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            SetMeta(connection, null, FileMessageBytesKey, bytes.ToString(CultureInfo.InvariantCulture));
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private const string FileMessageBytesKey = "file_message_bytes";
 
     /// <summary>Forgets the segments written since the last checkpoint of a run: a resumed stream starts at the checkpoint.</summary>
     private void ForgetPendingSegments(string runId)

@@ -22,7 +22,12 @@ public sealed partial class G9CSyncEngine
     private KnownEpoch? _knownEpoch;
 
     /// <summary>What the snapshot-file messages of this link should be (ADR-0111).</summary>
-    private readonly G9CFileMessageSize _fileMessages = new();
+    private G9CFileMessageSize? _fileMessages;
+
+    private int _keptFileMessageBytes;
+
+    /// <summary>Parts of a segment whose stream broke, for the next stream of the same staged pull - in this run or the next one (ADR-0112).</summary>
+    private G9CFileSegmentParts? _fileParts;
 
     private sealed record KnownEpoch(Guid? Value);
 

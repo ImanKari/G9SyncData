@@ -522,6 +522,17 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
     return subscriptions ? backfillsFor(this, this.reader(), backfills, subscriptions) : backfills;
   }
 
+  async getFileMessageBytes(): Promise<number | null> {
+    this.ensureInitialized();
+    const value = await meta(this.reader(), 'file_message_bytes');
+    return value === null ? null : Number(value);
+  }
+
+  async setFileMessageBytes(bytes: number): Promise<void> {
+    this.ensureInitialized();
+    await this.writeLock.run(() => setMeta(this.writer(), 'file_message_bytes', String(bytes)));
+  }
+
   async maintain(stop?: () => boolean): Promise<boolean> {
     this.ensureInitialized();
     return maintain(this, stop ?? (() => false));

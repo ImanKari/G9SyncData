@@ -141,7 +141,10 @@ export class G9SyncEngine {
   /** The server epoch the device last saw (undefined: not read from the store yet). */
   private _knownEpoch: string | null | undefined = undefined;
   /** What the snapshot-file messages of this link should be (ADR-0111). */
-  private readonly _fileMessages = new FileMessageSize();
+  private _fileMessages: FileMessageSize | null = null;
+  private _keptFileMessageBytes = 0;
+  /** Parts of a segment whose stream broke, for the next stream of the same staged pull - in this run or the next one. */
+  private _fileParts: { runId: string; parts: FileSegmentParts } | null = null;
   /** The running run's tracker: calls, streams and retries report the link to it (1.5.27). */
   private _link: G9SyncProgressTracker | null = null;
   /** The running run has been connected: a later reconnect means the connection dropped between calls. */
@@ -1425,47 +1428,69 @@ export class G9SyncEngine {
 
   private async _download(runId: string, plan: G9DtPullPlan, tracker: G9SyncProgressTracker, ct: AbortSignal): Promise<{ rows: number; bytes: number }> {
     // maxRetries counts failures in a row WITHOUT progress (the .NET twin, DownloadAsync): progress is the DURABLE resume point
-    // moving, not a chunk arriving - segments after the last checkpoint are written again on resume.
+    // moving, not a chunk arriving - segments after the last checkpoint are written again on resume. Parts of a segment that are held for
+    // the next stream (ADR-0112) are progress too: that stream goes on behind them.
     let failures = 0;
-    let lastFailedAt: { stagedRows: number; stagedBytes: number } | null = null;
-    const sizes = this._options.adaptFileMessages && plan.parts.some((p) => p.kind === G9EPullPartKind.SnapshotFile) ? this._fileMessages : null;
+    let lastFailedAt: { stagedRows: number; stagedBytes: number; heldBytes: number } | null = null;
+    const sizes = this._options.adaptFileMessages && plan.parts.some((p) => p.kind === G9EPullPartKind.SnapshotFile) ? await this._fileMessageSize(ct) : null;
+    if (this._fileParts === null || this._fileParts.runId !== runId) this._fileParts = { runId, parts: new FileSegmentParts() };
+    const parts = this._fileParts.parts;
+    // After a break every segment is durable at once: a link that breaks often must not cost what came since the last checkpoint.
+    let broke = false;
+    let carry = true;
     for (;;) {
       const resume = await this._store.getResumePoint(runId, ct);
       let rows = resume.stagedRows;
       let bytes = resume.stagedBytes;
       if (resume.complete) return { rows, bytes };
-      if (lastFailedAt !== null && (resume.stagedRows > lastFailedAt.stagedRows || resume.stagedBytes > lastFailedAt.stagedBytes)) failures = 0;
+      if (lastFailedAt !== null && (resume.stagedRows > lastFailedAt.stagedRows || resume.stagedBytes > lastFailedAt.stagedBytes || parts.bytes > lastFailedAt.heldBytes)) failures = 0;
       tracker.report(rows, bytes);
       const from = resume.continuation ?? { partIndex: 0, afterKey: null, nextSequence: 0 };
       // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
       const fileFrom = (part: number): boolean => plan.parts.some((p, i) => i >= part && p.kind === G9EPullPartKind.SnapshotFile);
       let fileToCome = fileFrom(from.partIndex);
-      const parts = new FileSegmentParts();
+      const held = sizes !== null && carry ? parts.held(segmentOf(from.afterKey)) : null;
+      if (held === null) parts.clear();
+      const heldBytes = parts.bytes;
       sizes?.begin();
       try {
         // Inside the try (the .NET twin, DownloadAsync): a reconnect that fails while the network is still down is one more
         // transient failure, not the end of the run.
         await this._ensureConnected(ct);
-        const continuation = sizes !== null && sizes.bytes > 0 ? { ...from, fileMessageBytes: sizes.bytes } : resume.continuation;
+        const continuation = sizes !== null && (sizes.bytes > 0 || held !== null) ? { ...from, fileMessageBytes: sizes.bytes, ...(held === null ? {} : { fileHeld: held }) } : resume.continuation;
         let larger = false;
         let asked = Date.now();
         for await (const chunk of this._watch(this._transport.pull(plan.token, continuation, ct))) {
           if (chunk.continuation) fileToCome = fileFrom(chunk.continuation.partIndex);
           if (chunk.file && chunk.payload) sizes?.arrived(chunk.payload.length, Date.now() - asked);
+          const inParts = (chunk.file?.parts ?? 0) > 1;
           const whole = parts.join(chunk);
-          if (whole !== null) await this._store.stageChunk(runId, whole, ct);
+          if (whole !== null) {
+            if (whole.file && sizes !== null && (broke || sizes.bytes > 0)) whole.file = { ...whole.file, parts: Math.max(1, whole.file.parts ?? 0) };
+            try {
+              await this._store.stageChunk(runId, whole, ct);
+            } catch (exception) {
+              // Joined from two streams and not the segment: the second server compressed it differently. Asked for again as one.
+              if (!parts.carried || !isSyncException(exception) || exception.code !== G9SyncErrorCodes.SnapshotFileCorrupt) throw exception;
+              carry = false;
+              throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'A snapshot-file segment joined from two streams failed its check; it is asked for again.', { retryable: true, cause: exception });
+            }
+          }
           if (chunk.isFinal) {
             sizes?.finished();
+            await this._keepFileMessageSize(sizes);
+            this._fileParts = null;
             return { rows, bytes };
           }
           rows += chunk.rowCount;
           bytes += chunk.payload ? chunk.payload.length : 0;
           tracker.report(rows, bytes, null, chunk.subscriptionKey ?? null);
           // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.
-          const better = whole !== null && (chunk.file?.parts ?? 0) > 1 && chunk.continuation?.afterKey ? (sizes?.better ?? null) : null;
+          const better = whole !== null && inParts && chunk.continuation?.afterKey ? (sizes?.better ?? null) : null;
           if (better !== null && sizes !== null) {
             this._log('information', 20040, `The link carries ${Math.round((sizes.rate ?? 0) / 1024)} KB/s: the rest of the snapshot file comes in ${better === 0 ? 'whole segments' : `messages of ${better} bytes`}`);
-            sizes.bytes = better;
+            sizes.grow(better);
+            await this._keepFileMessageSize(sizes);
             larger = true;
             break;
           }
@@ -1484,20 +1509,45 @@ export class G9SyncEngine {
           await this._store.discardStagedPull(runId);
           throw exception;
         }
-        if (sizes !== null && fileToCome && !ct.aborted && isTransientError(exception)) {
+        // Only a link that failed says something about the size: a server that is busy or failed itself does not.
+        if (sizes !== null && fileToCome && !ct.aborted && isTransientError(exception)) broke = true;
+        if (sizes !== null && broke && fileToCome && !ct.aborted && isSyncException(exception) && exception.code === G9SyncErrorCodes.NetworkFailure && carry) {
           const before = sizes.bytes;
           sizes.failed();
+          await this._keepFileMessageSize(sizes);
           if (sizes.bytes !== before) this._log('information', 20041, `The link broke in a snapshot file: it is asked for in messages of ${sizes.bytes} bytes now`);
         }
         if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
           this._log('warning', 20013, `Transient pull failure, retry ${failures + 1}: ${messageOf(exception)}`);
           await this._backoffWait(exception, failures, ct);
           failures++;
-          lastFailedAt = resume;
+          lastFailedAt = { stagedRows: resume.stagedRows, stagedBytes: resume.stagedBytes, heldBytes: heldBytes };
           continue;
         }
         throw exception;
       }
+    }
+  }
+
+  /** The size of this link's messages; the first time with what an earlier life of the app learned (ADR-0112). */
+  private async _fileMessageSize(ct: AbortSignal): Promise<FileMessageSize> {
+    if (this._fileMessages === null) {
+      this._fileMessages = new FileMessageSize();
+      const kept = (await this._store.getFileMessageBytes?.(ct)) ?? null;
+      this._fileMessages.restore(kept);
+      this._keptFileMessageBytes = kept ?? 0;
+    }
+    return this._fileMessages;
+  }
+
+  /** Best effort: a size that could not be kept is learned again. */
+  private async _keepFileMessageSize(sizes: FileMessageSize | null): Promise<void> {
+    if (sizes === null || sizes.bytes === this._keptFileMessageBytes || !this._store.setFileMessageBytes) return;
+    try {
+      await this._store.setFileMessageBytes(sizes.bytes);
+      this._keptFileMessageBytes = sizes.bytes;
+    } catch (exception) {
+      this._log('debug', 20042, `The size of the snapshot-file messages could not be kept: ${messageOf(exception)}`);
     }
   }
 
@@ -2393,6 +2443,11 @@ function generationTables(negotiated: readonly G9DtNegotiatedTable[]): string {
   const tables = negotiated.map((t, i) => ({ t, i })).sort((a, b) => a.t.tableId - b.t.tableId || a.i - b.i);
   for (const { t } of tables) text += String(t.tableId) + '\u001F' + t.columns.map((c) => c.name).join(',') + '\n';
   return text;
+}
+
+/** The segment a resume point starts at (`seg:<sha256>:<index>`); 0 at the start of a file. */
+function segmentOf(afterKey: string | null | undefined): number {
+  return afterKey && afterKey.indexOf('seg:') === 0 ? Number(afterKey.slice(afterKey.lastIndexOf(':') + 1)) : 0;
 }
 
 function actionCode(action: number): string {

@@ -229,6 +229,29 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         });
         Assert.Equal((1, 77), (resumed[0].File!.Index, resumed[0].Sequence));
         Assert.NotNull(resumed[0].File!.Manifest);
+
+        // What the device holds of the segment it resumes at is not sent again (ADR-0112); anything the server cannot place starts the segment.
+        var sha = resumed[0].File!.Manifest!.Sha256;
+        var second = whole[1].Payload!;
+        foreach (var (held, at) in new (string?, int)[]
+                 {
+                     ($"{sha}:1:5000", 5000), ($"{sha}:1:{second.Length - 1}", second.Length - 1), ($"{sha}:1:{second.Length}", 0), ($"{sha}:1:{int.MaxValue}", 0),
+                     ($"{sha}:1:99999999999", 0), ($"{sha}:1:-5", 0), ($"{sha}:1:0", 0), ($"{sha}:2:5000", 0), ($"{sha[..^1]}x:1:5000", 0), ($"{sha}:1", 0), ("", 0), ("::", 0), (":1:1:1", 0), (null, 0)
+                 })
+        {
+            foreach (var bytes in new[] { 0, 8192 })
+            {
+                var rest = await PullAsync(new G9DtPullContinuation
+                {
+                    PartIndex = whole[0].Continuation!.PartIndex, AfterKey = whole[0].Continuation!.AfterKey, NextSequence = 77, FileMessageBytes = bytes, FileHeld = held
+                });
+                var segments = rest.GroupBy(c => c.File!.Index).Select(g => g.ToList()).ToList();
+                Assert.True(segments[0].All(c => c.File!.At == at), $"{held}: {segments[0][0].File!.At}");
+                Assert.Equal(second[at..], segments[0].SelectMany(c => c.Payload!).ToArray());
+                Assert.All(segments.Skip(1).SelectMany(g => g), c => Assert.Equal(0, c.File!.At));   // only the first one
+                Assert.Equal(whole.Skip(1).Sum(c => c.RowCount), rest.Sum(c => c.RowCount));
+            }
+        }
     }
 
     [PostgresTheory]
@@ -254,6 +277,140 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         await using var reference = await SubscribedAsync(harness, site, files: false);
         await reference.SyncOkAsync();
         await AssertSameDatabaseAsync(reference, client, compareVersions: false);
+    }
+
+    /// <summary>
+    ///     Whatever a link does (ADR-0112): streams that end after any message, inside a segment or not, an app that is closed in between, another
+    ///     instance that built the file itself, a server that knows no sizes or no held parts, bytes that changed between two streams. The
+    ///     database is the one the row path leaves. <c>G9SYNC_CHAOS</c> = devices per seed, more than the default for a long look.
+    /// </summary>
+    [PostgresTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Random_breaks_restarts_and_servers_always_leave_the_database_of_the_row_path(int seed)
+    {
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        await using var harness = await HarnessAsync(o => o.SegmentBytes = 256 * 1024, configure: o => o.TokenSigningKey = key);
+        var other = await harness.StartServerAsync(server: s => s.UseSnapshotFiles(o =>
+        {
+            o.Directory = Path.Combine(_directory, "other");
+            o.MinRows = 100;
+            o.SegmentBytes = 256 * 1024;
+        }), configure: o => o.TokenSigningKey = key);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 12_000);
+        await using var reference = await SubscribedAsync(harness, site, files: false);
+        await reference.SyncOkAsync();
+
+        var random = new Random(seed);
+        var devices = int.TryParse(Environment.GetEnvironmentVariable("G9SYNC_CHAOS"), out var many) ? many : 12;
+        var (carried, restarts, pulls, corrupted) = (0, 0, 0, 0);
+        for (var n = 0; n < devices; n++)
+        {
+            var id = $"seed {seed}, device {n}";
+            var (breaks, kills, old, swaps) = (random.Next(0, 30), random.Next(0, 3), random.Next(6) == 0, random.Next(3) == 0);
+            var corrupt = random.Next(3) == 0;
+            var startSize = random.Next(4) == 0 ? 0 : 16 * 1024 << random.Next(0, 3);
+            SyncClient? client = null;
+            await using var device = client = await Open(null);
+            await client.Store.SetFileMessageBytesAsync(startSize, CancellationToken.None);
+            for (var run = 0;; run++)
+            {
+                Assert.True(run < 60, id + ": never ended");
+                var result = await client.SyncAsync();
+                if (result.Outcome == G9ESyncOutcome.Succeeded && await client.CountAsync("Pot") == 12_000) break;
+                if (result.Error?.Message.Contains("KILLED", StringComparison.Ordinal) != true) continue;
+                // The app is gone: a new process opens the same database.
+                restarts++;
+                await client.Engine.DisposeAsync();
+                await client.Store.DisposeAsync();
+                client = await Open(client.DatabasePath);
+            }
+
+            (breaks, kills) = (0, 0);   // the link of the checks below is a good one
+            await AssertSameDatabaseAsync(reference, client, compareVersions: false);
+            Assert.Equal(0, (await client.SyncOkAsync(new G9CSyncRequest { ForceReconcile = true })).Changes.Total);
+            Assert.Empty(Directory.EnumerateFiles(client.Store.SnapshotFileDirectory));
+            if (!ReferenceEquals(client, device)) await client.DisposeAsync();
+
+            async Task<SyncClient> Open(string? path)
+            {
+                var inner = new G9CInMemorySyncTransport(harness.Engine, harness.Notifier) { IgnoreFileMessageBytes = old };
+                var link = new ChaosTransport(inner, chunk =>
+                {
+                    if (chunk is { File.At: > 0, File.Part: 0 })
+                    {
+                        carried++;
+                        if (corrupt)
+                        {
+                            corrupt = false;
+                            corrupted++;
+                            chunk.Payload![0] ^= 0x5A;
+                        }
+                    }
+
+                    if (kills > 0 && random.Next(40) == 0)
+                    {
+                        kills--;
+                        throw new InvalidOperationException("KILLED");
+                    }
+
+                    if (breaks <= 0 || random.Next(9) != 0) return;
+                    breaks--;
+                    throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, "cut") { Retryable = true };
+                }, () =>
+                {
+                    pulls++;
+                    if (swaps) inner.Engine = random.Next(2) == 0 ? harness.Engine : other.Engine;
+                });
+                var opened = await harness.CreateClientAsync(o => (o.MaxRetries, o.RetryBaseDelay) = (3, TimeSpan.FromMilliseconds(1)), 
+                    store: o => o.AcceptSnapshotFiles = true, transportFactory: () => link, path: path);
+                if (path is not null) return opened;
+                await opened.Engine.SubscribeAsync("sites");
+                await opened.Engine.SubscribeAsync("site-pots", SitePots(site));
+                return opened;
+            }
+        }
+
+        output.WriteLine($"seed {seed}: {devices} devices, {pulls} pulls, {carried} segments carried over a break, {restarts} restarts, {corrupted} joined from other bytes");
+        Assert.True(carried > 0);
+    }
+
+    /// <summary>Shows every pull message to <paramref name="message" />, which may throw, and every pull to <paramref name="pulling" />.</summary>
+    private sealed class ChaosTransport(G9CInMemorySyncTransport inner, Action<G9DtSyncChunk> message, Action pulling) : IG9SyncTransport
+    {
+        public bool IsConnected => inner.IsConnected;
+
+        public event Action<G9DtChangesAvailable>? ChangesAvailable
+        {
+            add => inner.ChangesAvailable += value;
+            remove => inner.ChangesAvailable -= value;
+        }
+
+        public Task ConnectAsync(CancellationToken cancellationToken) => inner.ConnectAsync(cancellationToken);
+        public Task<G9DtHelloResult> HelloAsync(G9DtHelloRequest request, CancellationToken cancellationToken) => inner.HelloAsync(request, cancellationToken);
+
+        public Task<G9DtPushResult> PushAsync(G9DtPushRequest request, IAsyncEnumerable<G9DtSyncChunk> chunks, CancellationToken cancellationToken) =>
+            inner.PushAsync(request, chunks, cancellationToken);
+
+        public Task<G9DtPullPlan> PlanPullAsync(G9DtPullRequest request, CancellationToken cancellationToken) => inner.PlanPullAsync(request, cancellationToken);
+
+        public async IAsyncEnumerable<G9DtSyncChunk> PullAsync(string token, G9DtPullContinuation? continuation,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            pulling();
+            await foreach (var chunk in inner.PullAsync(token, continuation, cancellationToken))
+            {
+                message(chunk);
+                yield return chunk;
+            }
+        }
+
+        public IAsyncEnumerable<G9DtSyncChunk> ReconcileAsync(G9DtReconcileRequest request, CancellationToken cancellationToken) => inner.ReconcileAsync(request, cancellationToken);
+        public IAsyncEnumerable<G9DtSyncChunk> FetchRowsAsync(G9DtFetchRowsRequest request, CancellationToken cancellationToken) => inner.FetchRowsAsync(request, cancellationToken);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [PostgresFact]
@@ -284,17 +441,19 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         await AssertSameDatabaseAsync(reference, client, compareVersions: false);
     }
 
-    [PostgresFact]
-    public async Task A_link_that_drops_before_every_checkpoint_still_runs_out_of_retries()
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_link_that_drops_before_every_checkpoint_moves_on_segment_by_segment_and_without_that_runs_out_of_retries(bool adapt)
     {
         await using var harness = await HarnessAsync(o => o.SegmentBytes = 16 * 1024);
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
         await harness.InsertPotsAsync(site, 4000);
 
-        // A checkpoint every 1 MiB, a drop after every second segment: segments arrive, but the resume point never moves, so this is
-        // not progress and the run fails after MaxRetries instead of retrying for ever.
-        await using var client = await harness.CreateClientAsync(o => o.MaxRetries = 2, store: o =>
+        // A checkpoint every 1 MiB, a drop after every second segment. Since ADR-0112 every segment after a break is durable at once: each
+        // stream moves on. Without it the resume point never moves, which is not progress, and the run fails after MaxRetries.
+        await using var client = await harness.CreateClientAsync(o => (o.MaxRetries, o.AdaptFileMessages) = (2, adapt), store: o =>
         {
             o.AcceptSnapshotFiles = true;
             o.SnapshotFileCheckpointBytes = 1024 * 1024;
@@ -305,8 +464,15 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         var pullsBefore = client.InMemory.PullContinuations.Count;
         await client.Engine.SubscribeAsync("site-pots", SitePots(site));
         client.InMemory.Faults.BreakStreamAfter(G9ETransportOperation.Pull, chunks: 2, times: 10);
-        var run = await client.SyncAsync();
+        if (adapt)
+        {
+            await client.SyncOkAsync();
+            Assert.Equal(4000, await client.CountAsync("Pot"));
+            Assert.InRange(client.InMemory.PullContinuations.Count - pullsBefore, 5, 11);
+            return;
+        }
 
+        var run = await client.SyncAsync();
         Assert.False(run.IsSuccess);
         Assert.Equal(G9SyncErrorCodes.NetworkFailure, run.Error?.Code);
         Assert.Equal(3, client.InMemory.PullContinuations.Count - pullsBefore);

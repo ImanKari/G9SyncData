@@ -96,6 +96,13 @@ public sealed class G9DtPullContinuation
     ///     in <see cref="G9DtFileSegment.Parts" />. 0 = whole segments. A server before 1.7.0 ignores it. Never set on a chunk's continuation.
     /// </summary>
     public int FileMessageBytes { get; set; }
+
+    /// <summary>
+    ///     What the client still holds of the segment the pull starts at (ADR-0112): <c>{file sha256}:{segment}:{compressed bytes}</c>. The
+    ///     server sends that segment from there on (<see cref="G9DtFileSegment.At" />), or from its start when it is not that file. A server
+    ///     before 1.8.0 ignores it. Never set on a chunk's continuation.
+    /// </summary>
+    public string? FileHeld { get; set; }
 }
 
 /// <summary>One unit of a data stream. <see cref="Payload" /> is a G9RowBatch frame.</summary>

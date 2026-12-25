@@ -2,6 +2,21 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.8.0
+
+- **Snapshot files on links that change, break and swing** (ADR-0112; server and both clients). The message size of 1.7.0 was tried on
+  thousands of simulated links and against the real server with random breaks; what stalled or was noticed late is fixed:
+  - A link that gets better in the middle of a file is noticed after a few messages, however long it was slow before (the rate is that of the
+    last four messages, not of the whole stream), and twice as much is enough for larger messages (1.7.0: four times).
+  - A connection that dies inside a segment costs only the message on its way. The next one goes on behind the bytes the device holds, so a
+    link whose connections never live as long as a segment takes still brings the file.
+  - After a break every segment is kept on disk at once: a fast link that is cut every few seconds moves on.
+  - A link that swings does not swing the size: a growth it breaks makes the next one need eight times the proof.
+  - A busy server says nothing about the link and no longer makes the messages smaller.
+  - The learned size is kept in the device database, so an app that is closed on a bad link does not start from zero.
+- Old and new work together in both directions. Wire: `G9DtPullContinuation.FileHeld`, `G9DtFileSegment.At`. Stores of your own: optional
+  `GetFileMessageBytesAsync` / `SetFileMessageBytesAsync` (`getFileMessageBytes` / `setFileMessageBytes`). Event 20042.
+
 ## 1.7.0
 
 - **The messages of a snapshot file follow the link** (ADR-0111; server and both clients). A segment was one message: at 1 MiB it never got

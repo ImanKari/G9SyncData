@@ -57,8 +57,13 @@ normal apply transaction (event 20025 says how many files and rows a pull carrie
 **Messages follow the link** (1.7.0, ADR-0111). A segment is one message unless the device asks for less with its Pull
 (`G9DtPullContinuation.FileMessageBytes`): then its compressed bytes come in `File.Parts` chunks (`File.Part` from 0), the first with the
 manifest, only the last with rows and a resume point. The engine joins them (`FileSegmentParts`) before the store sees the segment, which
-makes it durable at once. The engine starts with whole segments, asks for less after a break and for more when the link recovers
+makes it durable at once. The engine starts with whole segments, asks for less after a break and for more when twice as much fits
 (`FileMessageSize`; events 20041, 20040; `AdaptFileMessages` = false turns it off).
+
+**A stream that breaks inside a segment** (1.8.0, ADR-0112) costs only the message on its way: the next Pull names what is held
+(`FileHeld`), the server goes on there (`File.At`) when it is the same file, segment and a smaller number of bytes, else it starts the
+segment. The parts live in the engine, across runs, not across a restart of the app; the learned size survives a restart. A new rule here
+is first tried in `test/linkSimulation.test.ts` (`testing.md`).
 
 **Fallback, once per run.** `G9S-FILE-UNAVAILABLE` (the server cannot produce the file) or `G9S-FILE-CORRUPT` (a check
 failed on the device) ends the attempt: the engine discards the staged run, replans WITHOUT files and pulls the same

@@ -68,7 +68,8 @@ changed or tombstone horizon passed) · `Unknown` · `InvalidParameters` · `For
 
 `G9DtSyncChunk { Sequence, Payload, RowCount, SubscriptionKey, IsFinal, Continuation, ReconcileSummary, File }`. A chunk that
 carries `Continuation { PartIndex, AfterKey, NextSequence }` is a **safe resume point**: everything up to it is complete.
-With a pull the client may add `FileMessageBytes` to it: the largest message of a snapshot file (ADR-0111).
+With a pull the client may add `FileMessageBytes` to it, the largest message of a snapshot file (ADR-0111), and `FileHeld`, what it holds
+of the segment it resumes at (ADR-0112; answered with `File.At`).
 Pages with no rows are never sent; the last chunk of a stream has `IsFinal = true`. A **heartbeat** is a chunk with
 `Sequence = -1`, no payload and not final (Reconcile and FetchRows, ADR-0083): skip it, count it as life.
 

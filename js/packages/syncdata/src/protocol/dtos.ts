@@ -77,6 +77,11 @@ export interface G9DtPullContinuation {
   nextSequence: number;
   /** Asked by the client with a pull: the most payload bytes one message of a snapshot file may carry (1.7.0, ADR-0111); absent = whole segments. */
   fileMessageBytes?: number;
+  /**
+   * What the client still holds of the segment the pull starts at (1.8.0, ADR-0112): `<file sha256>:<segment>:<compressed bytes>`. The
+   * server sends that segment from there on ({@link G9DtFileSegment.at}), or from its start when it is not that file.
+   */
+  fileHeld?: string | null;
 }
 
 /** One unit of a data stream; `payload` is a G9RowBatch frame. */
@@ -371,6 +376,8 @@ export interface G9DtFileSegment {
   part?: number;
   /** How many messages the segment comes in; 0, 1 or absent = the payload is the whole segment. */
   parts?: number;
+  /** Where in the compressed segment the first of these messages starts (1.8.0, ADR-0112): what the client said it holds. */
+  at?: number;
 }
 
 export interface G9DtSnapshotFileManifest {

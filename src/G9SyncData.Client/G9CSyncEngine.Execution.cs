@@ -1,5 +1,6 @@
 using System.Runtime.ExceptionServices;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -799,20 +800,32 @@ public sealed partial class G9CSyncEngine
         // staged, a snapshot-file checkpoint) - not a chunk arriving: segments after the last checkpoint are written again on resume,
         // so a link that always drops before the next checkpoint still runs out of retries.
         var failures = 0;
+        // Parts of a segment that are held for the next stream (ADR-0112) are progress too: that stream goes on behind them.
         G9CResumePoint? lastFailedAt = null;
-        var sizes = _options.AdaptFileMessages && plan.Parts.Exists(p => p.Kind == G9EPullPartKind.SnapshotFile) ? _fileMessages : null;
+        var lastHeld = 0;
+        var sizes = _options.AdaptFileMessages && plan.Parts.Exists(p => p.Kind == G9EPullPartKind.SnapshotFile)
+            ? await FileMessageSizeAsync(ct).ConfigureAwait(false)
+            : null;
+        if (_fileParts?.RunId != runId) _fileParts = new G9CFileSegmentParts(runId);
+        var parts = _fileParts;
+
+        // After a break every segment is durable at once: a link that breaks often must not cost what came since the last checkpoint.
+        var broke = false;
+        var carry = true;
         while (true)
         {
             var resume = await _store.GetResumePointAsync(runId, ct).ConfigureAwait(false);
             var rows = resume.StagedRows;
             var bytes = resume.StagedBytes;
             if (resume.Complete) return (rows, bytes);
-            if (lastFailedAt is not null && (resume.StagedRows > lastFailedAt.StagedRows || resume.StagedBytes > lastFailedAt.StagedBytes)) failures = 0;
+            if (lastFailedAt is not null && (resume.StagedRows > lastFailedAt.StagedRows || resume.StagedBytes > lastFailedAt.StagedBytes || parts.Bytes > lastHeld)) failures = 0;
             tracker.Report(rows, bytes);
             var from = resume.Continuation ?? new G9DtPullContinuation();
             // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
             var fileToCome = plan.Parts.Skip(from.PartIndex).Any(p => p.Kind == G9EPullPartKind.SnapshotFile);
-            var parts = new G9CFileSegmentParts();
+            var held = sizes is not null && carry ? parts.Held(SegmentOf(from.AfterKey)) : null;
+            if (held is null) parts.Clear();
+            var heldBytes = parts.Bytes;
             sizes?.Begin();
 
             try
@@ -821,8 +834,11 @@ public sealed partial class G9CSyncEngine
                 // like the drop itself. In the catch below it escaped the retry loop and failed the whole run at the first attempt -
                 // a real phone that lost its network for 25 s mid-download (2026-10-12) failed 22 s in with four retries unused.
                 await EnsureConnectedAsync(ct).ConfigureAwait(false);
-                var continuation = sizes is { Bytes: > 0 }
-                    ? new G9DtPullContinuation { PartIndex = from.PartIndex, AfterKey = from.AfterKey, NextSequence = from.NextSequence, FileMessageBytes = sizes.Bytes }
+                var continuation = sizes is not null && (sizes.Bytes > 0 || held is not null)
+                    ? new G9DtPullContinuation
+                    {
+                        PartIndex = from.PartIndex, AfterKey = from.AfterKey, NextSequence = from.NextSequence, FileMessageBytes = sizes.Bytes, FileHeld = held
+                    }
                     : resume.Continuation;
                 var larger = false;
                 var asked = Stopwatch.GetTimestamp();
@@ -831,11 +847,29 @@ public sealed partial class G9CSyncEngine
                     if (chunk.Continuation is { } next) fileToCome = plan.Parts.Skip(next.PartIndex).Any(p => p.Kind == G9EPullPartKind.SnapshotFile);
                     var received = chunk.Payload?.Length ?? 0;
                     if (chunk.File is not null) sizes?.Arrived(received, Stopwatch.GetElapsedTime(asked).TotalMilliseconds);
+                    var inParts = chunk.File is { Parts: > 1 };
                     var whole = parts.Join(chunk);
-                    if (whole is not null) await _store.StageChunkAsync(runId, whole, ct).ConfigureAwait(false);
+                    if (whole is not null)
+                    {
+                        if (whole.File is { } file && sizes is not null && (broke || sizes.Bytes > 0)) file.Parts = Math.Max(1, file.Parts);
+                        try
+                        {
+                            await _store.StageChunkAsync(runId, whole, ct).ConfigureAwait(false);
+                        }
+                        catch (G9CSyncException exception) when (parts.Carried && exception.Code == G9SyncErrorCodes.SnapshotFileCorrupt)
+                        {
+                            // Joined from two streams and not the segment: the second server compressed it differently. Asked for again as one.
+                            carry = false;
+                            throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure,
+                                "A snapshot-file segment joined from two streams failed its check; it is asked for again.", exception) { Retryable = true };
+                        }
+                    }
+
                     if (chunk.IsFinal)
                     {
                         sizes?.Finished();
+                        await KeepFileMessageSizeAsync(sizes).ConfigureAwait(false);
+                        _fileParts = null;
                         return (rows, bytes);
                     }
 
@@ -844,10 +878,11 @@ public sealed partial class G9CSyncEngine
                     tracker.Report(rows, bytes, subscriptionKey: chunk.SubscriptionKey);
 
                     // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.
-                    if (whole is { File.Parts: > 1, Continuation.AfterKey: not null } && sizes?.Better is { } better)
+                    if (inParts && whole is { Continuation.AfterKey: not null } && sizes?.Better is { } better)
                     {
                         LogFileMessagesLarger(_logger, (sizes.Rate ?? 0) / 1024, better);
-                        sizes.Bytes = better;
+                        sizes.Grow(better);
+                        await KeepFileMessageSizeAsync(sizes).ConfigureAwait(false);
                         larger = true;
                         break;
                     }
@@ -867,10 +902,13 @@ public sealed partial class G9CSyncEngine
             }
             catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception))
             {
-                if (sizes is not null && fileToCome)
+                // Only a link that failed says something about the size: a server that is busy or failed itself does not.
+                if (sizes is not null && fileToCome) broke = true;
+                if (sizes is not null && fileToCome && carry && exception is G9CSyncException { Code: G9SyncErrorCodes.NetworkFailure })
                 {
                     var before = sizes.Bytes;
                     sizes.Failed();
+                    await KeepFileMessageSizeAsync(sizes).ConfigureAwait(false);
                     if (sizes.Bytes != before) LogFileMessagesSmaller(_logger, sizes.Bytes);
                 }
 
@@ -879,7 +917,41 @@ public sealed partial class G9CSyncEngine
                 await BackoffAsync(exception, failures, ct).ConfigureAwait(false);
                 failures++;
                 lastFailedAt = resume;
+                lastHeld = heldBytes;
             }
+        }
+    }
+
+    /// <summary>The segment a resume point starts at (<c>seg:{sha256}:{index}</c>); 0 at the start of a file.</summary>
+    private static int SegmentOf(string? afterKey) =>
+        afterKey is not null && afterKey.StartsWith("seg:", StringComparison.Ordinal)
+        && int.TryParse(afterKey.AsSpan(afterKey.LastIndexOf(':') + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+            ? index
+            : 0;
+
+    /// <summary>The size of this link's messages; the first time with what an earlier life of the app learned (ADR-0112).</summary>
+    private async Task<G9CFileMessageSize> FileMessageSizeAsync(CancellationToken ct)
+    {
+        if (_fileMessages is not null) return _fileMessages;
+        var kept = await _store.GetFileMessageBytesAsync(ct).ConfigureAwait(false);
+        var sizes = new G9CFileMessageSize();
+        sizes.Restore(kept);
+        _keptFileMessageBytes = kept ?? 0;
+        return _fileMessages = sizes;
+    }
+
+    /// <summary>Best effort: a size that could not be kept is learned again.</summary>
+    private async Task KeepFileMessageSizeAsync(G9CFileMessageSize? sizes)
+    {
+        if (sizes is null || sizes.Bytes == _keptFileMessageBytes) return;
+        try
+        {
+            await _store.SetFileMessageBytesAsync(sizes.Bytes, CancellationToken.None).ConfigureAwait(false);
+            _keptFileMessageBytes = sizes.Bytes;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            LogFileMessagesNotKept(_logger, exception.Message);
         }
     }
 
@@ -1084,6 +1156,9 @@ public sealed partial class G9CSyncEngine
     [LoggerMessage(EventId = 20040, Level = LogLevel.Information,
         Message = "The link carries {KilobytesPerSecond:0} KB/s: the rest of the snapshot file comes in messages of {Bytes} bytes (0 = whole segments)")]
     private static partial void LogFileMessagesLarger(ILogger logger, double kilobytesPerSecond, int bytes);
+
+    [LoggerMessage(EventId = 20042, Level = LogLevel.Debug, Message = "The size of the snapshot-file messages could not be kept: {Reason}")]
+    private static partial void LogFileMessagesNotKept(ILogger logger, string reason);
 
     [LoggerMessage(EventId = 20041, Level = LogLevel.Information, Message = "The link broke in a snapshot file: it is asked for in messages of {Bytes} bytes now")]
     private static partial void LogFileMessagesSmaller(ILogger logger, int bytes);

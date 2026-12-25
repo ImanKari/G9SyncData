@@ -703,6 +703,9 @@ export interface G9SyncClientStore {
    * reported (1.6.0, ADR-0104). In short steps; `stop` is asked before each. Never throws; false = stopped with work left.
    */
   maintain?(stop?: () => boolean): Promise<boolean>;
+  /** The size of snapshot-file messages an earlier life of the app learned for its link (1.8.0, ADR-0112); null = none. Optional. */
+  getFileMessageBytes?(signal?: AbortSignal): Promise<number | null>;
+  setFileMessageBytes?(bytes: number, signal?: AbortSignal): Promise<void>;
 
   getSubscriptions(signal?: AbortSignal): Promise<G9SyncSubscriptionRecord[]>;
   ensureSubscription(

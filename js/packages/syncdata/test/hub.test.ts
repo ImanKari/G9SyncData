@@ -117,6 +117,7 @@ describe('hub messages from the .NET server (golden)', () => {
       },
       part: 1,
       parts: 3,
+      at: 65536,
     });
     const empty = decodeBoth('emptyChunk', readSyncChunk);
     expect(empty).toEqual({ sequence: 0, payload: null, rowCount: 0, subscriptionKey: null, isFinal: false, continuation: null, reconcileSummary: null, file: null });

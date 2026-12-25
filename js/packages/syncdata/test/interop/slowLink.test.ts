@@ -48,6 +48,11 @@ async function slowly(target: URL, rate: { bytes: number }) {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
+    /** Every connection dies now, as when a phone changes its cell. */
+    cut: () => {
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+    },
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}${target.pathname}`,
     close: () => {
       for (const s of sockets) s.destroy();
@@ -62,10 +67,11 @@ describe.skipIf(skip !== null)('a snapshot file over a slow link (ADR-0111)', ()
     const folder = mkdtempSync(join(tmpdir(), 'g9sync-js-slow-'));
     const rate = { bytes: 0 };
     let siteId = '';
+    let mayRecover = true;
     let recovery: ReturnType<typeof setTimeout> | undefined;
     const recovers = (ms: number): void => {
       clearTimeout(recovery);
-      recovery = setTimeout(() => (rate.bytes = 0), ms);
+      if (mayRecover) recovery = setTimeout(() => (rate.bytes = 0), ms);
     };
     const proxy = await slowly(new URL(server.hubUrl), rate);
     const device = async (name: string, adaptFileMessages: boolean, protocol: G9ESyncHubProtocol, maxRetries: number, sitesFirst = true) => {
@@ -74,6 +80,13 @@ describe.skipIf(skip !== null)('a snapshot file over a slow link (ADR-0111)', ()
       const store = new G9SqliteSyncStore({ driver, databasePath: path, snapshotFiles: nodeSnapshotFileSink(join(folder, name)) });
       // The limits of a phone (30 s) at a twelfth, so the test takes seconds: a message has 2.5 s to arrive.
       const transport = new G9SignalRSyncTransport({ url: proxy.url, protocol, serverTimeoutMs: 2500, keepAliveIntervalMs: 800, client: { transport: 'websockets', logLevel: 'none' } });
+      const held: string[] = [];
+      const pull = transport.pull.bind(transport);
+      transport.pull = (token, continuation, signal) => {
+        if (continuation?.fileHeld) held.push(continuation.fileHeld);
+        // An older server has to read past what it does not know, on both protocols.
+        return pull(token, oldServer && continuation ? { fileHeld: 'ab:0:5000', ...continuation } : continuation, signal);
+      };
       const lines: string[] = [];
       const engine = new G9SyncEngine(store, transport, sampleModel(), {
         appVersion: 'slow',
@@ -96,6 +109,7 @@ describe.skipIf(skip !== null)('a snapshot file over a slow link (ADR-0111)', ()
       return {
         engine,
         messages,
+        held,
         lines: () => lines.filter((l) => /^(20040|20041|20013|20010|20012|20025|20026)/.test(l)),
         pots: async () => Number((await driver.run(session, [{ sql: 'SELECT count(*) FROM Pot', params: [] }]))[0]!.rows[0]![0]),
         close: async () => {
@@ -123,7 +137,7 @@ describe.skipIf(skip !== null)('a snapshot file over a slow link (ADR-0111)', ()
             const run = await device1.engine.sync();
             expect(run.error?.message ?? null).toBeNull();
             expect(await device1.pots()).toBe(25_000);
-            expect(device1.messages().map((l) => l.slice(0, 5))).toEqual(['20041']);
+            expect(device1.messages()[0]!.slice(0, 5)).toBe('20041');
             expect((await device1.engine.sync({ forceReconcile: true })).changes.total).toBe(0);
             await device1.close();
             rate.bytes = 0;
@@ -151,6 +165,32 @@ describe.skipIf(skip !== null)('a snapshot file over a slow link (ADR-0111)', ()
           rate.bytes = 0;
         }
       });
+
+      // ADR-0112: connections that live a third of the time a segment takes. What came of it is held, and the next one goes on behind it.
+      mayRecover = false;
+      if (!oldServer) {
+        await withServerLog(server, async () => {
+          for (const protocol of [G9ESyncHubProtocol.MessagePack, G9ESyncHubProtocol.Json]) {
+            const cut = await device('cut' + protocol, true, protocol, 5);
+            let cuts = 0;
+            const cutting = setInterval(() => (cuts++, proxy.cut()), 2200);
+            rate.bytes = 60_000;
+            try {
+              const run = await cut.engine.sync();
+              expect(run.error?.message ?? null, cut.lines().join('\n')).toBeNull();
+            } finally {
+              clearInterval(cutting);
+              rate.bytes = 0;
+            }
+            console.log(`${protocol}: ${cuts} cuts\n${cut.lines().join('\n')}`);
+            expect(cuts).toBeGreaterThan(5);
+            expect(cut.held.length).toBeGreaterThan(2);
+            expect(await cut.pots()).toBe(25_000);
+            expect((await cut.engine.sync({ forceReconcile: true })).changes.total).toBe(0);
+            await cut.close();
+          }
+        });
+      }
     } finally {
       proxy.close();
       await server.stop();

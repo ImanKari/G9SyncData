@@ -117,6 +117,9 @@ public sealed class G9DtFileSegment
 
     /// <summary>How many messages the segment comes in; 0 or 1 = the payload is the whole segment.</summary>
     public int Parts { get; set; }
+
+    /// <summary>Where in the compressed segment the first of these messages starts (ADR-0112): what the client said it holds; 0 = its start.</summary>
+    public int At { get; set; }
 }
 
 /// <summary>What a snapshot file is: its size, its segments and the tables inside it.</summary>
