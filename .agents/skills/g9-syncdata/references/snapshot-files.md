@@ -34,7 +34,7 @@ files, their segment containers and JSON records live in `Directory` and are fou
 | `SupersededGrace` | 30 min | a replaced file stays for downloads already streaming it |
 | `MaxCacheBytes` / `MinFreeBytes` | 20 GiB / 2 GiB | LRU limit; no build below the free-space floor (event 21202) |
 | `MaxConcurrentBuilds` | 2 | |
-| `SegmentBytes` / `CompressionQuality` / `CompressionWindow` | 1 MiB / 5 / 22 | segments are Brotli-compressed independently, in parallel (`CompressionParallelism`, half the cores) |
+| `SegmentBytes` (the messages of a slow device are smaller: below) / `CompressionQuality` / `CompressionWindow` | 1 MiB / 5 / 22 | segments are Brotli-compressed independently, in parallel (`CompressionParallelism`, half the cores) |
 | `VerifyBuiltFiles` | true | `quick_check` before a file is offered |
 | `CleanupInterval` | 10 min | expiry, superseded files, LRU |
 
@@ -53,6 +53,12 @@ on, the pull request carries `SnapshotFiles`: the device's DDL per table, its st
 (all its tables) and, when the server reuses an older file, `Delta` parts from that file's snapshot. Segments arrive on
 the ordinary Pull stream (`G9DtSyncChunk.File`) and are staged by the store; the apply copies the file inside the
 normal apply transaction (event 20025 says how many files and rows a pull carries).
+
+**Messages follow the link** (1.7.0, ADR-0111). A segment is one message unless the device asks for less with its Pull
+(`G9DtPullContinuation.FileMessageBytes`): then its compressed bytes come in `File.Parts` chunks (`File.Part` from 0), the first with the
+manifest, only the last with rows and a resume point. The engine joins them (`FileSegmentParts`) before the store sees the segment, which
+makes it durable at once. The engine starts with whole segments, asks for less after a break and for more when the link recovers
+(`FileMessageSize`; events 20041, 20040; `AdaptFileMessages` = false turns it off).
 
 **Fallback, once per run.** `G9S-FILE-UNAVAILABLE` (the server cannot produce the file) or `G9S-FILE-CORRUPT` (a check
 failed on the device) ends the attempt: the engine discards the staged run, replans WITHOUT files and pulls the same

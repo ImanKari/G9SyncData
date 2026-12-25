@@ -75,6 +75,8 @@ export interface G9DtPullContinuation {
   partIndex: number;
   afterKey?: string | null;
   nextSequence: number;
+  /** Asked by the client with a pull: the most payload bytes one message of a snapshot file may carry (1.7.0, ADR-0111); absent = whole segments. */
+  fileMessageBytes?: number;
 }
 
 /** One unit of a data stream; `payload` is a G9RowBatch frame. */
@@ -365,6 +367,10 @@ export interface G9DtFileSegment {
   sha256: string;
   /** Set on the first segment a stream sends for the file (also after a resume). */
   manifest?: G9DtSnapshotFileManifest | null;
+  /** Which of `parts` consecutive messages of this segment the chunk is (1.7.0, ADR-0111); only for a client that asked. */
+  part?: number;
+  /** How many messages the segment comes in; 0, 1 or absent = the payload is the whole segment. */
+  parts?: number;
 }
 
 export interface G9DtSnapshotFileManifest {

@@ -409,7 +409,8 @@ public sealed partial class G9CSyncServerEngine
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         var payload = _tokens.Read(token);
         if (payload.Epoch != _store.Epoch) throw new G9CSyncException(G9SyncErrorCodes.ResyncEpoch, "The server epoch changed since the pull was planned.");
-        if (continuation is null && await _store.IsSnapshotAheadAsync(payload.NewSnapshot, cancellationToken).ConfigureAwait(false))
+        // A first pull that only names its message size starts at the beginning like one without a continuation.
+        if (continuation is null or { PartIndex: 0, AfterKey: null, NextSequence: 0 } && await _store.IsSnapshotAheadAsync(payload.NewSnapshot, cancellationToken).ConfigureAwait(false))
         {
             // Checked once per pull, not per resumed page: the database cannot go back in time between two pages of one stream
             // without also losing the connection, and the resumed call re-reads the token anyway.
@@ -452,7 +453,8 @@ public sealed partial class G9CSyncServerEngine
             {
                 var resume = after;
                 after = null;
-                await foreach (var chunk in StreamSnapshotFileAsync(part, index, resolved[part.Subscription], payload, resume, sequence, cancellationToken).ConfigureAwait(false))
+                await foreach (var chunk in StreamSnapshotFileAsync(part, index, resolved[part.Subscription], payload, resume, sequence,
+                                   continuation?.FileMessageBytes ?? 0, cancellationToken).ConfigureAwait(false))
                 {
                     sequence = chunk.Sequence + 1;
                     yield return chunk;
@@ -935,8 +937,11 @@ public sealed partial class G9CSyncServerEngine
     }
 
     /// <summary>Streams a file part's segments as chunks; the continuation of each names the file's hash and the next segment.</summary>
+    /// <summary>The smallest message a device may ask a snapshot file in: below it the envelope would be most of the traffic.</summary>
+    private const int MinFileMessageBytes = 4096;
+
     private async IAsyncEnumerable<G9DtSyncChunk> StreamSnapshotFileAsync(G9DtTokenPart part, int partIndex, G9CResolvedSubscription subscription,
-        G9DtPullTokenPayload payload, string? resume, int sequence, [EnumeratorCancellation] CancellationToken cancellationToken)
+        G9DtPullTokenPayload payload, string? resume, int sequence, int messageBytes, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         if (_files is null)
         {
@@ -960,10 +965,37 @@ public sealed partial class G9CSyncServerEngine
             first = false;
             G9CSyncServerTelemetry.SnapshotFileBytes.Add(segment.Compressed.Length);
             G9CSyncServerTelemetry.PulledRows.Add(segment.Rows);
+
+            // The device asked for smaller messages (ADR-0111): all parts but the last go here, the last is the chunk below with the rows and
+            // the resume point. The file, its segments and its manifest are the same for every device.
+            var payloadOfLast = segment.Compressed;
+            if (messageBytes > 0 && segment.Compressed.Length > Math.Max(MinFileMessageBytes, messageBytes))
+            {
+                var size = Math.Max(MinFileMessageBytes, messageBytes);
+                var parts = (segment.Compressed.Length + size - 1) / size;
+                for (var i = 0; i < parts - 1; i++)
+                {
+                    yield return new G9DtSyncChunk
+                    {
+                        Sequence = sequence++,
+                        Payload = segment.Compressed.AsSpan(i * size, size).ToArray(),
+                        SubscriptionKey = subscription.Key,
+                        File = new G9DtFileSegment
+                        {
+                            FileId = info.FileId, Index = info.Index, Offset = info.Offset, Length = info.Length, Sha256 = info.Sha256,
+                            Manifest = i == 0 ? info.Manifest : null, Part = i, Parts = parts
+                        }
+                    };
+                }
+
+                payloadOfLast = segment.Compressed.AsSpan((parts - 1) * size).ToArray();
+                (info.Part, info.Parts, info.Manifest) = (parts - 1, parts, null);
+            }
+
             yield return new G9DtSyncChunk
             {
                 Sequence = sequence,
-                Payload = segment.Compressed,
+                Payload = payloadOfLast,
                 RowCount = segment.Rows,
                 SubscriptionKey = subscription.Key,
                 File = info,

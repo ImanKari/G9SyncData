@@ -413,6 +413,11 @@ export interface G9SyncEngineOptions {
    * with a `snapshotFiles` sink). Default true. A file that fails is replaced by the same pull as rows, in the same run.
    */
   acceptSnapshotFiles?: boolean;
+  /**
+   * Ask the server for a snapshot file in messages that fit the link (1.7.0, ADR-0111): whole segments on a good one, smaller parts after a
+   * stream broke, larger again when the link recovers. Default true; false = always whole segments. A server before 1.7.0 ignores it.
+   */
+  adaptFileMessages?: boolean;
   /** A staged pull older than this is discarded instead of resumed. */
   stagedPullMaxAgeMs?: number;
   /** Most payload bytes kept in stages other than the one a run resumes (ADR-0060). */
@@ -452,6 +457,7 @@ export function resolveEngineOptions(options: G9SyncEngineOptions | null | undef
     maxFrameVersion: options?.maxFrameVersion ?? G9SyncProtocol.MaxFrameVersion,
     failOnTypeMismatch: options?.failOnTypeMismatch ?? false,
     acceptSnapshotFiles: options?.acceptSnapshotFiles ?? true,
+    adaptFileMessages: options?.adaptFileMessages ?? true,
     stagedPullMaxAgeMs: options?.stagedPullMaxAgeMs ?? 90 * 60 * 1000,
     stagedPullsMaxBytes: options?.stagedPullsMaxBytes ?? 64 * 1024 * 1024,
     keepDeletedFeedEntries: options?.keepDeletedFeedEntries ?? 50000,

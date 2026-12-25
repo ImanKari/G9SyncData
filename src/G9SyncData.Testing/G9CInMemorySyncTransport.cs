@@ -33,6 +33,9 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
     /// <summary>The identity the server sees. Replace it to simulate a re-login or a permission change.</summary>
     public G9CSyncCaller Caller { get; set; }
 
+    /// <summary>Behaves like a server before 1.7.0, which does not know <c>G9DtPullContinuation.FileMessageBytes</c>.</summary>
+    public bool IgnoreFileMessageBytes { get; set; }
+
     /// <summary>The server the calls go to. Replace it to simulate a deployment (a new model or another instance) between runs.</summary>
     public G9CSyncServerEngine Engine
     {
@@ -104,6 +107,7 @@ public sealed class G9CInMemorySyncTransport : IG9SyncTransport
     {
         _pullContinuations.Enqueue(continuation is null ? null : Clone(continuation, G9SyncJsonContext.Default.G9DtPullContinuation));
         var copy = continuation is null ? null : Clone(continuation, G9SyncJsonContext.Default.G9DtPullContinuation);
+        if (copy is not null && IgnoreFileMessageBytes) copy.FileMessageBytes = 0;
         return StreamAsync(G9ETransportOperation.Pull, ct => _engine.PullAsync(Caller, token, copy, ct), cancellationToken);
     }
 

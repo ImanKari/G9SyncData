@@ -107,6 +107,16 @@ public sealed class G9DtFileSegment
 
     /// <summary>Set on the first segment a stream sends for the file (also after a resume): what the whole file is.</summary>
     public G9DtSnapshotFileManifest? Manifest { get; set; }
+
+    /// <summary>
+    ///     Which of <see cref="Parts" /> consecutive messages of this segment the chunk is, from 0 (ADR-0111): its payload is that piece of the
+    ///     compressed segment. Only for a client that asked (<see cref="G9DtPullContinuation.FileMessageBytes" />); the last one carries the
+    ///     rows and the resume point.
+    /// </summary>
+    public int Part { get; set; }
+
+    /// <summary>How many messages the segment comes in; 0 or 1 = the payload is the whole segment.</summary>
+    public int Parts { get; set; }
 }
 
 /// <summary>What a snapshot file is: its size, its segments and the tables inside it.</summary>

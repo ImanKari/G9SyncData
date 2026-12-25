@@ -136,7 +136,8 @@ public sealed partial class G9CSqliteSyncStore
             pending.Rows += chunk.RowCount;
             pending.Bytes += payload.Length;
             pending.Unsynced += segment.Length;
-            if (!last && pending.Unsynced < Math.Max(1, _options.SnapshotFileCheckpointBytes)) return;
+            // A segment that came in parts came over a slow link (ADR-0111): what it took minutes to bring is kept at once.
+            if (!last && segment.Parts <= 1 && pending.Unsynced < Math.Max(1, _options.SnapshotFileCheckpointBytes)) return;
 
             // The checkpoint: data first, then the record that it is there.
             file.Flush(flushToDisk: true);

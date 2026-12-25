@@ -200,7 +200,8 @@ export async function stageFileSegment(store: StoreInternals, runId: string, chu
   if (!payload) throw corrupt(`Snapshot file ${segment.fileId}: segment ${segment.index} has no payload.`);
 
   const last = segment.index === layout.segments - 1;
-  const sync = last || state.unsynced + segment.length >= Math.max(1, store.options.snapshotFileCheckpointBytes);
+  // A segment that came in parts came over a slow link (ADR-0111): what it took minutes to bring is kept at once.
+  const sync = last || (segment.parts ?? 0) > 1 || state.unsynced + segment.length >= Math.max(1, store.options.snapshotFileCheckpointBytes);
   try {
     await sink.writeSegment(staged.path, segment.offset, payload, segment.length, segment.sha256, sync);
   } catch (error) {

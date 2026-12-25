@@ -90,6 +90,12 @@ public sealed class G9DtPullContinuation
     public int PartIndex { get; set; }
     public string? AfterKey { get; set; }
     public int NextSequence { get; set; }
+
+    /// <summary>
+    ///     Asked by the client with a pull: the most payload bytes one message of a snapshot file may carry (ADR-0111); a longer segment comes
+    ///     in <see cref="G9DtFileSegment.Parts" />. 0 = whole segments. A server before 1.7.0 ignores it. Never set on a chunk's continuation.
+    /// </summary>
+    public int FileMessageBytes { get; set; }
 }
 
 /// <summary>One unit of a data stream. <see cref="Payload" /> is a G9RowBatch frame.</summary>

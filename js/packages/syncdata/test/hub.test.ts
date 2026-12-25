@@ -115,6 +115,8 @@ describe('hub messages from the .NET server (golden)', () => {
         builtUtcMs: Date.UTC(2026, 9, 12, 8, 31, 5),
         tables: [{ tableId: 3, name: 'Pot', versionTable: 'g9snap_ver_3', rows: 300000 }],
       },
+      part: 1,
+      parts: 3,
     });
     const empty = decodeBoth('emptyChunk', readSyncChunk);
     expect(empty).toEqual({ sequence: 0, payload: null, rowCount: 0, subscriptionKey: null, isFinal: false, continuation: null, reconcileSummary: null, file: null });

@@ -47,7 +47,8 @@ waits longer than `AdmissionWait` gets `G9S-SRV-BUSY` (retryable). On a shared d
 
 `UseSnapshotFiles()` needs a native SQLite bundle on the server (linux-x64 is in the bundle) and a directory with an LRU
 size cap and a free-space floor. In a container keep that directory on a volume, or every deploy rebuilds every file.
-Opt chatty or per-user subscriptions out (`G9ESnapshotFilePolicy.Never`); ephemeral subscriptions never get files.
+Leave `SegmentBytes` at 1 MiB once the devices are on 1.7.0: they ask for smaller messages on a slow link themselves; for older ones
+it is the message size, and 512 KiB is a fair middle. Opt chatty or per-user subscriptions out (`G9ESnapshotFilePolicy.Never`); ephemeral subscriptions never get files.
 
 ## Start-up checks and capture rebuilds
 

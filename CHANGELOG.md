@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.7.0
+
+- **The messages of a snapshot file follow the link** (ADR-0111; server and both clients). A segment was one message: at 1 MiB it never got
+  through a very slow link before the connection was given up, and small segments cost every phone time for each message. The file stays as
+  it is; the device now says with each pull how large a message may be, and the server sends a longer segment in parts. The device asks
+  for whole segments on a good link, for smaller parts after a stream broke (128, 32, 16 KiB, or by the rate it measured, about four seconds
+  a message), and for larger ones again in the middle of a file when the link recovers. A segment that came in parts is kept on disk at once.
+- Engine option `AdaptFileMessages` / `adaptFileMessages` (default true). `SegmentBytes` can go back to 1 MiB, the default, once the devices
+  are on this version.
+- Old and new work together: a server before 1.7.0 reads past the size and sends whole segments, a client before 1.7.0 never asks and gets
+  them. Wire: `G9DtPullContinuation.FileMessageBytes`, `G9DtFileSegment.Part` / `.Parts`. Events 20040 and 20041.
+
 ## 1.6.3
 
 - **A run a person waits for fetches no marked rows of subscriptions it did not select** (`@g9tm/syncdata`, ADR-0110). It took up to 500 of

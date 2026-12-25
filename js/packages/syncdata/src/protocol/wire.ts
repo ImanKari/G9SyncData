@@ -390,6 +390,8 @@ function readFileSegment(value: unknown): G9DtFileSegment | null {
     length: num(value.length),
     sha256: str(value.sha256),
     manifest: readFileManifest(value.manifest),
+    part: num(value.part),
+    parts: num(value.parts),
   };
 }
 

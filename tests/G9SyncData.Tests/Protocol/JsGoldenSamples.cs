@@ -140,7 +140,7 @@ internal static class JsGoldenSamples
         File = new G9DtFileSegment
         {
             FileId = "53c01b6fc8a629f20732c103c23758d0", Index = 2, Offset = 2_097_152, Length = 1_048_576,
-            Sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            Sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", Part = 1, Parts = 3,
             Manifest = new G9DtSnapshotFileManifest
             {
                 FileId = "53c01b6fc8a629f20732c103c23758d0", FormatVersion = 1, Bytes = 5_000_000_000, SegmentBytes = 1_048_576, Segments = 4769,

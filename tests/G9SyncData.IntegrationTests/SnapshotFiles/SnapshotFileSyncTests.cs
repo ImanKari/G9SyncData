@@ -1,6 +1,7 @@
 using G9SyncData.Client.Runs;
 using G9SyncData.Client.SignalR;
 using G9SyncData.Client.Sqlite;
+using G9SyncData.Client.Transport;
 using G9SyncData.IntegrationTests.Infrastructure;
 using G9SyncData.Protocol;
 using G9SyncData.Server.Model;
@@ -174,6 +175,85 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
             Assert.Equal(G9ESyncOutcome.Failed, (await device.Engine.SyncAsync(new G9CSyncRequest())).Outcome);
             return device;
         }
+    }
+
+    [PostgresFact]
+    public async Task A_file_comes_in_the_message_size_asked_for_and_the_parts_are_the_whole_segments()
+    {
+        // ADR-0111. What the server sends to a client that asks, and that one that does not ask gets exactly what it always got.
+        await using var harness = await HarnessAsync(o => o.SegmentBytes = 256 * 1024);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 6000);
+        await using var client = await SubscribedAsync(harness, site, files: true, retries: 0);
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.Pull);
+        await client.Engine.SyncAsync(new G9CSyncRequest());
+        await using var store = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + client.DatabasePath);
+        await store.OpenAsync();
+        await using var command = store.CreateCommand();
+        command.CommandText = "SELECT plan_json FROM g9_stage_runs";
+        var token = System.Text.Json.JsonDocument.Parse((string)(await command.ExecuteScalarAsync())!).RootElement.GetProperty("token").GetString()!;
+
+        async Task<List<G9DtSyncChunk>> PullAsync(G9DtPullContinuation? from)
+        {
+            var chunks = new List<G9DtSyncChunk>();
+            await foreach (var chunk in harness.Engine.PullAsync(client.InMemory.Caller, token, from)) chunks.Add(chunk);
+            return chunks.Where(c => c.File is not null).ToList();
+        }
+
+        var whole = await PullAsync(null);
+        Assert.All(whole, c => Assert.Equal((0, 0), (c.File!.Part, c.File.Parts)));
+        Assert.Contains(whole, c => c.Payload!.Length > 20_000);
+        foreach (var bytes in new[] { 1, 10_000, 10_000_000 })
+        {
+            var asked = await PullAsync(new G9DtPullContinuation { FileMessageBytes = bytes });
+            Assert.All(asked, c => Assert.True(c.Payload!.Length <= Math.Max(4096, bytes)));
+            Assert.Equal(whole.Select(c => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(c.Payload!))),
+                asked.GroupBy(c => c.File!.Index).Select(g => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(g.SelectMany(c => c.Payload!).ToArray()))));
+            foreach (var segment in asked.GroupBy(c => c.File!.Index).Select(g => g.ToList()))
+            {
+                Assert.Equal(segment.Count == 1 ? 0 : segment.Count, segment[0].File!.Parts);
+                Assert.Equal(Enumerable.Range(0, segment.Count), segment.Select(c => c.File!.Part));
+                Assert.All(segment[..^1], c => Assert.True(c.Continuation is null && c.RowCount == 0));   // nothing to resume at inside a segment
+                Assert.NotNull(segment[^1].Continuation);
+            }
+
+            Assert.Equal(whole.Sum(c => c.RowCount), asked.Sum(c => c.RowCount));
+            Assert.Equal(asked.Count, asked.Select(c => c.Sequence).Distinct().Count());
+        }
+
+        // A resume inside the file with a size of its own: from that segment on, in parts.
+        var resumed = await PullAsync(new G9DtPullContinuation
+        {
+            PartIndex = whole[0].Continuation!.PartIndex, AfterKey = whole[0].Continuation!.AfterKey, NextSequence = 77, FileMessageBytes = 8192
+        });
+        Assert.Equal((1, 77), (resumed[0].File!.Index, resumed[0].Sequence));
+        Assert.NotNull(resumed[0].File!.Manifest);
+    }
+
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_broken_link_makes_the_messages_smaller_a_good_one_larger_again_and_the_file_is_the_same(bool serverKnowsThem)
+    {
+        await using var harness = await HarnessAsync(o => o.SegmentBytes = 256 * 1024);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 12_000);
+        await using var client = await SubscribedAsync(harness, site, files: true);
+        client.InMemory.IgnoreFileMessageBytes = !serverKnowsThem;   // a server before 1.7.0 reads past the field
+        client.InMemory.Faults.FailBefore(G9ETransportOperation.Pull, times: 3);   // not one message: 128, 32, then 16 KiB
+        await client.SyncOkAsync();
+
+        var sizes = client.InMemory.PullContinuations.Select(c => c?.FileMessageBytes ?? 0).ToList();
+        Assert.Equal([0, 128 * 1024, 32 * 1024, 16 * 1024], sizes.Take(4));
+        if (serverKnowsThem) Assert.Equal(0, sizes[^1]);   // the rest was asked for again in whole segments
+        if (serverKnowsThem) Assert.Equal(5, sizes.Count);
+        else Assert.Equal(4, sizes.Count);
+
+        await using var reference = await SubscribedAsync(harness, site, files: false);
+        await reference.SyncOkAsync();
+        await AssertSameDatabaseAsync(reference, client, compareVersions: false);
     }
 
     [PostgresFact]
@@ -395,6 +475,69 @@ public sealed class SnapshotFileSyncTests(ITestOutputHelper output) : IDisposabl
         Assert.Equal(1, run.Changes.Diagnostics.SnapshotFiles);
         Assert.Equal(2500, await client.CountAsync("Pot"));
         output.WriteLine($"{protocol}: {harness.Wire} - {run.Changes.Diagnostics}");
+    }
+
+    [PostgresTheory]
+    [InlineData(G9ESyncHubProtocol.MessagePack)]
+    [InlineData(G9ESyncHubProtocol.Json)]
+    public async Task Parts_of_a_segment_travel_over_real_SignalR_on_both_hub_protocols(G9ESyncHubProtocol protocol)
+    {
+        await using var harness = await HarnessAsync(o => o.SegmentBytes = 256 * 1024, transport: SyncTransportKind.SignalR);
+        var site = Guid.NewGuid();
+        await harness.InsertSiteAsync(site, "North");
+        await harness.InsertPotsAsync(site, 6000);
+        PullWatcher? watcher = null;
+        await using var client = await harness.CreateClientAsync(o => o.RetryBaseDelay = TimeSpan.FromMilliseconds(20),
+            transportFactory: () => watcher = new PullWatcher(harness.CreateSignalRTransport(protocol)) { Failures = 3 });
+        await client.Engine.SubscribeAsync("sites");
+        await client.Engine.SubscribeAsync("site-pots", SitePots(site));
+
+        var run = await client.SyncOkAsync();
+
+        Assert.Equal(1, run.Changes.Diagnostics.SnapshotFiles);
+        Assert.Equal(6000, await client.CountAsync("Pot"));
+        Assert.Equal([0, 128 * 1024, 32 * 1024, 16 * 1024], watcher!.Asked.Take(4));
+        Assert.Contains(watcher.Seen, f => f.Parts > 1);
+        Assert.All(watcher.Seen.Where(f => f.Parts > 1), f => Assert.InRange(f.Part, 0, f.Parts - 1));
+    }
+
+    /// <summary>Fails the first pulls before a message and records the sizes asked for and the segments that came.</summary>
+    private sealed class PullWatcher(IG9SyncTransport inner) : IG9SyncTransport
+    {
+        public int Failures { get; set; }
+        public List<int> Asked { get; } = [];
+        public List<(int Part, int Parts)> Seen { get; } = [];
+        public bool IsConnected => inner.IsConnected;
+
+        public event Action<G9DtChangesAvailable>? ChangesAvailable
+        {
+            add => inner.ChangesAvailable += value;
+            remove => inner.ChangesAvailable -= value;
+        }
+
+        public Task ConnectAsync(CancellationToken cancellationToken) => inner.ConnectAsync(cancellationToken);
+        public Task<G9DtHelloResult> HelloAsync(G9DtHelloRequest request, CancellationToken cancellationToken) => inner.HelloAsync(request, cancellationToken);
+
+        public Task<G9DtPushResult> PushAsync(G9DtPushRequest request, IAsyncEnumerable<G9DtSyncChunk> chunks, CancellationToken cancellationToken) =>
+            inner.PushAsync(request, chunks, cancellationToken);
+
+        public Task<G9DtPullPlan> PlanPullAsync(G9DtPullRequest request, CancellationToken cancellationToken) => inner.PlanPullAsync(request, cancellationToken);
+
+        public async IAsyncEnumerable<G9DtSyncChunk> PullAsync(string token, G9DtPullContinuation? continuation,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            Asked.Add(continuation?.FileMessageBytes ?? 0);
+            if (Failures-- > 0) throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, "cut") { Retryable = true };
+            await foreach (var chunk in inner.PullAsync(token, continuation, cancellationToken))
+            {
+                if (chunk.File is { } file) Seen.Add((file.Part, file.Parts));
+                yield return chunk;
+            }
+        }
+
+        public IAsyncEnumerable<G9DtSyncChunk> ReconcileAsync(G9DtReconcileRequest request, CancellationToken cancellationToken) => inner.ReconcileAsync(request, cancellationToken);
+        public IAsyncEnumerable<G9DtSyncChunk> FetchRowsAsync(G9DtFetchRowsRequest request, CancellationToken cancellationToken) => inner.FetchRowsAsync(request, cancellationToken);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [PostgresFact]

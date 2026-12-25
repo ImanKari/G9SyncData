@@ -800,6 +800,7 @@ public sealed partial class G9CSyncEngine
         // so a link that always drops before the next checkpoint still runs out of retries.
         var failures = 0;
         G9CResumePoint? lastFailedAt = null;
+        var sizes = _options.AdaptFileMessages && plan.Parts.Exists(p => p.Kind == G9EPullPartKind.SnapshotFile) ? _fileMessages : null;
         while (true)
         {
             var resume = await _store.GetResumePointAsync(runId, ct).ConfigureAwait(false);
@@ -808,6 +809,11 @@ public sealed partial class G9CSyncEngine
             if (resume.Complete) return (rows, bytes);
             if (lastFailedAt is not null && (resume.StagedRows > lastFailedAt.StagedRows || resume.StagedBytes > lastFailedAt.StagedBytes)) failures = 0;
             tracker.Report(rows, bytes);
+            var from = resume.Continuation ?? new G9DtPullContinuation();
+            // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
+            var fileToCome = plan.Parts.Skip(from.PartIndex).Any(p => p.Kind == G9EPullPartKind.SnapshotFile);
+            var parts = new G9CFileSegmentParts();
+            sizes?.Begin();
 
             try
             {
@@ -815,14 +821,41 @@ public sealed partial class G9CSyncEngine
                 // like the drop itself. In the catch below it escaped the retry loop and failed the whole run at the first attempt -
                 // a real phone that lost its network for 25 s mid-download (2026-10-12) failed 22 s in with four retries unused.
                 await EnsureConnectedAsync(ct).ConfigureAwait(false);
-                await foreach (var chunk in Watch(_transport.PullAsync(plan.Token, resume.Continuation, ct), ct).ConfigureAwait(false))
+                var continuation = sizes is { Bytes: > 0 }
+                    ? new G9DtPullContinuation { PartIndex = from.PartIndex, AfterKey = from.AfterKey, NextSequence = from.NextSequence, FileMessageBytes = sizes.Bytes }
+                    : resume.Continuation;
+                var larger = false;
+                var asked = Stopwatch.GetTimestamp();
+                await foreach (var chunk in Watch(_transport.PullAsync(plan.Token, continuation, ct), ct).ConfigureAwait(false))
                 {
-                    await _store.StageChunkAsync(runId, chunk, ct).ConfigureAwait(false);
-                    if (chunk.IsFinal) return (rows, bytes);
+                    if (chunk.Continuation is { } next) fileToCome = plan.Parts.Skip(next.PartIndex).Any(p => p.Kind == G9EPullPartKind.SnapshotFile);
+                    var received = chunk.Payload?.Length ?? 0;
+                    if (chunk.File is not null) sizes?.Arrived(received, Stopwatch.GetElapsedTime(asked).TotalMilliseconds);
+                    var whole = parts.Join(chunk);
+                    if (whole is not null) await _store.StageChunkAsync(runId, whole, ct).ConfigureAwait(false);
+                    if (chunk.IsFinal)
+                    {
+                        sizes?.Finished();
+                        return (rows, bytes);
+                    }
+
                     rows += chunk.RowCount;
-                    bytes += chunk.Payload?.Length ?? 0;
+                    bytes += received;
                     tracker.Report(rows, bytes, subscriptionKey: chunk.SubscriptionKey);
+
+                    // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.
+                    if (whole is { File.Parts: > 1, Continuation.AfterKey: not null } && sizes?.Better is { } better)
+                    {
+                        LogFileMessagesLarger(_logger, (sizes.Rate ?? 0) / 1024, better);
+                        sizes.Bytes = better;
+                        larger = true;
+                        break;
+                    }
+
+                    asked = Stopwatch.GetTimestamp();
                 }
+
+                if (larger) continue;
 
                 throw new G9CSyncException(G9SyncErrorCodes.NetworkFailure, "The pull stream ended before its final chunk.");
             }
@@ -832,8 +865,16 @@ public sealed partial class G9CSyncEngine
                 await _store.DiscardStagedPullAsync(runId, CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
-            catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception) && failures < _options.MaxRetries)
+            catch (Exception exception) when (!ct.IsCancellationRequested && G9CSyncErrors.IsTransient(exception))
             {
+                if (sizes is not null && fileToCome)
+                {
+                    var before = sizes.Bytes;
+                    sizes.Failed();
+                    if (sizes.Bytes != before) LogFileMessagesSmaller(_logger, sizes.Bytes);
+                }
+
+                if (failures >= _options.MaxRetries) throw;
                 LogRetry(_logger, "pull", failures + 1, exception.Message);
                 await BackoffAsync(exception, failures, ct).ConfigureAwait(false);
                 failures++;
@@ -1039,6 +1080,13 @@ public sealed partial class G9CSyncEngine
 
     [LoggerMessage(EventId = 20012, Level = LogLevel.Information, Message = "Resuming staged pull {StagedRunId} ({Rows} rows planned)")]
     private static partial void LogResumingPull(ILogger logger, string stagedRunId, long rows);
+
+    [LoggerMessage(EventId = 20040, Level = LogLevel.Information,
+        Message = "The link carries {KilobytesPerSecond:0} KB/s: the rest of the snapshot file comes in messages of {Bytes} bytes (0 = whole segments)")]
+    private static partial void LogFileMessagesLarger(ILogger logger, double kilobytesPerSecond, int bytes);
+
+    [LoggerMessage(EventId = 20041, Level = LogLevel.Information, Message = "The link broke in a snapshot file: it is asked for in messages of {Bytes} bytes now")]
+    private static partial void LogFileMessagesSmaller(ILogger logger, int bytes);
 
     [LoggerMessage(EventId = 20039, Level = LogLevel.Information, Message = "The resumed pull is applied; pulling once more for what changed since it was planned")]
     private static partial void LogPullingAgain(ILogger logger);

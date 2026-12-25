@@ -347,7 +347,7 @@ internal sealed class SyncHarness : IAsyncDisposable
         var sqliteStore = new G9CSqliteSyncStore(storeOptions, loggers.CreateLogger<G9CSqliteSyncStore>());
         IG9SyncTransport transport = transportFactory?.Invoke() ?? (_hubUrl is null
             ? new G9CInMemorySyncTransport(Engine, Notifier, caller)
-            : new G9CSignalRSyncTransport(new G9CSignalRSyncTransportOptions { Url = _hubUrl, Protocol = protocol }, loggers.CreateLogger<G9CSignalRSyncTransport>()));
+            : CreateSignalRTransport(protocol));
         var options = new G9CSyncEngineOptions
         {
             AppVersion = "integration-tests",
@@ -362,6 +362,10 @@ internal sealed class SyncHarness : IAsyncDisposable
         _clients.Add(client);
         return client;
     }
+
+    /// <summary>A transport of its own to this harness's hub, for a test that puts something in between.</summary>
+    public G9CSignalRSyncTransport CreateSignalRTransport(G9ESyncHubProtocol protocol) =>
+        new(new G9CSignalRSyncTransportOptions { Url = _hubUrl!, Protocol = protocol }, Services.GetRequiredService<ILoggerFactory>().CreateLogger<G9CSignalRSyncTransport>());
 
     /// <summary>
     ///     Releases pooled connections of ONE database file. Tests run in parallel: <c>SqliteConnection.ClearAllPools()</c> would dispose

@@ -83,6 +83,12 @@ public sealed class G9CSyncEngineOptions
     public bool AcceptSnapshotFiles { get; set; } = true;
 
     /// <summary>
+    ///     Ask the server for a snapshot file in messages that fit the link (ADR-0111): whole segments on a good one, smaller parts after a
+    ///     stream broke, larger again when the link recovers. Default true; false = always whole segments. A server before 1.7.0 ignores it.
+    /// </summary>
+    public bool AdaptFileMessages { get; set; } = true;
+
+    /// <summary>
     ///     Fail a run when the server reports a client column whose declared type differs from the server's (ADR-0061). Default false:
     ///     a released build keeps syncing everything else and reports the columns in <c>G9CSyncRunResult.ModelProblems</c>. Turn it on in
     ///     debug and QA builds - the column syncs in neither direction, and the only place that is cheap to notice is before release.

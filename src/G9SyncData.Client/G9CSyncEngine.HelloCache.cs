@@ -1,3 +1,4 @@
+using G9SyncData.Client.Runs;
 using G9SyncData.Client.Progress;
 using G9SyncData.Protocol;
 
@@ -19,6 +20,9 @@ public sealed partial class G9CSyncEngine
 
     /// <summary>The server epoch the device last saw (null: not read from the store yet; its Value null: never saw one).</summary>
     private KnownEpoch? _knownEpoch;
+
+    /// <summary>What the snapshot-file messages of this link should be (ADR-0111).</summary>
+    private readonly G9CFileMessageSize _fileMessages = new();
 
     private sealed record KnownEpoch(Guid? Value);
 

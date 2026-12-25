@@ -1,5 +1,6 @@
 // Twin of G9SyncData.Client/G9CSyncEngine.cs, .Execution.cs and .Reconcile.cs: one engine per local database, with a
 // prioritised run queue (status queries never wait for a running sync) and background runs that yield to user runs.
+import { FileMessageSize, FileSegmentParts } from './fileMessages.js';
 import { G9SyncDigest } from '../abstractions/digest.js';
 import { G9EMoveOutPolicy, G9ESyncDirection } from '../abstractions/enums.js';
 import { G9SyncErrorCodes, G9SyncException, isSyncException } from '../abstractions/errors.js';
@@ -139,6 +140,8 @@ export class G9SyncEngine {
    */
   /** The server epoch the device last saw (undefined: not read from the store yet). */
   private _knownEpoch: string | null | undefined = undefined;
+  /** What the snapshot-file messages of this link should be (ADR-0111). */
+  private readonly _fileMessages = new FileMessageSize();
   /** The running run's tracker: calls, streams and retries report the link to it (1.5.27). */
   private _link: G9SyncProgressTracker | null = null;
   /** The running run has been connected: a later reconnect means the connection dropped between calls. */
@@ -1425,6 +1428,7 @@ export class G9SyncEngine {
     // moving, not a chunk arriving - segments after the last checkpoint are written again on resume.
     let failures = 0;
     let lastFailedAt: { stagedRows: number; stagedBytes: number } | null = null;
+    const sizes = this._options.adaptFileMessages && plan.parts.some((p) => p.kind === G9EPullPartKind.SnapshotFile) ? this._fileMessages : null;
     for (;;) {
       const resume = await this._store.getResumePoint(runId, ct);
       let rows = resume.stagedRows;
@@ -1432,17 +1436,42 @@ export class G9SyncEngine {
       if (resume.complete) return { rows, bytes };
       if (lastFailedAt !== null && (resume.stagedRows > lastFailedAt.stagedRows || resume.stagedBytes > lastFailedAt.stagedBytes)) failures = 0;
       tracker.report(rows, bytes);
+      const from = resume.continuation ?? { partIndex: 0, afterKey: null, nextSequence: 0 };
+      // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
+      const fileFrom = (part: number): boolean => plan.parts.some((p, i) => i >= part && p.kind === G9EPullPartKind.SnapshotFile);
+      let fileToCome = fileFrom(from.partIndex);
+      const parts = new FileSegmentParts();
+      sizes?.begin();
       try {
         // Inside the try (the .NET twin, DownloadAsync): a reconnect that fails while the network is still down is one more
         // transient failure, not the end of the run.
         await this._ensureConnected(ct);
-        for await (const chunk of this._watch(this._transport.pull(plan.token, resume.continuation, ct))) {
-          await this._store.stageChunk(runId, chunk, ct);
-          if (chunk.isFinal) return { rows, bytes };
+        const continuation = sizes !== null && sizes.bytes > 0 ? { ...from, fileMessageBytes: sizes.bytes } : resume.continuation;
+        let larger = false;
+        let asked = Date.now();
+        for await (const chunk of this._watch(this._transport.pull(plan.token, continuation, ct))) {
+          if (chunk.continuation) fileToCome = fileFrom(chunk.continuation.partIndex);
+          if (chunk.file && chunk.payload) sizes?.arrived(chunk.payload.length, Date.now() - asked);
+          const whole = parts.join(chunk);
+          if (whole !== null) await this._store.stageChunk(runId, whole, ct);
+          if (chunk.isFinal) {
+            sizes?.finished();
+            return { rows, bytes };
+          }
           rows += chunk.rowCount;
           bytes += chunk.payload ? chunk.payload.length : 0;
           tracker.report(rows, bytes, null, chunk.subscriptionKey ?? null);
+          // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.
+          const better = whole !== null && (chunk.file?.parts ?? 0) > 1 && chunk.continuation?.afterKey ? (sizes?.better ?? null) : null;
+          if (better !== null && sizes !== null) {
+            this._log('information', 20040, `The link carries ${Math.round((sizes.rate ?? 0) / 1024)} KB/s: the rest of the snapshot file comes in ${better === 0 ? 'whole segments' : `messages of ${better} bytes`}`);
+            sizes.bytes = better;
+            larger = true;
+            break;
+          }
+          asked = Date.now();
         }
+        if (larger) continue;
         throw new G9SyncException(G9SyncErrorCodes.NetworkFailure, 'The pull stream ended before its final chunk.');
       } catch (exception) {
         if (
@@ -1454,6 +1483,11 @@ export class G9SyncEngine {
         ) {
           await this._store.discardStagedPull(runId);
           throw exception;
+        }
+        if (sizes !== null && fileToCome && !ct.aborted && isTransientError(exception)) {
+          const before = sizes.bytes;
+          sizes.failed();
+          if (sizes.bytes !== before) this._log('information', 20041, `The link broke in a snapshot file: it is asked for in messages of ${sizes.bytes} bytes now`);
         }
         if (!ct.aborted && isTransientError(exception) && failures < this._options.maxRetries) {
           this._log('warning', 20013, `Transient pull failure, retry ${failures + 1}: ${messageOf(exception)}`);

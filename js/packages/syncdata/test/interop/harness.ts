@@ -8,7 +8,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '..');
-const serverProject = join(repo, 'samples', 'G9SyncData.Samples.Server');
+/** G9SYNC_SAMPLE_SERVER: another checkout's sample server (already built), to run this client against an older server. */
+const otherServer = process.env.G9SYNC_SAMPLE_SERVER;
+const serverProject = otherServer || join(repo, 'samples', 'G9SyncData.Samples.Server');
 const clientProject = join(repo, 'samples', 'G9SyncData.Samples.AotClient');
 
 /** Connection string parts of the disposable server (G9SYNC_TEST_PG, a superuser connection to `postgres`). */
@@ -103,7 +105,7 @@ let built = false;
 /** Builds the sample server and client once per process. */
 export async function buildSamples(): Promise<void> {
   if (built) return;
-  await run('dotnet', ['build', serverProject, '-c', 'Debug', '-nologo', '-v', 'q']);
+  if (!otherServer) await run('dotnet', ['build', serverProject, '-c', 'Debug', '-nologo', '-v', 'q']);
   await run('dotnet', ['build', clientProject, '-c', 'Debug', '-nologo', '-v', 'q']);
   built = true;
 }
