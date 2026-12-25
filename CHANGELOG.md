@@ -2,6 +2,18 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.6.0
+
+The code of 1.6.0-rc.5; the entries of the release candidates below say each part in full. Deploy the server first or together with the
+clients; 1.5.41 clients work with it unchanged. In short:
+
+- New data before checking: `deferDueReconciles`, `reconcileSubscriptions`; `refetchRows` and `revertRejected` rows come by key and resume.
+- A site's delta no longer pays for the changes of other sites (server), and a cut comparison keeps its digests.
+- A row marked for a second fetch and then edited no longer stops every sync; a device that is stuck now recovers by itself.
+- A newly served column is filled for every subscription; a pending row no longer uploads it empty after an app update.
+- Downloaded rows are applied set-based, housekeeping waits until the run is reported, the first connect is retried
+  (`@g9tm/syncdata`; the retry in both clients).
+
 ## 1.6.0-rc.5
 
 TypeScript client only; the server and the .NET packages change only their version.
