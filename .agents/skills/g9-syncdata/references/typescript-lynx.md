@@ -36,6 +36,11 @@ npm (since 1.2.2; 1.2.0–1.2.1 vendored their tarballs before they were publish
 together with the NuGet packages (`js/scripts/check-versions.mjs`). The packages live in the npm organization
 `g9tm` (scope `@g9tm`), like every G9 package. The device host installs G9LynxControls' `@g9tm/lynxcontrols-*`.
 
+**SignalR peers.** `@microsoft/signalr*` 10 and 11 (1.8.1); the dev dependencies stay on 10 while supernetcore's peers do. ⛔ `@msgpack/msgpack`
+stays 2.x: 3.x takes `new Encoder(options)`, Microsoft's protocol (11.0.0 too) still calls `new Encoder(extensionCodec, …)`, so a GUID goes out
+as a map and is read wrongly with no error. ⛔ To test another major: `npm install --no-save --no-package-lock --legacy-peer-deps <packages>` in
+`js/` leaves the OLD major in `packages/*/node_modules/@microsoft`, and the tests use that one: delete it, check what resolves, `npm ci` after.
+
 **CI.** None: the Azure pipeline is switched off and releases are made by hand (`release.md`). GitHub is a read-only copy; nothing
 runs there. Run `test:ios-core` on a Mac, against Apple's real Compression framework, when the iOS native code changes.
 

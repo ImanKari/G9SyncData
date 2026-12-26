@@ -2,6 +2,12 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.8.1
+
+- **npm: `@microsoft/signalr` and `@microsoft/signalr-protocol-msgpack` 11 are allowed** beside 10 (peers `^10.0.0 || ^11.0.0`). Nothing else
+  changed; the NuGet packages carry the same code as 1.8.0. `@msgpack/msgpack` stays `^2.8.0`: with 3.x Microsoft's protocol writes GUIDs
+  wrongly, without an error.
+
 ## 1.8.0
 
 - **Snapshot files on links that change, break and swing** (ADR-0112; server and both clients). The message size of 1.7.0 was tried on

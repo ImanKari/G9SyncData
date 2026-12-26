@@ -23,7 +23,8 @@ Version 1.2.2 — always equal to the .NET packages' version. What maps to what,
 npm install @g9tm/syncdata @g9tm/signalr-supernetcore-client @microsoft/signalr @microsoft/signalr-protocol-msgpack @msgpack/msgpack
 ```
 
-The SignalR packages are optional peers: only `@g9tm/syncdata/signalr` needs them.
+The SignalR packages are optional peers: only `@g9tm/syncdata/signalr` needs them. SignalR 10 and 11 both work; keep
+`@msgpack/msgpack` on 2.8: with 3.x Microsoft's MessagePack protocol writes GUIDs wrongly, without an error.
 
 ## Use (Node)
 
