@@ -863,14 +863,15 @@ public sealed partial class G9CSqliteSyncStore
                     while (reader.Read()) holders |= reader.GetInt64(0);
                 }
 
-                // The list subscriptions holding them (ADR-0113): not in the mask, whose bit 63 only says that there is a list.
+                // The subscriptions holding them in a list (ADR-0113), exactly: bit 63 of the mask only says that there is one.
                 if (holders < 0)
                 {
                     var ofList = "tid = $t" + (chunk is null ? string.Empty : " AND pk IN (SELECT value FROM json_each($keys))") +
                                  " AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.dirty = 0 AND r.rejected = 0 AND r.deleted = 0)";
                     Exec(connection, transaction, SqliteSql.MarkListWaiting(ofList), parameters);
                     Exec(connection, transaction,
-                        "UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 0 AND slot > 63 AND slot IN (SELECT slot FROM g9_members WHERE " + ofList + ")",
+                        "UPDATE g9_subscriptions SET state = $needs WHERE (ephemeral = 0 AND slot > 63 AND slot IN (SELECT slot FROM g9_members WHERE " + ofList + ")) " +
+                        "OR (ephemeral = 1 AND key IN (SELECT sub_key FROM g9_ephemeral_rows WHERE " + ofList.Replace("g9_members", "g9_ephemeral_rows", StringComparison.Ordinal) + "))",
                         [.. parameters, ("$needs", (int)G9ESubscriptionState.NeedsReconcile)]);
                 }
 
@@ -879,10 +880,8 @@ public sealed partial class G9CSqliteSyncStore
 
             if (holders != 0)
             {
-                Exec(connection, transaction,
-                    "UPDATE g9_subscriptions SET state = $needs WHERE slot < 64 AND ((($subs >> slot) & 1) = 1) " +
-                    "AND (ephemeral = 0 OR EXISTS (SELECT 1 FROM g9_ephemeral_rows AS e WHERE e.sub_key = g9_subscriptions.key AND e.tid = $t))",
-                    ("$subs", holders), ("$t", table.Tid), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
+                Exec(connection, transaction, "UPDATE g9_subscriptions SET state = $needs WHERE slot < 63 AND ((($subs >> slot) & 1) = 1)",
+                    ("$subs", holders), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             }
 
             transaction.Commit();

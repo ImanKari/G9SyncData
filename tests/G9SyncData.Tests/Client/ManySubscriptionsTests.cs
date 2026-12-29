@@ -108,6 +108,7 @@ public sealed class ManySubscriptionsTests : IAsyncLifetime
         }
 
         Assert.True(dumps[0].Length > 2000);
+        foreach (var dump in dumps.Skip(1)) Assert.Equal(dumps[0].Split('\n').Except(dump.Split('\n')).Take(5), dump.Split('\n').Except(dumps[0].Split('\n')).Take(5));
         Assert.Equal(dumps[0], dumps[1]);
         Assert.Equal(dumps[0], dumps[2]);
     }
