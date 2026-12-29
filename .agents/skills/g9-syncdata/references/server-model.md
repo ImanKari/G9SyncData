@@ -138,7 +138,8 @@ model.Subscription("farm-pots", s => s
   change, the hash changes and the client reconciles — no app-level permission stamps.
 - Pushes are authorised against the client's subscription scopes before and after the change, plus `WriteRule` — scope
   providers included.
-- `IG9SyncConnectGate` runs at Hello first; return an error such as `G9S-VER-UPGRADE` to refuse old apps.
+- `IG9SyncConnectGate` runs at Hello first; return an error such as `G9S-VER-UPGRADE` to refuse old apps. The connection's headers and
+  query values are in `caller.Items` (1.9.0, ADR-0114).
 
 ## Conflict rules (ADR-0031)
 

@@ -23,22 +23,25 @@ public sealed partial class G9CSqliteSyncStore
     private bool DisposeReleasedRow(SqliteConnection connection, SqliteTransaction transaction, LocalTable table, string key, G9ERevocationReason reason,
         string? subscriptionKey, long sequence, G9CApplyReport? report)
     {
-        long subs = 0, dirty = 0, dirtyMask = 0, rejected = 0;
-        using (var state = Command(connection, transaction, "SELECT subs, dirty, dirty_mask, rejected FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0"))
+        // Held = the mask, and the lists asked again: a row in a list is never disposed, whatever its bit says (ADR-0113).
+        long held = 0, dirty = 0, dirtyMask = 0, rejected = 0;
+        using (var state = Command(connection, transaction, 
+                   "SELECT subs <> 0 OR EXISTS (SELECT 1 FROM g9_members AS m WHERE m.tid = g9_rows.tid AND m.pk = g9_rows.pk), dirty, dirty_mask, rejected " +
+                   "FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0"))
         {
             state.Parameters.AddWithValue("$t", table.Tid);
             state.Parameters.AddWithValue("$pk", key);
             using var reader = state.ExecuteReader();
             if (reader.Read())
             {
-                subs = reader.GetInt64(0);
+                held = reader.GetInt64(0);
                 dirty = reader.GetInt64(1);
                 dirtyMask = reader.GetInt64(2);
                 rejected = reader.GetInt64(3);
             }
         }
 
-        if (subs != 0) return false;
+        if (held != 0) return false;
 
         // A row touched by a pending command is settled by that command's result, never disposed underneath it.
         if (dirty == 0 && Convert.ToInt64(Scalar(connection, transaction,

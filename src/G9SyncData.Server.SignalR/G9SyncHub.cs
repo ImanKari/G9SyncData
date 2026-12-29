@@ -83,7 +83,33 @@ public sealed partial class G9SyncHub : G9AHubBase<G9SyncHub, IG9SyncHubListener
 
     // ================================================================ plumbing
 
-    private G9CSyncCaller CreateCaller() => new() { User = Context.User, ConnectionId = Context.ConnectionId };
+    private G9CSyncCaller CreateCaller() => new() { User = Context.User, ConnectionId = Context.ConnectionId, Items = ConnectionItems() };
+
+    private static readonly object ItemsKey = new();
+
+    /// <summary>The connection's headers and query values, read once per connection: they are those of the request that opened it.</summary>
+    private IReadOnlyDictionary<string, string> ConnectionItems()
+    {
+        if (Context.Items.TryGetValue(ItemsKey, out var known) && known is IReadOnlyDictionary<string, string> kept) return kept;
+        var items = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (Context.GetHttpContext()?.Request is { } request)
+        {
+            foreach (var (name, value) in request.Query)
+            {
+                if (!string.Equals(name, "access_token", StringComparison.OrdinalIgnoreCase)) items[name] = value.ToString();
+            }
+
+            foreach (var (name, value) in request.Headers)
+            {
+                if (!Credentials.Contains(name)) items[name] = value.ToString();
+            }
+        }
+
+        Context.Items[ItemsKey] = items;
+        return items;
+    }
+
+    private static readonly HashSet<string> Credentials = new(StringComparer.OrdinalIgnoreCase) { "Authorization", "Proxy-Authorization", "Cookie" };
 
     private async Task<T> GuardAsync<T>(string method, Func<CancellationToken, Task<T>> call)
     {

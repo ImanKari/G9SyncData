@@ -236,7 +236,7 @@ async function device() {
     while (!done && runs < (options.maxRuns ?? 60)) {
       runs++;
       try {
-        await (current as unknown as { _download: (...a: unknown[]) => Promise<unknown> })._download(id, plan, { report: () => undefined }, new AbortController().signal);
+        await (current as unknown as { _download: (...a: unknown[]) => Promise<unknown> })._download(id, plan, { report: () => undefined, setRowsTotal: () => undefined, finishRows: () => undefined }, new AbortController().signal);
         done = true;
       } catch (error) {
         if (error instanceof Error && error.message === 'KILLED') {

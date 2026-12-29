@@ -7,6 +7,7 @@ import { asNumber, asString, statementsOf } from './connection.js';
 import type { ApplyContext } from './apply.js';
 import type { G9SqlResult, G9SqlValue } from './driver.js';
 import type { LocalTable } from './internals.js';
+import { isListSlot, LIST_CONFIRM, newToList } from './members.js';
 import { bit, columnType, type G9SqliteStorageOptions, quote } from './sql.js';
 
 /** Rows (and characters) of one chunk: one text stays about a megabyte. */
@@ -55,7 +56,8 @@ export class UpsertChunk {
     // The conditions of the row path's metadata statement; "the row upsert changed the row" is the list of changed rows.
     const metadataMoves =
       'g.pk IS NULL OR s.rowid IN (SELECT r FROM temp.g9_in_changed) OR g.server_ver IS NOT s.g9_ver OR (g.subs | $b) <> g.subs OR g.dirty <> 0 ' +
-      'OR g.dirty_mask <> 0 OR g.rejected <> 0 OR g.deleted <> 0 OR (g.unconfirmed & $b) <> 0';
+      'OR g.dirty_mask <> 0 OR g.rejected <> 0 OR g.deleted <> 0 OR (g.unconfirmed & $b) <> 0' +
+      newToList(slot, '$t', 's.g9_pk');
     this._script =
       `INSERT INTO ${input} (g9_pk, g9_ver, ${key}${list}) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')${values.join('')} FROM json_each($rows); ` +
       `INSERT INTO temp.g9_in_changed (r, pk) SELECT s.rowid, s.g9_pk FROM ${input} AS s LEFT JOIN ${main} AS m ON m.${key} = s.${key} ` +
@@ -68,6 +70,8 @@ export class UpsertChunk {
       'ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, ' +
       'unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0; ' +
       'UPDATE g9_clock SET seq = seq + changes() WHERE id = 1 AND changes() > 0; ' +
+      (isListSlot(slot) ? `INSERT INTO g9_members (slot, tid, pk) SELECT ${slot}, $t, s.g9_pk FROM ${input} AS s WHERE true ${LIST_CONFIRM}; ` : '') +
+      (context.listsWait ? `UPDATE g9_members SET waiting = 0 WHERE tid = $t AND pk IN (SELECT s.g9_pk FROM ${input} AS s) AND waiting <> 0; ` : '') +
       'SELECT count(*) FROM temp.g9_in_changed; ' +
       'SELECT pk FROM temp.g9_in_changed ORDER BY r LIMIT $keys; ' +
       // Nothing of the rows stays behind in the temp tables.

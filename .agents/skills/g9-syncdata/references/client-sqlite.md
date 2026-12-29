@@ -82,6 +82,7 @@ await db.RunInTransactionAsync(conn =>
 | `g9_rows(tid, pk, …)` | one row per known row: `server_ver` (-1 = waits for the server's copy, the version it had is in `base_ver`; ADR-0107), `local_seq`, `dirty` (0 clean, 1 upsert, 2 delete), `dirty_mask`, `hlc_ms`, `subs` (membership bits), `rejected`, `deleted`, `unconfirmed` (bits of subscriptions handed over to a snapshot, cleared by each delivered row, partial index `g9_rows_unconfirmed`; ADR-0083), `server_ver = -1` (reverted or refetched, partial index `g9_rows_reverted`; ADR-0090), `bkt`/`rh`/`rh_ver` (cached bucket×256+cell, row hash and the version it hashed - filled by the TypeScript store only; .NET streams native MD5) |
 | `g9_subscriptions` | key, name, params, slot, ephemeral, TTL, cursor, definition/auth hash, state, error, timestamps |
 | `g9_ephemeral_rows(sub_key, tid, pk)` | membership of ephemeral subscriptions (slot 63); digests and reconcile reads find their rows FROM it (`pk IN (…)`, `SqliteSql.EphemeralMember`, ADR-0089), never by a per-row `EXISTS` over the table |
+| `g9_members(slot, tid, pk, unconfirmed, waiting)` | membership of persistent subscriptions beyond the 63 bits, slots from 64 up (1.9.0, ADR-0113; `SqliteSql.Members.cs`, TS `members.ts`). Bit 63 of `subs` = this list or the ephemeral one has the row |
 | `g9_stage_runs`, `g9_stage` | staged pull plan, backfills, chunks with continuations |
 | `g9_rejections` | last rejection per row (code, message, SQLSTATE, constraint, column, details) |
 | `g9_merge_base(tid, pk, col, value, pushed, pushed_batch)`, `g9_{table}_mb` | the server value of a merge column at its first local edit, and the trigger that keeps it (ADR-0082, `server-merge.md`) |
@@ -131,6 +132,8 @@ Local names may not start with `g9_`. The app must never write `g9_*` tables.
   `includePending` — a refused row is a pending change the server said no to), not in `g9_revoked`, `g9_quarantine` or `g9_ephemeral_rows`, no pending command; `applying = 1` for the
   whole transaction (a release is never captured as a delete). Idempotent.
 - Upserts clear a row's revoked mark only when `g9_revoked` is non-empty (checked once per apply), so large pulls pay nothing.
+- **What a subscription holds** (1.9.0), whatever its slot: `GetSubscriptionPendingAsync(key)` / `getSubscriptionPending` = rows edited, deleted, refused
+  (null = no such subscription; read from the pending rows only), `GetHeldKeysAsync(key, table, keys)` / `getHeldKeys` = which of these keys it holds.
 - `ReevaluateRetainedAsync` (end of every run): clears marks of rows held again, deletes `Retain` rows whose condition released them.
 
 ## Retiring tables and subscriptions outside the model (ADR-0088)

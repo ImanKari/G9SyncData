@@ -112,6 +112,11 @@ CREATE TABLE IF NOT EXISTS g9_subscriptions (
     last_access_utc INTEGER NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_ephemeral_rows (sub_key TEXT NOT NULL, tid INTEGER NOT NULL, pk TEXT NOT NULL, PRIMARY KEY (sub_key, tid, pk)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS g9_ephemeral_rows_row ON g9_ephemeral_rows (tid, pk);
+CREATE TABLE IF NOT EXISTS g9_members (
+    slot INTEGER NOT NULL, tid INTEGER NOT NULL, pk TEXT NOT NULL, unconfirmed INTEGER NOT NULL DEFAULT 0, waiting INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (slot, tid, pk)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS g9_members_row ON g9_members (tid, pk);
+CREATE INDEX IF NOT EXISTS g9_members_waiting ON g9_members (slot) WHERE waiting = 1;
 CREATE TABLE IF NOT EXISTS g9_stage_runs (run_id TEXT NOT NULL PRIMARY KEY, plan_json TEXT NOT NULL, backfills_json TEXT NULL, created_utc INTEGER NOT NULL, complete INTEGER NOT NULL DEFAULT 0, generation TEXT NULL, stage_seq INTEGER NOT NULL DEFAULT 0, from_cursors_json TEXT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_stage (run_id TEXT NOT NULL, seq INTEGER NOT NULL, subscription_key TEXT NULL, row_count INTEGER NOT NULL, continuation_json TEXT NULL, payload BLOB NULL, PRIMARY KEY (run_id, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS g9_stage_files (
@@ -154,7 +159,7 @@ export function quote(identifier: string): string {
   return '[' + identifier.split(']').join(']]') + ']';
 }
 
-/** The membership bit of a slot (slot 63 is the sign bit). */
+/** The membership bit of a slot. Slot 63 is the sign bit, shared by every row a list holds (ephemeral, and slots from 64 up: `members.ts`). */
 export function bit(slot: number): G9Long {
   return slot >= 63 ? G9Long.MIN_VALUE : G9Long.ONE.shiftLeft(slot);
 }
@@ -255,7 +260,7 @@ export function dropTriggers(table: G9SyncClientTable): string {
  * Every metadata table holding rows per table id (`tid`), besides `g9_tables` itself - the ONE list a retirement (ADR-0088) clears. A test
  * compares it with every `g9_` table that has a `tid` column, so a new one cannot be missed. The C# twin: `SqliteSql.TidTables`.
  */
-export const TID_TABLES = ['g9_rows', 'g9_ephemeral_rows', 'g9_rejections', 'g9_command_rows', 'g9_quarantine', 'g9_merge_base', 'g9_revoked'] as const;
+export const TID_TABLES = ['g9_rows', 'g9_ephemeral_rows', 'g9_members', 'g9_rejections', 'g9_command_rows', 'g9_quarantine', 'g9_merge_base', 'g9_revoked'] as const;
 
 /**
  * The merge-base trigger (ADR-0082): BEFORE the first local edit of a merge column since the row was last in step with the server, the

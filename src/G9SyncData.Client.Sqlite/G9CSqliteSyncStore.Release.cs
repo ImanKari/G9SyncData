@@ -81,6 +81,8 @@ public sealed partial class G9CSqliteSyncStore
         Exec(connection, transaction,
             "UPDATE temp.g9_dispose SET kind = 1 WHERE " +
             "NOT EXISTS (SELECT 1 FROM g9_rows r WHERE r.tid = g9_dispose.tid AND r.pk = g9_dispose.pk AND r.deleted = 0 AND (r.subs <> 0 OR r.dirty <> 0)) " +
+            // The lists asked again: a row in one is never disposed, whatever its bit says (ADR-0113).
+            "AND NOT EXISTS (SELECT 1 FROM g9_members m WHERE m.tid = g9_dispose.tid AND m.pk = g9_dispose.pk) " +
             "AND NOT EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id " +
             "WHERE c.state = 0 AND cr.tid = g9_dispose.tid AND cr.pk = g9_dispose.pk)");
 
@@ -165,6 +167,7 @@ public sealed partial class G9CSqliteSyncStore
                 " AND NOT EXISTS (SELECT 1 FROM g9_revoked v WHERE v.tid = r.tid AND v.pk = r.pk)" +
                 " AND NOT EXISTS (SELECT 1 FROM g9_quarantine q WHERE q.tid = r.tid AND q.pk = r.pk)" +
                 " AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.tid = r.tid AND e.pk = r.pk)" +
+                " AND NOT EXISTS (SELECT 1 FROM g9_members m WHERE m.tid = r.tid AND m.pk = r.pk)" +
                 " AND NOT EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk)";
 
             var released = new List<(long Tid, string Key)>();

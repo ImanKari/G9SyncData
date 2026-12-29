@@ -401,7 +401,12 @@ public sealed partial class G9CSqliteSyncStore
         {
             context.Subscriptions[record.Key] = (record.Slot, record.Ephemeral);
             context.Policies[record.Key] = policyByName.GetValueOrDefault(record.Name, G9EMoveOutPolicy.Delete);
+            if (SqliteSql.IsListSlot(record.Slot)) context.HasLists = true;
         }
+
+        // Only a device with more than 63 persistent subscriptions asks (ADR-0113).
+        context.ListsWait = context.HasLists &&
+                            Scalar(connection, transaction, "SELECT 1 FROM g9_members INDEXED BY g9_members_waiting WHERE waiting = 1 LIMIT 1") is not null;
 
         foreach (var backfill in backfills) context.BackfillColumns[backfill.TableId] = backfill.Columns;
 
@@ -678,9 +683,9 @@ public sealed partial class G9CSqliteSyncStore
         while (reader.ReadRow())
         {
             Exec(context.Connection, context.Transaction,
-                "UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 " +
-                "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 " +
-                "AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); " +
+                "UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND (SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) < 0 " +
+                $"AND NOT {SqliteSql.HeldByPersistent("(SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk)", "$t", "$pk")}; " +
+                SqliteSql.MarkListWaiting("tid = $t AND pk = $pk") + "; " +
                 "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, " + SqliteSql.MarkWaiting + " WHERE tid = $t AND pk = $pk AND local_seq <= $m",
                 ("$t", table.Tid), ("$pk", reader.Key), ("$m", replay.MaxSequence), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             replay.Unread.Add((table.Tid, reader.Key));
@@ -728,12 +733,12 @@ public sealed partial class G9CSqliteSyncStore
         // For a row whose values did not change: its metadata is written only when the metadata itself differs - a new version, a new
         // membership bit, a flag to clear. local_seq then stays where it was, so the change feed does not announce a row that did not
         // change, and whoever projects the feed (a map, a search index) does not redo work for it.
-        var rowMetaUnchanged = context.GetRowStatement("rowmeta-unchanged",
+        var rowMetaUnchanged = context.GetRowStatement(SqliteSql.IsListSlot(slot) ? "rowmeta-unchanged:" + slot : "rowmeta-unchanged",
             () => "INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0) " +
                   "ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, " +
                   "unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 " +
                   "WHERE server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0 " +
-                  "OR (unconfirmed & excluded.subs) <> 0");
+                  "OR (unconfirmed & excluded.subs) <> 0" + SqliteSql.NewToList(slot, "?1", "?2"));
         var dirtyTable = context.HasDirty(table.Tid);
         Span<byte> keyBuffer = stackalloc byte[40];
 
@@ -781,6 +786,23 @@ public sealed partial class G9CSqliteSyncStore
             if (!changed) context.Report.UnchangedRows++;
 
             if (ephemeralKey is not null) InsertEphemeral(context, table, reader.Key, ephemeralKey);
+            if (SqliteSql.IsListSlot(slot))
+            {
+                var member = context.GetRowStatement("list-member", () => "INSERT INTO g9_members (slot, tid, pk) VALUES (?1, ?2, ?3) " + SqliteSql.ListConfirm);
+                member.BindInt64(1, slot);
+                member.BindInt64(2, table.Tid);
+                member.BindText(3, keyText);
+                member.Execute();
+            }
+
+            if (context.ListsWait)
+            {
+                var arrived = context.GetRowStatement("list-arrived", () => "UPDATE g9_members SET waiting = 0 WHERE tid = ?1 AND pk = ?2 AND waiting <> 0");
+                arrived.BindInt64(1, table.Tid);
+                arrived.BindText(2, keyText);
+                arrived.Execute();
+            }
+
             if (context.HasRevoked && slot >= 0)
             {
                 Exec(context.Connection, context.Transaction,
@@ -889,7 +911,8 @@ public sealed partial class G9CSqliteSyncStore
         {
             var command = Command(context.Connection, context.Transaction,
                 "UPDATE g9_rows SET deleted = 1, subs = 0, server_ver = $v, local_seq = $s, dirty = 0, dirty_mask = 0 WHERE tid = $t AND pk = $pk AND deleted = 0; " +
-                "DELETE FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk");
+                "DELETE FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk" +
+                (context.HasLists ? "; DELETE FROM g9_members WHERE tid = $t AND pk = $pk" : string.Empty));
             command.Parameters.Add("$v", SqliteType.Integer);
             command.Parameters.Add("$s", SqliteType.Integer);
             command.Parameters.Add("$t", SqliteType.Integer);
@@ -915,12 +938,21 @@ public sealed partial class G9CSqliteSyncStore
 
     private void MoveOut(ApplyContext context, LocalTable table, string key, string subscriptionKey, int slot, bool ephemeral, G9EMoveOutPolicy policy)
     {
-        if (ephemeral)
+        if (ephemeral || SqliteSql.IsListSlot(slot))
         {
-            Exec(context.Connection, context.Transaction, "DELETE FROM g9_ephemeral_rows WHERE sub_key = $k AND tid = $t AND pk = $pk",
-                ("$k", subscriptionKey), ("$t", table.Tid), ("$pk", key));
+            if (ephemeral)
+            {
+                Exec(context.Connection, context.Transaction, "DELETE FROM g9_ephemeral_rows WHERE sub_key = $k AND tid = $t AND pk = $pk",
+                    ("$k", subscriptionKey), ("$t", table.Tid), ("$pk", key));
+            }
+            else
+            {
+                Exec(context.Connection, context.Transaction, "DELETE FROM g9_members WHERE slot = $s AND tid = $t AND pk = $pk",
+                    ("$s", slot), ("$t", table.Tid), ("$pk", key));
+            }
+
             Exec(context.Connection, context.Transaction,
-                "UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk = $pk AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk)",
+                "UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk = $pk AND " + SqliteSql.InNoList,
                 ("$n", ~SqliteSql.Bit(SqliteSql.EphemeralSlot)), ("$t", table.Tid), ("$pk", key));
         }
         else
@@ -953,6 +985,14 @@ public sealed partial class G9CSqliteSyncStore
         command.Parameters["$t"].Value = table.Tid;
         command.Parameters["$pk"].Value = key;
         command.ExecuteNonQuery();
+        if (SqliteSql.IsListSlot(slot))
+        {
+            Exec(context.Connection, context.Transaction,
+                "INSERT INTO g9_members (slot, tid, pk, waiting) SELECT $s, tid, pk, server_ver = -1 FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0 " +
+                "ON CONFLICT(slot, tid, pk) DO UPDATE SET unconfirmed = 0 WHERE unconfirmed <> 0",
+                ("$s", slot), ("$t", table.Tid), ("$pk", key));
+        }
+
         if (ephemeralKey is not null) InsertEphemeral(context, table, key, ephemeralKey);
     }
 
@@ -1006,6 +1046,12 @@ public sealed partial class G9CSqliteSyncStore
         public long Clock { get; set; }
         public long Rows { get; private set; }
         public bool HasRevoked { get; set; }
+
+        /// <summary>A subscription of this device is kept as a list (<c>g9_members</c>, ADR-0113).</summary>
+        public bool HasLists { get; set; }
+
+        /// <summary>Rows of a list wait for the server's copy: a delivered row clears the mark.</summary>
+        public bool ListsWait { get; set; }
 
         /// <summary>Trigger execution is off on the connection until disposal.</summary>
         public bool TriggersSkipped { get; set; }

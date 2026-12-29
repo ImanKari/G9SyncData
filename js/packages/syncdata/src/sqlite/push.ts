@@ -11,7 +11,7 @@ import { G9EPushRowOp, G9ERowBatchOp } from '../protocol/rowBatch/format.js';
 import { G9RowBatchWriter } from '../protocol/rowBatch/writer.js';
 import { applyFrame, beginApply, endApply } from './apply.js';
 import { completeCommands, readPendingCommands } from './commands.js';
-import { asLong, asNumber, asString } from './connection.js';
+import { asLong, asNumber, asString, type G9SqliteConnection } from './connection.js';
 import type { G9SqlValue } from './driver.js';
 import { findByServerName, getLocal, keyValue, meta, nowMs, readLocalValues, serializeValues, setMeta, type LocalTable, type StoreInternals } from './internals.js';
 import { quote } from './sql.js';
@@ -406,7 +406,7 @@ export async function forgetUploadedRows(store: StoreInternals, localTable: stri
       }
       const forgotten = asNumber(await connection.scalar('SELECT count(*) FROM g9_forget'));
       await connection.exec(`DELETE FROM ${table.quoted} WHERE CAST(${table.keyQuoted} AS TEXT) IN (SELECT pk FROM g9_forget)`);
-      await connection.exec('DELETE FROM g9_rows WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_forget', { $t: table.tid });
+      await connection.exec('DELETE FROM g9_members WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_rows WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_forget', { $t: table.tid });
       await connection.exec('UPDATE g9_ctx SET applying = 0 WHERE id = 1');
       return forgotten;
     }),
@@ -526,6 +526,8 @@ interface LostConflict {
   dirty: number;
   lostMask: G9Long;
   subs: G9Long;
+  /** The lists that held it (ADR-0113), when bit 63 is set: list slots, and ephemeral subscription keys. */
+  lists: { slots: number[]; ephemeral: string[] } | null;
   version: G9Long;
   values: { [column: string]: G9SqlValue };
 }
@@ -566,9 +568,18 @@ async function readLostConflicts(store: StoreInternals, batch: G9PushBatch, resu
       if (lostMask.isZero()) continue;
     }
 
-    lost.push({ table, key: conflict.key, code: conflict.code, dirty, lostMask, subs: asLong(row[2]), version: asLong(row[3]), values: await readLocalValues(connection, table, conflict.key) });
+    const subs = asLong(row[2]);
+    const lists = subs.isNegative() ? await readLists(connection, table.tid, conflict.key) : null;
+    lost.push({ table, key: conflict.key, code: conflict.code, dirty, lostMask, subs, lists, version: asLong(row[3]), values: await readLocalValues(connection, table, conflict.key) });
   }
   return lost;
+}
+
+/** Which lists hold a row whose bit 63 is set: a canonical delete clears them, and a kept conflict puts them back with the bit. */
+async function readLists(connection: G9SqliteConnection, tid: number, pk: string): Promise<{ slots: number[]; ephemeral: string[] }> {
+  const slots = (await connection.query('SELECT slot FROM g9_members WHERE tid = $t AND pk = $pk ORDER BY slot', { $t: tid, $pk: pk })).map((r) => asNumber(r[0]));
+  const ephemeral = (await connection.query('SELECT sub_key FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk ORDER BY sub_key', { $t: tid, $pk: pk })).map((r) => asString(r[0]));
+  return { slots, ephemeral };
 }
 
 /** The first column whose stored value cannot be written as its type, and why; null when every value encodes. Twin of .NET FindUnencodable. */
@@ -680,6 +691,15 @@ async function keepLostConflicts(store: StoreInternals, context: Awaited<ReturnT
     }
 
     const mask = item.dirty === 2 ? G9Long.ZERO : lostMask;
+    if (item.lists !== null) {
+      // With the mask below: only for a row the canonical answer left held by nobody.
+      const unheld = 'NOT EXISTS (SELECT 1 FROM g9_rows WHERE tid = $t AND pk = $pk AND subs <> 0)';
+      await connection.exec(
+        `INSERT OR IGNORE INTO g9_members (slot, tid, pk) SELECT value, $t, $pk FROM json_each($slots) WHERE ${unheld}; ` +
+          `INSERT OR IGNORE INTO g9_ephemeral_rows (sub_key, tid, pk) SELECT value, $t, $pk FROM json_each($keys) WHERE ${unheld}`,
+        { $t: table.tid, $pk: item.key, $slots: JSON.stringify(item.lists.slots), $keys: JSON.stringify(item.lists.ephemeral) },
+      );
+    }
     await connection.exec(
       'INSERT INTO g9_rows (tid, pk, server_ver, local_seq, subs, dirty, dirty_mask, rejected, deleted) ' +
         'VALUES ($t, $pk, $v, (SELECT seq FROM g9_clock WHERE id = 1) + 1, $subs, $d, $m, 1, 0) ' +

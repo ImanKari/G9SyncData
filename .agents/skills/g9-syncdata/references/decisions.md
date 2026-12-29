@@ -19,7 +19,7 @@ Git history: the retired guides' chapter 10, before the skills. Ids `D-xx`,
 | 0010 | Superseded by 0032 | — |
 | 0011 | Deltas include the device's own changes; `origin_client` is recorded | suppression breaks membership moves and hides server-side transformations (0042 confirms) |
 | 0012 | Bucket = first byte of `md5(key)`; row hash = 8 bytes of `md5(key:version[:computed])`; bucket digest = XOR | PostgreSQL computes MD5 natively and identically; not a security boundary; a golden test keeps C# = SQL |
-| 0013 | `g9_rows.subs` is 64 bits: 63 persistent slots, slot 63 shared by ephemeral subscriptions (`g9_ephemeral_rows`) | one mask per row; more than 63 persistent subscriptions on a device fail `G9S-LOCAL-STORE`; per-item subscriptions must be ephemeral |
+| 0013 | `g9_rows.subs` is 64 bits: 63 persistent slots, slot 63 shared by ephemeral subscriptions (`g9_ephemeral_rows`) | one mask per row; since 1.9.0 further persistent subscriptions are lists (ADR-0113) |
 | 0014 | Installing capture on a table with rows adopts them (clean, unversioned); `AdoptExistingRows` reconciles instead of downloading | a migrating device keeps its data |
 | 0015 | Hub method names in `G9SyncProtocol.Methods`; a hand-written client proxy; errors as `[G9S|code|retryable] message` in `HubException` | a generated client would pull server assemblies to the device; SignalR forwards only the message |
 | 0016 | Generated reference-type columns are nullable locally unless declared NotNull | nullable annotations are C# intent; a NOT NULL local column receiving a server NULL fails the whole apply |

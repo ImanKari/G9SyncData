@@ -53,7 +53,7 @@ classify failures by code, never by message (plan P-19).
 | `G9S-CON-COLUMNS` | ColumnMerge kept some server columns | canonical row applied |
 | `G9S-CON-DELETED` | row was deleted on the server | local row removed |
 | `G9S-CON-RESOLVER` | a custom resolver rejected the change | show |
-| `G9S-LOCAL-STORE` | local database failure or limit (e.g. > 63 persistent subscriptions) | report |
+| `G9S-LOCAL-STORE` | local database failure | report |
 | `G9S-LOCAL-CORRUPT` | SQLite reported the device database as damaged (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) (ADR-0068) | final. Call `CheckIntegrityAsync`, then `ExportPendingChangesAsync` BEFORE anything else touches the file |
 | `G9S-LOCAL-DISK-FULL` | `SQLITE_FULL`: the device ran out of storage mid-apply; the slice rolled back (ADR-0068) | final. Tell the user to free space |
 | `G9S-LOCAL-BUSY` | `SQLITE_BUSY` / `SQLITE_LOCKED` past the busy timeout (ADR-0068) | engine retries |

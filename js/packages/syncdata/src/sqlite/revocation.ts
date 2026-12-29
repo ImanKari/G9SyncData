@@ -22,6 +22,7 @@ import {
 import { asLong, asNumber, asOptionalString, asString, G9StatementBatch, statementsOf, type G9Params, type G9SqliteConnection } from './connection.js';
 import type { G9SqlValue } from './driver.js';
 import { byTid, deserializeValues, findByServerName, getLocal, keyValue, nowMs, readLocalValues, serializeValues, type LocalTable, type StoreInternals } from './internals.js';
+import { heldByPersistent, markListWaiting } from './members.js';
 import { MARK_WAITING, quote, WAITING } from './sql.js';
 
 export const REVOKED_REJECTION_CODE = 'G9S-REJ-REVOKED';
@@ -161,9 +162,10 @@ export async function disposeReleasedRow(
   report: G9ApplyReport | null,
 ): Promise<boolean> {
   const state = emptyState();
-  const first = (await connection.query('SELECT subs, dirty, dirty_mask, rejected FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0', { $t: table.tid, $pk: key }))[0];
+  // Held = the mask, and the lists asked again: a row in a list is never disposed, whatever its bit says (ADR-0113).
+  const first = (await connection.query('SELECT subs <> 0 OR EXISTS (SELECT 1 FROM g9_members AS m WHERE m.tid = g9_rows.tid AND m.pk = g9_rows.pk), dirty, dirty_mask, rejected FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0', { $t: table.tid, $pk: key }))[0];
   if (first) {
-    state.held = !asLong(first[0]).isZero();
+    state.held = asNumber(first[0]) !== 0;
     state.dirty = asNumber(first[1]);
     state.dirtyMask = first[2] as G9SqlValue;
     state.rejected = asNumber(first[3]);
@@ -215,14 +217,14 @@ export async function disposeReleasedRows(
 
   const states = new Map<string, ReleasedRowState>();
   const stateRows = await connection.query(
-    'SELECT r.tid, r.pk, r.subs, r.dirty, r.dirty_mask, r.rejected, ' +
+    'SELECT r.tid, r.pk, r.subs <> 0 OR EXISTS (SELECT 1 FROM g9_members AS m WHERE m.tid = r.tid AND m.pk = r.pk), r.dirty, r.dirty_mask, r.rejected, ' +
       'EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk) ' +
       `FROM (${releasedSql}) g JOIN g9_rows r ON r.tid = g.tid AND r.pk = g.pk WHERE r.deleted = 0`,
     releasedParams,
   );
   for (const r of stateRows) {
     states.set(id(asNumber(r[0]), asString(r[1])), {
-      held: !asLong(r[2]).isZero(),
+      held: asNumber(r[2]) !== 0,
       dirty: asNumber(r[3]),
       dirtyMask: r[4] as G9SqlValue,
       rejected: asNumber(r[5]),
@@ -312,7 +314,7 @@ async function disposeReleasedRowsBySet(
   const command =
     'EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk)';
   await connection.exec(
-    `UPDATE temp.g9_dispose SET kind = 3 WHERE EXISTS (${live} AND (r.subs <> 0 OR (r.dirty = 0 AND ${command}))); ` +
+    `UPDATE temp.g9_dispose SET kind = 3 WHERE EXISTS (${live} AND (r.subs <> 0 OR EXISTS (SELECT 1 FROM g9_members AS m WHERE m.tid = r.tid AND m.pk = r.pk) OR (r.dirty = 0 AND ${command}))); ` +
       `UPDATE temp.g9_dispose SET kind = 0 WHERE kind = 1 AND EXISTS (${live} AND r.dirty <> 0)`,
   );
 
@@ -442,9 +444,10 @@ export async function revertRejected(store: StoreInternals, localTable: string |
         // subscription holds (a shared bit, no subscription to fetch it through) still marks its holders NeedsReconcile.
         await connection.exec(
           'DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; ' +
-            'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> slot) & 1) = 1 ' +
-            'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
-            'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk',
+            'UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND (SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) < 0 ' +
+            `AND NOT ${heldByPersistent('(SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk)', '$t', '$pk')}; ` +
+            markListWaiting('tid = $t AND pk = $pk') +
+            '; UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk',
           { $t: tid, $pk: pk, $needs: G9ESubscriptionState.NeedsReconcile },
         );
       }
@@ -465,8 +468,10 @@ export async function readRevertedRows(store: StoreInternals): Promise<{ subscri
   const rows = await store
     .reader()
     .query(
-      'SELECT s.key, r.tid, r.pk FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 ' +
-        'WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 ORDER BY r.tid, r.pk, s.slot',
+      'SELECT s.key, r.tid, r.pk, s.slot FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 ' +
+        'WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 AND s.slot < 63 ' +
+        'UNION ALL SELECT s.key, r.tid, r.pk, s.slot FROM g9_rows AS r JOIN g9_members AS m ON m.tid = r.tid AND m.pk = r.pk JOIN g9_subscriptions AS s ON s.slot = m.slot ' +
+        'WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND r.subs < 0 AND s.ephemeral = 0 ORDER BY 2, 3, 4',
     );
   const result: { subscriptionKey: string; table: string; key: string }[] = [];
   for (const r of rows) {
@@ -482,7 +487,8 @@ export async function readBaselessRows(store: StoreInternals): Promise<{ subscri
   const rows = await store
     .reader()
     .query(
-      'SELECT (SELECT s.key FROM g9_subscriptions AS s WHERE ((r.subs >> s.slot) & 1) = 1 AND s.ephemeral = 0 AND s.cursor IS NOT NULL ORDER BY s.slot LIMIT 1), r.tid, r.pk ' +
+      'SELECT coalesce((SELECT s.key FROM g9_subscriptions AS s WHERE ((r.subs >> s.slot) & 1) = 1 AND s.ephemeral = 0 AND s.slot < 63 AND s.cursor IS NOT NULL ORDER BY s.slot LIMIT 1), ' +
+        '(SELECT s.key FROM g9_members AS m JOIN g9_subscriptions AS s ON s.slot = m.slot WHERE m.tid = r.tid AND m.pk = r.pk AND s.ephemeral = 0 AND s.cursor IS NOT NULL ORDER BY s.slot LIMIT 1)), r.tid, r.pk ' +
         'FROM g9_rows AS r WHERE r.dirty <> 0 AND r.rejected = 0 AND r.server_ver < 0 AND r.base_ver IS NULL ORDER BY r.local_seq',
     );
   const result: { subscriptionKey: string; table: string; key: string }[] = [];
@@ -508,17 +514,21 @@ export async function learnBases(store: StoreInternals, serverName: string, vers
 
 /**
  * The distinct memberships among the waiting rows and their persistent holders (ADR-0102). One index seek per membership, never a walk
- * over the rows: 100,000 waiting rows of one farm are one step.
+ * over the rows: 100,000 waiting rows of one farm are one step. Rows of a list slot (ADR-0113) are a group of their own, `L<slot>`, found
+ * from the marks in `g9_members`: a row in several lists is in several groups and stops waiting with the first that fetches it.
  */
 export async function readWaitingGroups(store: StoreInternals): Promise<G9WaitingGroup[]> {
   store.ensureInitialized();
+  const leastSlot = 'SELECT min(slot) FROM g9_members INDEXED BY g9_members_waiting WHERE waiting = 1';
   const least = `SELECT min(subs) FROM g9_rows INDEXED BY g9_rows_waiting WHERE ${WAITING}`;
   const rows = await store
     .reader()
     .query(
-      `WITH RECURSIVE m(subs) AS (SELECT (${least}) UNION ALL SELECT (${least} AND subs > m.subs) FROM m WHERE m.subs IS NOT NULL) ` +
-        'SELECT CAST(m.subs AS TEXT), s.key FROM m JOIN g9_subscriptions AS s ON ((m.subs >> s.slot) & 1) = 1 ' +
-        'WHERE m.subs IS NOT NULL AND s.ephemeral = 0 ORDER BY m.subs, s.slot',
+      `WITH RECURSIVE m(subs) AS (SELECT (${least}) UNION ALL SELECT (${least} AND subs > m.subs) FROM m WHERE m.subs IS NOT NULL), ` +
+        `l(slot) AS (SELECT (${leastSlot}) UNION ALL SELECT (${leastSlot} AND slot > l.slot) FROM l WHERE l.slot IS NOT NULL) ` +
+        'SELECT CAST(m.subs AS TEXT), s.key, 0, m.subs, s.slot FROM m JOIN g9_subscriptions AS s ON ((m.subs >> s.slot) & 1) = 1 ' +
+        'WHERE m.subs IS NOT NULL AND s.ephemeral = 0 AND s.slot < 63 ' +
+        "UNION ALL SELECT 'L' || l.slot, s.key, 1, l.slot, s.slot FROM l JOIN g9_subscriptions AS s ON s.slot = l.slot WHERE s.ephemeral = 0 ORDER BY 3, 4, 5",
     );
   const groups = new Map<string, G9WaitingGroup>();
   for (const r of rows) {
@@ -533,13 +543,17 @@ export async function readWaitingGroups(store: StoreInternals): Promise<G9Waitin
 /** One page of a membership's waiting rows in (table, key) order, after a row already read (ADR-0102). */
 export async function readWaitingRows(store: StoreInternals, group: string, after: G9WaitingRow | null, limit: number): Promise<G9WaitingRow[]> {
   store.ensureInitialized();
+  const list = group.charAt(0) === 'L';
+  const from = list
+    ? 'g9_members AS w INDEXED BY g9_members_waiting WHERE waiting = 1 AND slot = CAST($g AS INTEGER) ' +
+      'AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = w.tid AND r.pk = w.pk AND r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0)'
+    : `g9_rows INDEXED BY g9_rows_waiting WHERE ${WAITING} AND subs = CAST($g AS INTEGER)`;
+  const id = list ? group.slice(1) : group;
   const rows = await store
     .reader()
     .query(
-      `SELECT tid, pk FROM g9_rows INDEXED BY g9_rows_waiting WHERE ${WAITING} AND subs = CAST($g AS INTEGER)` +
-        (after === null ? '' : ' AND (tid, pk) > ($t, $pk)') +
-        ' ORDER BY tid, pk LIMIT $n',
-      after === null ? { $g: group, $n: limit } : { $g: group, $t: after.tid, $pk: after.key, $n: limit },
+      `SELECT tid, pk FROM ${from}` + (after === null ? '' : ' AND (tid, pk) > ($t, $pk)') + ' ORDER BY tid, pk LIMIT $n',
+      after === null ? { $g: id, $n: limit } : { $g: id, $t: after.tid, $pk: after.key, $n: limit },
     );
   return rows.map((r) => {
     const tid = asNumber(r[0]);
@@ -576,9 +590,16 @@ export async function refetchRows(store: StoreInternals, localTable: string, key
         const params: G9Params = page === null ? { $t: table.tid } : { $t: table.tid, $keys: page };
         // An ephemeral subscription's bit is shared, so nothing can fetch such a row by key: its holders are reconciled.
         await connection.exec(
-          `UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND EXISTS (SELECT 1 FROM g9_rows WHERE ${where} AND ((subs >> g9_subscriptions.slot) & 1) = 1 ` +
-            'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((g9_rows.subs >> p.slot) & 1) = 1))',
+          `UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND EXISTS (SELECT 1 FROM g9_rows WHERE ${where} AND subs < 0 ` +
+            `AND NOT ${heldByPersistent('g9_rows.subs', 'g9_rows.tid', 'g9_rows.pk')})`,
           { ...params, $needs: G9ESubscriptionState.NeedsReconcile },
+        );
+        await connection.exec(
+          markListWaiting(
+            `tid = $t${page === null ? '' : ' AND pk IN (SELECT value FROM json_each($keys))'} ` +
+              'AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.dirty = 0 AND r.rejected = 0 AND r.deleted = 0)',
+          ),
+          params,
         );
         marked += await connection.exec('UPDATE g9_rows SET ' + MARK_WAITING + ' WHERE ' + where, params);
       }
@@ -604,6 +625,7 @@ export async function releaseUnclaimedRows(store: StoreInternals, localTable: st
     ' AND NOT EXISTS (SELECT 1 FROM g9_revoked v WHERE v.tid = r.tid AND v.pk = r.pk)' +
     ' AND NOT EXISTS (SELECT 1 FROM g9_quarantine q WHERE q.tid = r.tid AND q.pk = r.pk)' +
     ' AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.tid = r.tid AND e.pk = r.pk)' +
+    ' AND NOT EXISTS (SELECT 1 FROM g9_members m WHERE m.tid = r.tid AND m.pk = r.pk)' +
     ' AND NOT EXISTS (SELECT 1 FROM g9_command_rows cr JOIN g9_commands c ON c.command_id = cr.command_id WHERE c.state = 0 AND cr.tid = r.tid AND cr.pk = r.pk)';
   await store.writeLock.run(() =>
     store.writer().transaction('immediate', async () => {

@@ -325,6 +325,16 @@ export interface G9LocalRowEntry {
   dirty: boolean;
 }
 
+/** Rows of ONE subscription that wait on this device (`G9CSubscriptionPending`, 1.9.0). A row is counted once. */
+export interface G9SubscriptionPending {
+  /** Inserted or edited here, not yet accepted by the server. */
+  edited: number;
+  /** Deleted here, not yet accepted by the server. */
+  deleted: number;
+  /** Refused by the server (the refusals `getRejections` lists), whatever the change was. */
+  refused: number;
+}
+
 export interface G9PendingTable {
   localTable: string;
   upserts: number;

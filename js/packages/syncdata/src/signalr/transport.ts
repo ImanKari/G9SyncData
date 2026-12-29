@@ -51,6 +51,17 @@ export interface G9SignalRSyncTransportOptions {
   protocol?: G9ESyncHubProtocol;
   /** Supplies the bearer token for every (re)connect. */
   accessTokenFactory?: () => string | Promise<string>;
+  /**
+   * Headers of the host's own, sent with every connect and reconnect (1.9.0); a server's connect gate reads them in
+   * `G9CSyncCaller.Items`. They reach the server from Lynx on Android and iOS (the native WebSocket sends them with its upgrade request)
+   * and from Node; a browser cannot put a header on a WebSocket: use {@link query} there. Not for the token (`accessTokenFactory`).
+   */
+  headers?: { [name: string]: string };
+  /**
+   * Query values of the host's own, on the hub's URL at every connect and reconnect (1.9.0); a gate reads them in the same `Items`, where
+   * a header of the same name wins. URLs end up in access logs: nothing secret.
+   */
+  query?: { [name: string]: string };
   /** SignalR stateful reconnect (ADR-0069); off by default, the server must allow it too. */
   statefulReconnect?: boolean;
   /** How long a caller waits for the connection, token refresh to handshake, in awake time; then a retryable network failure. Default 20000; 0 = no limit. */
@@ -83,6 +94,12 @@ export interface G9SignalRSyncTransportOptions {
   createClient?: (options: G9ClientOptions) => G9Client;
 }
 
+/** The URL with the host's query values behind its own (no `URL` on Lynx). */
+function withQuery(url: string, query: { [name: string]: string } | undefined): string {
+  const pairs = Object.keys(query ?? {}).map((name) => encodeURIComponent(name) + '=' + encodeURIComponent(String((query as { [name: string]: string })[name])));
+  return pairs.length === 0 ? url : url + (url.indexOf('?') < 0 ? '?' : '&') + pairs.join('&');
+}
+
 /** The SignalR implementation of {@link G9SyncTransport}. */
 export class G9SignalRSyncTransport implements G9SyncTransport {
   readonly client: G9Client;
@@ -105,12 +122,13 @@ export class G9SignalRSyncTransport implements G9SyncTransport {
     const protocol: IHubProtocol = json ? new G9SyncJsonHubProtocol() : createSyncMessagePackProtocol();
     const clientOptions: G9ClientOptions = {
       ...(options.client ?? {}),
-      url: options.url,
+      url: withQuery(options.url, options.query),
       protocol,
       statefulReconnect: options.statefulReconnect ?? false,
       serverTimeoutMs: options.serverTimeoutMs ?? 30000,
       keepAliveIntervalMs: options.keepAliveIntervalMs ?? 10000,
     };
+    if (options.headers) clientOptions.headers = { ...options.headers, ...(options.client?.headers ?? {}) };
     clientOptions.reconnectPolicy = stopOnRefusal(options.client?.reconnectPolicy);
     if (options.accessTokenFactory) clientOptions.accessTokenFactory = options.accessTokenFactory;
     this.client = options.createClient ? options.createClient(clientOptions) : new G9Client(clientOptions);

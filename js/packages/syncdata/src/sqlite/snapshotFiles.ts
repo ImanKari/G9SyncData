@@ -14,6 +14,7 @@ import type { G9SqlValue } from './driver.js';
 import { findByServerName, persistedJson, type LocalTable, type StoreInternals } from './internals.js';
 import type { G9SnapshotFileSink } from './options.js';
 import { REVOKED_REJECTION_CODE } from './revocation.js';
+import { isListSlot } from './members.js';
 import { bit, G9ESqliteDateTimeStorage, G9ESqliteDecimalStorage, keyExpression, quote } from './sql.js';
 import type { ApplyContext } from './apply.js';
 
@@ -469,6 +470,20 @@ export async function applySnapshotFile(store: StoreInternals, context: ApplyCon
           { $t: table.tid },
         );
       }
+    }
+
+    if (isListSlot(slot)) {
+      await connection.exec(
+        `INSERT INTO g9_members (slot, tid, pk) SELECT ${slot}, $t, v.pk FROM ${pairs} AS v WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = v.pk AND r.deleted = 0) ` +
+          'ON CONFLICT(slot, tid, pk) DO UPDATE SET unconfirmed = 0 WHERE unconfirmed <> 0',
+        { $t: table.tid },
+      );
+    }
+    if (context.listsWait) {
+      await connection.exec(
+        'UPDATE g9_members SET waiting = 0 WHERE waiting = 1 AND tid = $t AND NOT EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.server_ver = -1)',
+        { $t: table.tid },
+      );
     }
 
     if (context.hasRevoked && slot >= 0) {

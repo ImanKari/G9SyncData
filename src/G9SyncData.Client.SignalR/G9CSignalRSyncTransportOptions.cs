@@ -27,6 +27,18 @@ public sealed class G9CSignalRSyncTransportOptions
     /// <summary>Supplies the bearer token for every (re)connect. SignalR sends it as <c>access_token</c> on WebSocket upgrades.</summary>
     public Func<Task<string?>>? AccessTokenProvider { get; set; }
 
+    /// <summary>
+    ///     Headers of the host's own, sent with every connect and reconnect (1.9.0); a server's connect gate reads them in
+    ///     <c>G9CSyncCaller.Items</c>. Not for the token (<see cref="AccessTokenProvider" />).
+    /// </summary>
+    public IDictionary<string, string> Headers { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    ///     Query values of the host's own, on the hub's URL at every connect and reconnect (1.9.0), for a connection that cannot carry a
+    ///     header; a gate reads them in the same <c>Items</c>, where a header of the same name wins. URLs end up in access logs: nothing secret.
+    /// </summary>
+    public IDictionary<string, string> Query { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>HTTP options hook: TLS validation, headers, transports, message handlers.</summary>
     public Action<HttpConnectionOptions>? ConfigureHttpConnection { get; set; }
 

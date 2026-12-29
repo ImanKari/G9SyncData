@@ -19,6 +19,7 @@ import { asNumber, asString, G9StatementBatch, statementsOf, type G9SqliteConnec
 import type { G9DriverStatement, G9SqlResult, G9SqlValue } from './driver.js';
 import { findByServerName, keyValue, meta, nowMs, persistedJson, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
 import { disposeReleasedRow, disposeReleasedRows, REVOKED_REJECTION_CODE } from './revocation.js';
+import { heldByPersistent, IN_NO_LIST, isListSlot, LIST_CONFIRM, markListWaiting, newToList } from './members.js';
 import { bit, EPHEMERAL_SLOT, MARK_WAITING, quote, TRIGGER_KINDS } from './sql.js';
 import { frameValueToSql } from './values.js';
 import { settleBackfills } from './backfill.js';
@@ -68,6 +69,11 @@ export class ApplyContext {
     this._maxChangedKeys = maxChangedKeys;
     this._signal = signal;
   }
+
+  /** A subscription of this device is kept as a list (`g9_members`, ADR-0113). */
+  hasLists = false;
+  /** Rows of a list wait for the server's copy: a delivered row clears the mark. */
+  listsWait = false;
 
   addDirty(tid: number, key: string): void {
     this.dirty.add(tid + '\u0000' + key);
@@ -197,7 +203,10 @@ export async function beginApply(
   for (const record of await readSubscriptions(connection, null)) {
     context.subscriptions.set(record.key, { slot: record.slot, ephemeral: record.ephemeral });
     context.policies.set(record.key, policyByName.get(record.name) ?? G9EMoveOutPolicy.Delete);
+    if (isListSlot(record.slot)) context.hasLists = true;
   }
+  // Only a device with more than 63 persistent subscriptions asks (ADR-0113).
+  context.listsWait = context.hasLists && (await connection.scalar('SELECT 1 FROM g9_members INDEXED BY g9_members_waiting WHERE waiting = 1 LIMIT 1')) !== null;
   for (const backfill of options.backfills ?? []) context.backfillColumns.set(backfill.tableId, backfill.columns);
 
   const diagnostics = context.report.diagnostics;
@@ -417,10 +426,10 @@ async function refetchReplayedRows(store: StoreInternals, context: ApplyContext,
   let rows = 0;
   while (reader.readRow()) {
     await context.queue(
-      'UPDATE g9_subscriptions SET state = $needs WHERE (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) >> slot) & 1) = 1 ' +
-        'AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 ' +
-        'AND (((SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk) >> p.slot) & 1) = 1); ' +
-        'UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk AND local_seq <= $m',
+      'UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND (SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk AND local_seq <= $m) < 0 ' +
+        `AND NOT ${heldByPersistent('(SELECT subs FROM g9_rows WHERE tid = $t AND pk = $pk)', '$t', '$pk')}; ` +
+        markListWaiting('tid = $t AND pk = $pk') +
+        '; UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, ' + MARK_WAITING + ' WHERE tid = $t AND pk = $pk AND local_seq <= $m',
       { $t: table.tid, $pk: reader.key, $m: replay.maxSequence, $needs: G9ESubscriptionState.NeedsReconcile },
     );
     replay.unread.add(`${table.tid}:${reader.key}`);
@@ -462,7 +471,8 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
     'ON CONFLICT(tid, pk) DO UPDATE SET server_ver = excluded.server_ver, local_seq = excluded.local_seq, subs = subs | excluded.subs, ' +
     'unconfirmed = unconfirmed & ~excluded.subs, dirty = 0, dirty_mask = 0, rejected = 0, deleted = 0 ' +
     'WHERE changes() > 0 OR server_ver IS NOT excluded.server_ver OR (subs | excluded.subs) <> subs OR dirty <> 0 OR dirty_mask <> 0 OR rejected <> 0 OR deleted <> 0 ' +
-    'OR (unconfirmed & excluded.subs) <> 0';
+    'OR (unconfirmed & excluded.subs) <> 0' +
+    newToList(slot, '?1', '?2');
   const dirtyTable = context.hasDirty(table.tid);
   const localName = table.model.localName;
   const minRows = store.options.setBasedApplyRows;
@@ -508,6 +518,8 @@ async function applyUpserts(store: StoreInternals, context: ApplyContext, reader
       { sql: BUMP_IF_CHANGED, params: [] },
     ];
     if (ephemeralKey !== null) statements.push({ sql: 'INSERT OR IGNORE INTO g9_ephemeral_rows (sub_key, tid, pk) VALUES (?1, ?2, ?3)', params: [ephemeralKey, table.tid, key] });
+    if (isListSlot(slot)) statements.push({ sql: 'INSERT INTO g9_members (slot, tid, pk) VALUES (?1, ?2, ?3) ' + LIST_CONFIRM, params: [slot, table.tid, key] });
+    if (context.listsWait) statements.push({ sql: 'UPDATE g9_members SET waiting = 0 WHERE tid = ?1 AND pk = ?2 AND waiting <> 0', params: [table.tid, key] });
     if (context.hasRevoked && slot >= 0) {
       statements.push({ sql: 'DELETE FROM g9_revoked WHERE tid = ?1 AND pk = ?2', params: [table.tid, key] });
       statements.push({ sql: 'DELETE FROM g9_rejections WHERE tid = ?1 AND pk = ?2 AND code = ?3', params: [table.tid, key, REVOKED_REJECTION_CODE] });
@@ -601,6 +613,7 @@ async function applyTombstone(context: ApplyContext, table: LocalTable, key: str
         params: [version, table.tid, key],
       },
       { sql: 'DELETE FROM g9_ephemeral_rows WHERE tid = ?1 AND pk = ?2', params: [table.tid, key] },
+      ...(context.hasLists ? [{ sql: 'DELETE FROM g9_members WHERE tid = ?1 AND pk = ?2', params: [table.tid, key] }] : []),
       { sql: BUMP, params: [] },
     ],
     (results) => {
@@ -625,9 +638,10 @@ export async function moveOut(
   ephemeral: boolean,
   policy: G9EMoveOutPolicy,
 ): Promise<void> {
-  if (ephemeral) {
-    context.batch.add('DELETE FROM g9_ephemeral_rows WHERE sub_key = $k AND tid = $t AND pk = $pk', { $k: subscriptionKey, $t: table.tid, $pk: key });
-    context.batch.add('UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk = $pk AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk)', {
+  if (ephemeral || isListSlot(slot)) {
+    if (ephemeral) context.batch.add('DELETE FROM g9_ephemeral_rows WHERE sub_key = $k AND tid = $t AND pk = $pk', { $k: subscriptionKey, $t: table.tid, $pk: key });
+    else context.batch.add('DELETE FROM g9_members WHERE slot = $s AND tid = $t AND pk = $pk', { $s: slot, $t: table.tid, $pk: key });
+    context.batch.add('UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk = $pk AND ' + IN_NO_LIST, {
       $n: bit(EPHEMERAL_SLOT).not(),
       $t: table.tid,
       $pk: key,
@@ -689,7 +703,9 @@ export async function moveOutMany(
     statementsOf(
       'CREATE TEMP TABLE IF NOT EXISTS g9_moveout (ord INTEGER PRIMARY KEY, pk TEXT NOT NULL); DELETE FROM temp.g9_moveout; ' +
         'INSERT INTO temp.g9_moveout (ord, pk) SELECT key, value FROM json_each($keys); ' +
-        'UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk IN (SELECT pk FROM temp.g9_moveout)',
+        (isListSlot(slot) ? `DELETE FROM g9_members WHERE slot = ${slot} AND tid = $t AND pk IN (SELECT pk FROM temp.g9_moveout); ` : '') +
+        'UPDATE g9_rows SET subs = subs & $n WHERE tid = $t AND pk IN (SELECT pk FROM temp.g9_moveout)' +
+        (isListSlot(slot) ? ' AND ' + IN_NO_LIST : ''),
       { $n: bit(slot).not(), $t: table.tid, $keys: JSON.stringify(keys) },
     ),
   );
@@ -715,6 +731,13 @@ const MOVE_OUT_PROGRESS_ROWS = 1000;
 /** `AddMembership`. */
 export async function addMembership(context: ApplyContext, table: LocalTable, key: string, slot: number, ephemeralKey: string | null): Promise<void> {
   context.batch.add('UPDATE g9_rows SET subs = subs | $b, unconfirmed = unconfirmed & ~$b WHERE tid = $t AND pk = $pk AND deleted = 0', { $b: bit(slot), $t: table.tid, $pk: key });
+  if (isListSlot(slot)) {
+    context.batch.add(
+      'INSERT INTO g9_members (slot, tid, pk, waiting) SELECT $s, tid, pk, server_ver = -1 FROM g9_rows WHERE tid = $t AND pk = $pk AND deleted = 0 ' +
+        'ON CONFLICT(slot, tid, pk) DO UPDATE SET unconfirmed = 0 WHERE unconfirmed <> 0',
+      { $s: slot, $t: table.tid, $pk: key },
+    );
+  }
   if (ephemeralKey !== null) context.batch.add('INSERT OR IGNORE INTO g9_ephemeral_rows (sub_key, tid, pk) VALUES ($k, $t, $pk)', { $k: ephemeralKey, $t: table.tid, $pk: key });
 }
 
@@ -953,6 +976,13 @@ export async function markForSnapshot(store: StoreInternals, subscriptionKey: st
       for (const table of tables) {
         const local = findByServerName(store, table.name);
         if (!local) continue;
+        if (isListSlot(record.slot)) {
+          marked += await connection.exec(
+            'UPDATE g9_members SET unconfirmed = 1 WHERE slot = $s AND tid = $t AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.deleted = 0)',
+            { $s: record.slot, $t: local.tid },
+          );
+          continue;
+        }
         marked += await connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed | $b WHERE tid = $t AND (subs & $b) <> 0 AND deleted = 0', {
           $b: bit(record.slot),
           $t: local.tid,
@@ -978,9 +1008,12 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
   await context.flush();
   const started = Date.now();
   const b = bit(subscription.slot);
+  const list = isListSlot(subscription.slot);
   const marked = '(unconfirmed & $b) <> 0 AND (subs & $b) <> 0';
   const counts = new Map<number, number>();
-  for (const r of await context.connection.query(`SELECT tid, count(*) FROM g9_rows WHERE unconfirmed <> 0 AND ${marked} GROUP BY tid`, { $b: b })) {
+  for (const r of list
+    ? await context.connection.query('SELECT tid, count(*) FROM g9_members WHERE slot = $s AND unconfirmed <> 0 GROUP BY tid', { $s: subscription.slot })
+    : await context.connection.query(`SELECT tid, count(*) FROM g9_rows WHERE unconfirmed <> 0 AND ${marked} GROUP BY tid`, { $b: b })) {
     counts.set(asNumber(r[0]), asNumber(r[1]));
   }
   let total = 0;
@@ -995,7 +1028,10 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
     if (context.hasForeignTriggers) {
       // A foreign trigger may read what a disposal writes: row by row, exactly as before.
       for (const table of tables) {
-        const keys = (await context.connection.query(`SELECT pk FROM g9_rows WHERE tid = $t AND ${marked} ORDER BY pk`, { $t: table.tid, $b: b })).map((r) => asString(r[0]));
+        const found = list
+          ? await context.connection.query('SELECT pk FROM g9_members WHERE slot = $s AND tid = $t AND unconfirmed <> 0 ORDER BY pk', { $s: subscription.slot, $t: table.tid })
+          : await context.connection.query(`SELECT pk FROM g9_rows WHERE tid = $t AND ${marked} ORDER BY pk`, { $t: table.tid, $b: b });
+        const keys = found.map((r) => asString(r[0]));
         for (let i = 0; i < keys.length; i += 500) {
           await moveOutMany(store, context, table, keys.slice(i, i + 500), subscriptionKey, subscription.slot, false, policy);
           done += Math.min(500, keys.length - i);
@@ -1003,9 +1039,22 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
         }
       }
     } else {
-      // Rows of the swept set no longer held by this subscription (a delta moved them out meanwhile) are not part of it.
-      await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0', { $b: b });
-      await context.connection.exec(`UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND ${marked}`, { $n: b.not(), $b: b });
+      if (list) {
+        await context.connection.runStatements(
+          statementsOf(
+            'DROP TABLE IF EXISTS temp.g9_swept; CREATE TEMP TABLE g9_swept (tid INTEGER NOT NULL, pk TEXT NOT NULL, PRIMARY KEY (tid, pk)) WITHOUT ROWID; ' +
+              'INSERT INTO temp.g9_swept (tid, pk) SELECT tid, pk FROM g9_members WHERE slot = $s AND unconfirmed <> 0; ' +
+              'DELETE FROM g9_members WHERE slot = $s AND unconfirmed <> 0; ' +
+              'UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_swept) AND ' +
+              IN_NO_LIST,
+            { $s: subscription.slot, $n: b.not() },
+          ),
+        );
+      } else {
+        // Rows of the swept set no longer held by this subscription (a delta moved them out meanwhile) are not part of it.
+        await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0', { $b: b });
+        await context.connection.exec(`UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND ${marked}`, { $n: b.not(), $b: b });
+      }
       context.report.moveOuts += total;
       for (const table of tables) {
         if (policy === G9EMoveOutPolicy.Delete) {
@@ -1013,8 +1062,8 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
           await disposeReleasedRows(
             store,
             context.connection,
-            'SELECT tid, pk FROM g9_rows WHERE tid = $t AND unconfirmed <> 0 AND (unconfirmed & $b) <> 0 ORDER BY pk',
-            { $t: table.tid, $b: b },
+            list ? 'SELECT tid, pk FROM temp.g9_swept WHERE tid = $t ORDER BY pk' : 'SELECT tid, pk FROM g9_rows WHERE tid = $t AND unconfirmed <> 0 AND (unconfirmed & $b) <> 0 ORDER BY pk',
+            list ? { $t: table.tid } : { $t: table.tid, $b: b },
             G9ERevocationReason.LeftScope,
             subscriptionKey,
             context.report,
@@ -1028,7 +1077,9 @@ async function sweepUnconfirmed(store: StoreInternals, context: ApplyContext, su
     }
     await context.flush();
   }
-  await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0', { $b: b });
+  if (list) {
+    if (total > 0) await context.connection.exec('DROP TABLE IF EXISTS temp.g9_swept; UPDATE g9_members SET unconfirmed = 0 WHERE slot = $s AND unconfirmed <> 0', { $s: subscription.slot });
+  } else await context.connection.exec('UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0', { $b: b });
   if (total > 0) {
     store.log('information', 20123, `The snapshot of ${subscriptionKey} did not deliver ${total} row(s) it held before a reconciliation handed over: moved out in ${Date.now() - started} ms`);
   }

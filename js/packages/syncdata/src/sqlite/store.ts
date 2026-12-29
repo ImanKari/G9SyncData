@@ -30,6 +30,7 @@ import {
   type G9ResumePoint,
   type G9RetainedRow,
   type G9StagedPull,
+  type G9SubscriptionPending,
   type G9SubscriptionUpdate,
   type G9SyncClientStore,
   type G9SyncRejection,
@@ -67,6 +68,7 @@ import * as query from './query.js';
 import * as revocation from './revocation.js';
 import { retireOutsideModel, type G9SqliteRetirementOptions, type G9SqliteRetirementResult } from './retirement.js';
 import { describeSnapshotFiles, sweepOrphanSnapshotFiles } from './snapshotFiles.js';
+import { FIRST_LIST_SLOT, IN_NO_LIST, isListSlot } from './members.js';
 import {
   allColumnsMask,
   bit,
@@ -558,15 +560,14 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         if (!ephemeral) {
           const used = new Set((await connection.query('SELECT slot FROM g9_subscriptions WHERE ephemeral = 0')).map((r) => asNumber(r[0])));
           slot = -1;
-          for (let s = 0; s < EPHEMERAL_SLOT; s++) {
+          for (let s = 0; s < this.options.maskSlots; s++) {
             if (!used.has(s)) {
               slot = s;
               break;
             }
           }
-          if (slot < 0) {
-            throw new G9SyncException(G9SyncErrorCodes.LocalStoreError, 'At most 63 persistent subscriptions per database; declare per-item subscriptions Ephemeral(ttl) on the server.');
-          }
+          // No bit left: the subscription's rows are kept as a list (ADR-0113), as many subscriptions as the host wants.
+          if (slot < 0) for (slot = FIRST_LIST_SLOT; used.has(slot); ) slot++;
         }
         const now = nowMs();
         await connection.exec(
@@ -585,6 +586,19 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
         return (await readSubscriptions(connection, key))[0] as G9SyncSubscriptionRecord;
       }),
     );
+  }
+
+  /**
+   * What a subscription still has to settle (1.9.0): rows it holds with an unsent edit, an unsent delete, or refused by the server.
+   * Null for a subscription this device does not have. Works for every subscription, whatever its slot - do not read `g9_rows.subs`.
+   */
+  getSubscriptionPending(subscriptionKey: string): Promise<G9SubscriptionPending | null> {
+    return query.getSubscriptionPending(this, subscriptionKey);
+  }
+
+  /** Which of `keys` (rows of `localTable`, in any spelling of the key) the subscription holds; a row waiting to be deleted is still held. */
+  getHeldKeys(subscriptionKey: string, localTable: string, keys: readonly string[]): Promise<string[]> {
+    return query.getHeldKeys(this, subscriptionKey, localTable, keys);
   }
 
   removeSubscription(key: string, policy: G9EMoveOutPolicy): Promise<void> {
@@ -612,9 +626,13 @@ export class G9SqliteSyncStore implements G9SyncClientStore, StoreInternals {
           await connection.exec('INSERT INTO temp.g9_affected (tid, pk) SELECT tid, pk FROM g9_ephemeral_rows WHERE sub_key = $k', { $k: key });
           await connection.exec('DELETE FROM g9_ephemeral_rows WHERE sub_key = $k', { $k: key });
           await connection.exec(
-            'UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.tid = g9_rows.tid AND e.pk = g9_rows.pk)',
+            'UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) AND ' + IN_NO_LIST,
             { $n: bit(EPHEMERAL_SLOT).not() },
           );
+        } else if (isListSlot(record.slot)) {
+          await connection.exec('INSERT INTO temp.g9_affected (tid, pk) SELECT tid, pk FROM g9_members WHERE slot = $s', { $s: record.slot });
+          await connection.exec('DELETE FROM g9_members WHERE slot = $s', { $s: record.slot });
+          await connection.exec('UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) AND ' + IN_NO_LIST, { $n: bit(EPHEMERAL_SLOT).not() });
         } else {
           const b = bit(record.slot);
           await connection.exec('INSERT INTO temp.g9_affected (tid, pk) SELECT tid, pk FROM g9_rows WHERE (subs & $b) <> 0', { $b: b });

@@ -39,7 +39,7 @@ public sealed partial class G9CSignalRSyncTransport
         _options = options;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
 
-        PrepareConnection(options.Url,
+        PrepareConnection(WithQuery(options.Url, options.Query),
             customConfigureBuilder: builder =>
             {
                 if (options.Protocol == G9ESyncHubProtocol.MessagePack) builder.AddG9MessagePackProtocol(G9SyncWireShapes.GeneratedTypeShapeProvider);
@@ -50,6 +50,7 @@ public sealed partial class G9CSignalRSyncTransport
             configureHttpConnection: http =>
             {
                 if (options.AccessTokenProvider is not null) http.AccessTokenProvider = options.AccessTokenProvider;
+                foreach (var (name, value) in options.Headers) http.Headers[name] = value;
                 options.ConfigureHttpConnection?.Invoke(http);
             });
 
@@ -59,6 +60,12 @@ public sealed partial class G9CSignalRSyncTransport
         Connection.Reconnected += OnReconnectedAsync;
         _server = new ServerProxy(this);
     }
+
+    private static string WithQuery(string url, IDictionary<string, string> query) =>
+        query.Count == 0
+            ? url
+            : url + (url.Contains('?', StringComparison.Ordinal) ? "&" : "?") +
+              string.Join("&", query.Select(q => Uri.EscapeDataString(q.Key) + "=" + Uri.EscapeDataString(q.Value)));
 
     /// <summary>The raw typed hub proxy (no error mapping). Prefer the <see cref="IG9SyncTransport" /> members.</summary>
     public override IG9SyncHubMethods Server => _server;

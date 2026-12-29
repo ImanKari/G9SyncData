@@ -122,11 +122,11 @@ function planOf(file: ReturnType<typeof buildFile>, rows: number): G9DtPullPlan 
   };
 }
 
-async function deviceAsync(checkpointBytes = 8 * 4096): Promise<{ dir: string; store: G9SqliteSyncStore; files: string; query: (sql: string) => unknown[][] }> {
+async function deviceAsync(checkpointBytes = 8 * 4096, maskSlots = 63): Promise<{ dir: string; store: G9SqliteSyncStore; files: string; query: (sql: string) => unknown[][] }> {
   const dir = mkdtempSync(join(tmpdir(), 'g9sync-files-'));
   const files = join(dir, 'staged');
   const path = join(dir, 'device.db');
-  const store = new G9SqliteSyncStore({ driver: nodeSqliteDriver(), databasePath: path, snapshotFiles: nodeSnapshotFileSink(files), snapshotFileCheckpointBytes: checkpointBytes });
+  const store = new G9SqliteSyncStore({ driver: nodeSqliteDriver(), databasePath: path, snapshotFiles: nodeSnapshotFileSink(files), snapshotFileCheckpointBytes: checkpointBytes, maskSlots });
   await store.initialize(model);
   await store.saveHello({
     epoch: '0f8fad5b-d9cb-469f-a165-70867728950e',
@@ -274,6 +274,29 @@ describe('snapshot files on the device', () => {
     expect(query('SELECT count(*) FROM Pot')).toEqual([[1000]]);
     expect(query(`SELECT Code, Status FROM Pot WHERE Id = '${guid(5)}'`)).toEqual([['MINE', 42]]);
     expect(query(`SELECT dirty, subs FROM g9_rows WHERE pk = '${guid(5)}'`)).toEqual([[1, 1]]);
+  });
+
+  it('a subscription kept as a list (ADR-0113) holds every row of its file: copied, merged, and after a hand-over', async () => {
+    const { dir, store, query } = await deviceAsync(8 * 4096, 0);
+    const all = Array.from({ length: 1000 }, (_, i) => guid(i));
+    const pull = async (rows: number): Promise<string | undefined> => {
+      const file = buildFile(dir, rows, 4096 * 8);
+      await store.beginStagedPull({ runId: 'r1', plan: planOf(file, rows), createdUtcMs: Date.now(), backfills: [], generation: 'g', plannedFromCursors: { [SUBSCRIPTION]: null }, stageSequence: 1_000_000 });
+      for (const chunk of chunksOf(file, rows)) await store.stageChunk('r1', chunk);
+      return (await store.applyStagedPull('r1', null, null)).diagnostics.fileTables['Pot'];
+    };
+    expect(await pull(1000)).toBe('copy');
+    expect((await store.getHeldKeys(SUBSCRIPTION, 'Pot', all)).length).toBe(1000);
+    const app = nodeSqliteDriver();
+    const session = await app.open({ path: join(dir, 'device.db') });
+    await app.run(session, [{ sql: "UPDATE Pot SET Code = 'MINE' WHERE Id = ?", params: [guid(5)] }]);
+    await app.close(session);
+    expect(await store.markForSnapshot(SUBSCRIPTION, [...store.byServerId.values()].map((t) => t.negotiated!))).toBe(1000);
+    expect(await pull(600)).toBe('merge');
+    expect(await store.getHeldKeys(SUBSCRIPTION, 'Pot', all)).toEqual(all.slice(0, 600));
+    expect(await store.getSubscriptionPending(SUBSCRIPTION)).toEqual({ edited: 1, deleted: 0, refused: 0 });
+    expect(query('SELECT count(*), count(CASE WHEN Code = \'MINE\' THEN 1 END) FROM Pot')).toEqual([[600, 1]]);
+    expect(query('SELECT count(*), sum(unconfirmed) FROM g9_members')).toEqual([[600, 0]]);
   });
 
   it('appends to a table that holds only other rows, and a key-filtered feed read keeps to one site plus every deletion', async () => {

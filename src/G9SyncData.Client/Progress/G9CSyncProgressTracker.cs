@@ -320,6 +320,37 @@ internal sealed class G9CSyncProgressTracker : IDisposable
     }
 
     /// <summary>
+    ///     The phase's row total as it is known now (1.9.0): a plan's counts are estimates, and as each part ends what it carried takes its
+    ///     place. Said with the next report. The bar keeps the place it reached.
+    /// </summary>
+    public void SetRowsTotal(long rowsTotal)
+    {
+        lock (_lock)
+        {
+            if (_terminal || _disposed) return;
+            _rowsTotal = Math.Max(0, rowsTotal);
+            _phaseRowsTotal = _rowsTotal;
+        }
+    }
+
+    /// <summary>The phase's rows are all here: its last sample says as many of as many.</summary>
+    public void FinishRows(long rows, long bytesDone)
+    {
+        G9DtSyncProgress? sample;
+        lock (_lock)
+        {
+            if (_terminal || _disposed) return;
+            _rowsTotal = _phaseRowsTotal = _rowsDone = Math.Max(0, rows);
+            _bytesDone = bytesDone;
+            _realSignal = true;
+            AdvanceLocked(1);
+            sample = SampleLocked(force: true);
+        }
+
+        Emit(sample);
+    }
+
+    /// <summary>
     ///     Keeps <paramref name="share" /> (0..0.5) of the Applying span for moving out after the rows: a run that handed a reconciliation
     ///     over sweeps after its last slice, and without the reserve the bar sat at 99 % through it (1.5.26). Call before entering Applying.
     /// </summary>

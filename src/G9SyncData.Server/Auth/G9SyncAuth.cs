@@ -9,7 +9,12 @@ public sealed class G9CSyncCaller
     public ClaimsPrincipal? User { get; init; }
     public string? ConnectionId { get; init; }
 
-    /// <summary>Transport-specific extras (headers, query values) a custom auth provider may need.</summary>
+    /// <summary>
+    ///     What the connection carried besides the user: the SignalR hub puts the request's headers and query values here (1.9.0), by name
+    ///     without regard to case, a header before a query value of the same name. What the client did not send is absent. Credentials are
+    ///     left out - <c>Authorization</c>, <c>Proxy-Authorization</c>, <c>Cookie</c> and the query's <c>access_token</c>; who calls is
+    ///     <see cref="User" />. The values are the client's own word: a hint for a gate, never proof of anything. Do not log them.
+    /// </summary>
     public IReadOnlyDictionary<string, string> Items { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     public static G9CSyncCaller Anonymous { get; } = new();

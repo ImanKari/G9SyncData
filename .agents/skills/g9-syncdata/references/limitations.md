@@ -18,7 +18,7 @@ Read before promising a feature. Remove an entry only in the change that lifts i
 |---|---|---|
 | Single-column keys: Guid, String, Int32, Int64 | canonical key text, digests, tracking tables (ADR-0006) | surrogate key |
 | ≤ 62 synced physical columns per table | 64-bit change masks | split the table or ignore columns |
-| ≤ 63 persistent subscriptions per device | membership bitmask (ADR-0013) | per-item subscriptions as ephemeral |
+| The first 63 persistent subscriptions of a device are compared by a scan of the table, the later ones from their own list; an older build must not open a database with more than 63 | a bit per row, then lists (ADR-0113) | compare many farms rarely; do not install an older app over it |
 | The SignalR transport does not reconnect between runs; a poke sent while it is closed is lost, and hint groups are joined only by a hello | pokes are hints and the cursor is the authority; a reconnect without a hello would sit in no group | an app that needs freshness treats "hub closed" as a missed hint and runs one sync (the reference app: `SiteUploadScheduler`, 2026-10-12) |
 | PostgreSQL 13+ | `xid8`, `pg_snapshot` | — |
 | A reconciliation compares (key, version), never values: a server whose READ of a column changes (a column now served empty) changes no version, so devices keep the old values | the digest is per version by design (D-07) | `RefetchRowsAsync(table, keys?)` once per device that held rows before such a change (1.5.19); not on a database created after it, unless a snapshot file built before it can still be served |

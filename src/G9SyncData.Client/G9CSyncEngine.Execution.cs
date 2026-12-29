@@ -812,15 +812,22 @@ public sealed partial class G9CSyncEngine
         // After a break every segment is durable at once: a link that breaks often must not cost what came since the last checkpoint.
         var broke = false;
         var carry = true;
+        var expected = new G9CDownloadTotal(plan.Parts);
         while (true)
         {
             var resume = await _store.GetResumePointAsync(runId, ct).ConfigureAwait(false);
             var rows = resume.StagedRows;
             var bytes = resume.StagedBytes;
-            if (resume.Complete) return (rows, bytes);
+            if (resume.Complete)
+            {
+                tracker.FinishRows(rows, bytes);
+                return (rows, bytes);
+            }
+
             if (lastFailedAt is not null && (resume.StagedRows > lastFailedAt.StagedRows || resume.StagedBytes > lastFailedAt.StagedBytes || parts.Bytes > lastHeld)) failures = 0;
-            tracker.Report(rows, bytes);
             var from = resume.Continuation ?? new G9DtPullContinuation();
+            tracker.SetRowsTotal(expected.At(from.PartIndex, rows));
+            tracker.Report(rows, bytes);
             // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
             var fileToCome = plan.Parts.Skip(from.PartIndex).Any(p => p.Kind == G9EPullPartKind.SnapshotFile);
             var held = sizes is not null && carry ? parts.Held(SegmentOf(from.AfterKey)) : null;
@@ -841,6 +848,7 @@ public sealed partial class G9CSyncEngine
                     }
                     : resume.Continuation;
                 var larger = false;
+                var part = from.PartIndex;
                 var asked = Stopwatch.GetTimestamp();
                 await foreach (var chunk in Watch(_transport.PullAsync(plan.Token, continuation, ct), ct).ConfigureAwait(false))
                 {
@@ -870,11 +878,14 @@ public sealed partial class G9CSyncEngine
                         sizes?.Finished();
                         await KeepFileMessageSizeAsync(sizes).ConfigureAwait(false);
                         _fileParts = null;
+                        tracker.FinishRows(rows, bytes);
                         return (rows, bytes);
                     }
 
                     rows += chunk.RowCount;
                     bytes += received;
+                    if (chunk.Continuation is { } reached) part = reached.PartIndex;
+                    tracker.SetRowsTotal(expected.At(part, rows));
                     tracker.Report(rows, bytes, subscriptionKey: chunk.SubscriptionKey);
 
                     // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.

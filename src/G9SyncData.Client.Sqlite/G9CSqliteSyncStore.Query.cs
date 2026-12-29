@@ -312,11 +312,15 @@ public sealed partial class G9CSqliteSyncStore
         if (records.Count == 0) return null;
         var record = records[0];
         // An ephemeral subscription's rows are found FROM its membership list (ADR-0089); $tid is parameter 1 and $sub 2.
-        var statement = new SqliteRowStatement(connection, record.Ephemeral
+        var list = SqliteSql.IsListSlot(record.Slot);
+        var statement = new SqliteRowStatement(connection, list
+            ? "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = $tid AND r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.ListMember
+            : record.Ephemeral
             ? "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = $tid AND r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.EphemeralMember
             : "SELECT r.pk, r.server_ver, r.dirty FROM g9_rows r WHERE r.tid = ?1 AND r.deleted = 0 AND r.dirty <> 2 AND (r.subs & ?2) <> 0");
         statement.BindInt64(1, local.Tid);
-        if (record.Ephemeral) statement.BindText(2, subscriptionKey);
+        if (list) statement.BindInt64(2, record.Slot);
+        else if (record.Ephemeral) statement.BindText(2, subscriptionKey);
         else statement.BindInt64(2, SqliteSql.Bit(record.Slot));
         return statement;
     }
@@ -376,6 +380,11 @@ public sealed partial class G9CSqliteSyncStore
         var records = ReadSubscriptions(connection, null, subscriptionKey);
         if (records.Count == 0) return [];
         var record = records[0];
+        if (SqliteSql.IsListSlot(record.Slot))
+        {
+            return ReadEntries(connection, local, computed, "r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.ListMember, member: true, ("$slot", record.Slot));
+        }
+
         return record.Ephemeral
             ? ReadEntries(connection, local, computed,
                 "r.deleted = 0 AND r.dirty <> 2 AND " + SqliteSql.EphemeralMember,
@@ -451,6 +460,64 @@ public sealed partial class G9CSqliteSyncStore
         table.ComputedColumns.Where(c => local.Model.IndexOf(c) >= 0).ToList();
 
     // ================================================================ queries
+
+    /// <summary>
+    ///     What a subscription still has to settle (1.9.0): rows it holds with an unsent edit, an unsent delete, or refused by the server;
+    ///     null for a subscription this device does not have. For every subscription, whatever its slot - do not read <c>g9_rows.subs</c>.
+    ///     Served by the few rows with a pending change, never by the subscription's rows.
+    /// </summary>
+    public async Task<G9CSubscriptionPending?> GetSubscriptionPendingAsync(string subscriptionKey, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionKey);
+        EnsureInitialized();
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var records = ReadSubscriptions(connection, null, subscriptionKey);
+        if (records.Count == 0) return null;
+        var (held, value) = HeldCondition(records[0]);
+        using var command = Command(connection, null,
+            "SELECT coalesce(sum(r.rejected = 0 AND r.dirty <> 2), 0), coalesce(sum(r.rejected = 0 AND r.dirty = 2), 0), coalesce(sum(r.rejected <> 0), 0) " +
+            "FROM g9_rows AS r INDEXED BY g9_rows_dirty WHERE r.dirty <> 0 AND " + held);
+        command.Parameters.AddWithValue("$held", value);
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? new G9CSubscriptionPending(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2)) : null;
+    }
+
+    /// <summary>
+    ///     Which of <paramref name="keys" /> (rows of <paramref name="localTable" />, in any spelling of the key) the subscription holds, as
+    ///     given and in their order (1.9.0). A row waiting to be deleted is still held.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GetHeldKeysAsync(string subscriptionKey, string localTable, IReadOnlyCollection<string> keys,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionKey);
+        ArgumentNullException.ThrowIfNull(keys);
+        EnsureInitialized();
+        var table = GetLocal(localTable);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var records = ReadSubscriptions(connection, null, subscriptionKey);
+        if (records.Count == 0 || keys.Count == 0) return [];
+        var (held, value) = HeldCondition(records[0]);
+        var canonical = keys.Select(k => (Given: k, Key: G9CSyncKey.TryNormalize(table.Model.KeyType, k, out var c) ? c : k)).ToList();
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var chunk in canonical.Chunk(5000))
+        {
+            using var command = Command(connection, null,
+                "SELECT r.pk FROM g9_rows AS r WHERE r.tid = $t AND r.pk IN (SELECT value FROM json_each($keys)) AND r.deleted = 0 AND " + held);
+            command.Parameters.AddWithValue("$t", table.Tid);
+            command.Parameters.AddWithValue("$keys", JsonSerializer.Serialize(chunk.Select(k => k.Key).ToList(), G9SyncClientJsonContext.Default.ListString));
+            command.Parameters.AddWithValue("$held", value);
+            using var reader = command.ExecuteReader();
+            while (reader.Read()) found.Add(reader.GetString(0));
+        }
+
+        return canonical.Where(k => found.Contains(k.Key)).Select(k => k.Given).ToList();
+    }
+
+    /// <summary>The member condition on alias <c>r</c> for rows met one by one, in any table: the bit, or a lookup in the list.</summary>
+    private static (string Sql, object Value) HeldCondition(G9CSyncSubscriptionRecord record) =>
+        record.Ephemeral ? ("EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $held AND e.tid = r.tid AND e.pk = r.pk)", record.Key)
+        : SqliteSql.IsListSlot(record.Slot) ? ("EXISTS (SELECT 1 FROM g9_members e WHERE e.slot = $held AND e.tid = r.tid AND e.pk = r.pk)", (long)record.Slot)
+        : ("(r.subs & $held) <> 0", SqliteSql.Bit(record.Slot));
 
     public async Task<G9CPendingSummary> GetPendingSummaryAsync(CancellationToken cancellationToken)
     {
@@ -682,8 +749,10 @@ public sealed partial class G9CSqliteSyncStore
         EnsureInitialized();
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = Command(connection, null,
-            "SELECT s.key, r.tid, r.pk FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 " +
-            "WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 ORDER BY r.tid, r.pk, s.slot");
+            "SELECT s.key, r.tid, r.pk, s.slot FROM g9_rows AS r JOIN g9_subscriptions AS s ON ((r.subs >> s.slot) & 1) = 1 " +
+            "WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND s.ephemeral = 0 AND s.slot < 63 " +
+            "UNION ALL SELECT s.key, r.tid, r.pk, s.slot FROM g9_rows AS r JOIN g9_members AS m ON m.tid = r.tid AND m.pk = r.pk JOIN g9_subscriptions AS s ON s.slot = m.slot " +
+            "WHERE r.server_ver = -1 AND r.dirty = 0 AND r.rejected = 0 AND r.subs < 0 AND s.ephemeral = 0 ORDER BY 2, 3, 4");
         using var reader = command.ExecuteReader();
         var rows = new List<(string, string, string)>();
         while (reader.Read())
@@ -752,8 +821,8 @@ public sealed partial class G9CSqliteSyncStore
                 Exec(connection, transaction,
                     "DELETE FROM g9_rejections WHERE tid = $t AND pk = $pk; " +
                     "UPDATE g9_rows SET dirty = 0, dirty_mask = 0, rejected = 0, " + SqliteSql.MarkWaiting + " WHERE tid = $t AND pk = $pk; " +
-                    "UPDATE g9_subscriptions SET state = $needs WHERE ((($subs >> slot) & 1) = 1) " +
-                    "AND NOT EXISTS (SELECT 1 FROM g9_subscriptions AS p WHERE p.ephemeral = 0 AND ((($subs >> p.slot) & 1) = 1))",
+                    SqliteSql.MarkListWaiting("tid = $t AND pk = $pk") + "; " +
+                    $"UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 1 AND $subs < 0 AND NOT {SqliteSql.HeldByPersistent("$subs", "$t", "$pk")}",
                     ("$t", tid), ("$pk", rowKey), ("$subs", subs), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             }
 
@@ -794,13 +863,26 @@ public sealed partial class G9CSqliteSyncStore
                     while (reader.Read()) holders |= reader.GetInt64(0);
                 }
 
+                // The list subscriptions holding them (ADR-0113): not in the mask, whose bit 63 only says that there is a list.
+                if (holders < 0)
+                {
+                    var ofList = "tid = $t" + (chunk is null ? string.Empty : " AND pk IN (SELECT value FROM json_each($keys))") +
+                                 " AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.dirty = 0 AND r.rejected = 0 AND r.deleted = 0)";
+                    Exec(connection, transaction, SqliteSql.MarkListWaiting(ofList), parameters);
+                    Exec(connection, transaction,
+                        "UPDATE g9_subscriptions SET state = $needs WHERE ephemeral = 0 AND slot > 63 AND slot IN (SELECT slot FROM g9_members WHERE " + ofList + ")",
+                        [.. parameters, ("$needs", (int)G9ESubscriptionState.NeedsReconcile)]);
+                }
+
                 marked += Exec(connection, transaction, "UPDATE g9_rows SET " + SqliteSql.MarkWaiting + " WHERE " + where, parameters);
             }
 
             if (holders != 0)
             {
-                Exec(connection, transaction, "UPDATE g9_subscriptions SET state = $needs WHERE ((($subs >> slot) & 1) = 1)",
-                    ("$subs", holders), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
+                Exec(connection, transaction,
+                    "UPDATE g9_subscriptions SET state = $needs WHERE slot < 64 AND ((($subs >> slot) & 1) = 1) " +
+                    "AND (ephemeral = 0 OR EXISTS (SELECT 1 FROM g9_ephemeral_rows AS e WHERE e.sub_key = g9_subscriptions.key AND e.tid = $t))",
+                    ("$subs", holders), ("$t", table.Tid), ("$needs", (int)G9ESubscriptionState.NeedsReconcile));
             }
 
             transaction.Commit();
@@ -982,6 +1064,13 @@ public sealed partial class G9CSqliteSyncStore
             if (Scalar(connection, transaction, "SELECT max(local_seq) FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x", ("$x", threshold)) is not long purgedUpTo)
             {
                 return 0;
+            }
+
+            // An accepted local delete leaves its row in the lists that held it, as it leaves its bits: both go with the metadata (ADR-0113).
+            foreach (var list in new[] { "g9_members", "g9_ephemeral_rows" })
+            {
+                if (Scalar(connection, transaction, $"SELECT 1 FROM {list} LIMIT 1") is null) continue;
+                Exec(connection, transaction, $"DELETE FROM {list} WHERE (tid, pk) IN (SELECT tid, pk FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x)", ("$x", threshold));
             }
 
             var purged = Exec(connection, transaction, "DELETE FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x", ("$x", threshold));

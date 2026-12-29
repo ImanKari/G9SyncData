@@ -358,7 +358,7 @@ public sealed partial class G9CSqliteSyncStore
 
             var forgotten = Convert.ToInt32(Scalar(connection, transaction, "SELECT count(*) FROM g9_forget"), CultureInfo.InvariantCulture);
             Exec(connection, transaction, $"DELETE FROM {table.Quoted} WHERE CAST({table.KeyQuoted} AS TEXT) IN (SELECT pk FROM g9_forget)");
-            Exec(connection, transaction, "DELETE FROM g9_rows WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_forget", ("$t", table.Tid));
+            Exec(connection, transaction, "DELETE FROM g9_members WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_rows WHERE tid = $t AND pk IN (SELECT pk FROM g9_forget); DELETE FROM g9_forget", ("$t", table.Tid));
             Exec(connection, transaction, "UPDATE g9_ctx SET applying = 0 WHERE id = 1");
             transaction.Commit();
             return forgotten;
@@ -418,10 +418,32 @@ public sealed partial class G9CSqliteSyncStore
                 if (lostMask == 0) continue;
             }
 
-            lost.Add(new LostConflict(table, conflict.Key, conflict.Code, dirty, lostMask, subs, version, ReadLocalValues(connection, transaction, table, conflict.Key)));
+            lost.Add(new LostConflict(table, conflict.Key, conflict.Code, dirty, lostMask, subs, ReadLists(connection, transaction, table.Tid, conflict.Key, subs), version, ReadLocalValues(connection, transaction, table, conflict.Key)));
         }
 
         return lost;
+    }
+
+    /// <summary>
+    ///     Which lists hold a row whose bit 63 is set (ADR-0113): a canonical delete clears them, and a kept conflict puts them back with the
+    ///     bit. Null when none does.
+    /// </summary>
+    private static (List<string> Slots, List<string> Ephemeral)? ReadLists(SqliteConnection connection, SqliteTransaction transaction, long tid, string key, long subs)
+    {
+        if (subs >= 0) return null;
+        return (Read("SELECT CAST(slot AS TEXT) FROM g9_members WHERE tid = $t AND pk = $pk ORDER BY slot"),
+            Read("SELECT sub_key FROM g9_ephemeral_rows WHERE tid = $t AND pk = $pk ORDER BY sub_key"));
+
+        List<string> Read(string sql)
+        {
+            var values = new List<string>();
+            using var command = Command(connection, transaction, sql);
+            command.Parameters.AddWithValue("$t", tid);
+            command.Parameters.AddWithValue("$pk", key);
+            using var reader = command.ExecuteReader();
+            while (reader.Read()) values.Add(reader.GetString(0));
+            return values;
+        }
     }
 
     /// <summary>
@@ -572,6 +594,23 @@ public sealed partial class G9CSqliteSyncStore
 
             context.Clock++;
             var mask = item.Dirty == 2 ? 0L : lostMask;
+            if (item.Lists is { } lists)
+            {
+                // With the mask below: only for a row the canonical answer left held by nobody.
+                const string unheld = "NOT EXISTS (SELECT 1 FROM g9_rows WHERE tid = $t AND pk = $pk AND subs <> 0)";
+                foreach (var slot in lists.Slots)
+                {
+                    Exec(connection, transaction, "INSERT OR IGNORE INTO g9_members (slot, tid, pk) SELECT CAST($s AS INTEGER), $t, $pk WHERE " + unheld,
+                        ("$s", slot), ("$t", table.Tid), ("$pk", item.Key));
+                }
+
+                foreach (var subscription in lists.Ephemeral)
+                {
+                    Exec(connection, transaction, "INSERT OR IGNORE INTO g9_ephemeral_rows (sub_key, tid, pk) SELECT $k, $t, $pk WHERE " + unheld,
+                        ("$k", subscription), ("$t", table.Tid), ("$pk", item.Key));
+                }
+            }
+
             var kept = Exec(connection, transaction,
                 "UPDATE g9_rows SET dirty = $d, dirty_mask = $m, rejected = 1, deleted = 0, subs = CASE WHEN subs = 0 THEN $subs ELSE subs END, local_seq = $s " +
                 "WHERE tid = $t AND pk = $pk",
@@ -677,7 +716,8 @@ public sealed partial class G9CSqliteSyncStore
     private static string JsonString(string value) => "\"" + System.Text.Json.JsonEncodedText.Encode(value).Value + "\"";
 
     /// <summary>A conflict the device lost, with its row as it was sent.</summary>
-    private sealed record LostConflict(LocalTable Table, string Key, string Code, long Dirty, long LostMask, long Subs, long Version, Dictionary<string, object?> Values);
+    private sealed record LostConflict(LocalTable Table, string Key, string Code, long Dirty, long LostMask, long Subs,
+        (List<string> Slots, List<string> Ephemeral)? Lists, long Version, Dictionary<string, object?> Values);
 
     /// <summary>The pushed columns the server merges (ADR-0082), String columns only: index in the push columns and local model index.</summary>
     private static List<(int J, int Local)> MergeIndexes(G9DtNegotiatedTable negotiated, List<(string Name, G9ESyncColumnType Type, int Local)> columns)

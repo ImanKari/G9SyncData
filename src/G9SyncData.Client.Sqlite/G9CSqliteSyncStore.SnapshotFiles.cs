@@ -427,6 +427,20 @@ public sealed partial class G9CSqliteSyncStore
                 rows = MergeSnapshotTable(context, table, source, pairs, shared, bit, isProtected);
             }
 
+            if (SqliteSql.IsListSlot(slot))
+            {
+                Exec(context.Connection, context.Transaction,
+                    $"INSERT INTO g9_members (slot, tid, pk) SELECT $s, $t, v.pk FROM {pairs} AS v WHERE EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = $t AND r.pk = v.pk AND r.deleted = 0) " +
+                    "ON CONFLICT(slot, tid, pk) DO UPDATE SET unconfirmed = 0 WHERE unconfirmed <> 0", ("$s", slot), ("$t", table.Tid));
+            }
+
+            if (context.ListsWait)
+            {
+                Exec(context.Connection, context.Transaction,
+                    "UPDATE g9_members SET waiting = 0 WHERE waiting = 1 AND tid = $t " +
+                    "AND NOT EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.server_ver = -1)", ("$t", table.Tid));
+            }
+
             if (context.HasRevoked && slot >= 0)
             {
                 Exec(context.Connection, context.Transaction,

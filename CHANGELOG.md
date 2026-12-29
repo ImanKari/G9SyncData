@@ -2,6 +2,20 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.9.0
+
+- **Any number of persistent subscriptions on a device** (ADR-0113; both clients). The limit was 63. The first 63 stay as they are, bit for
+  bit and as fast; the rows of every further one are kept as a list of its own. An existing database goes on in place: one empty table is
+  added, nothing is rewritten or downloaded again. The server and the wire do not change. ⛔ An older build must not open a database that
+  has more than 63: it would read all the later ones as one.
+- New on the store, for every subscription: `GetSubscriptionPendingAsync` / `getSubscriptionPending` (rows edited, deleted, refused) and
+  `GetHeldKeysAsync` / `getHeldKeys` (which of these keys it holds). A host that read `g9_rows.subs` itself uses these.
+- **A connect gate reads the connection's headers and query values** in `G9CSyncCaller.Items` (ADR-0114), credentials left out. Clients name
+  their own with `Headers` / `Query` (`headers` / `query`), sent with every reconnect too.
+- **The total of a download ends at the real number** (ADR-0115): as each part ends, what it carried takes the place of the plan's estimate,
+  and the phase's last sample has as many rows done as in total.
+- Fixed: the purge of old deletions left rows of ephemeral subscriptions in their list.
+
 ## 1.8.1
 
 - **npm: `@microsoft/signalr` and `@microsoft/signalr-protocol-msgpack` 11 are allowed** beside 10 (peers `^10.0.0 || ^11.0.0`). Nothing else

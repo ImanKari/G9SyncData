@@ -432,11 +432,13 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                     while (reader.Read()) used.Add(reader.GetInt64(0));
                 }
 
-                slot = Enumerable.Range(0, SqliteSql.EphemeralSlot).FirstOrDefault(s => !used.Contains(s), -1);
+                slot = Enumerable.Range(0, _options.MaskSlots).FirstOrDefault(s => !used.Contains(s), -1);
+
+                // No bit left: the subscription's rows are kept as a list (ADR-0113), as many subscriptions as the host wants.
                 if (slot < 0)
                 {
-                    throw new G9CSyncException(G9SyncErrorCodes.LocalStoreError,
-                        "At most 63 persistent subscriptions per database; declare per-item subscriptions Ephemeral(ttl) on the server.");
+                    slot = SqliteSql.FirstListSlot;
+                    while (used.Contains(slot)) slot++;
                 }
             }
 
@@ -489,9 +491,16 @@ public sealed partial class G9CSqliteSyncStore : IG9SyncClientStore
                 Exec(connection, transaction, "INSERT INTO temp.g9_affected (tid, pk) SELECT tid, pk FROM g9_ephemeral_rows WHERE sub_key = $k", ("$k", key));
                 Exec(connection, transaction, "DELETE FROM g9_ephemeral_rows WHERE sub_key = $k", ("$k", key));
                 Exec(connection, transaction,
-                    "UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) " +
-                    "AND NOT EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.tid = g9_rows.tid AND e.pk = g9_rows.pk)",
+                    "UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) AND " + SqliteSql.InNoList,
                     ("$n", ~SqliteSql.Bit(SqliteSql.EphemeralSlot)));
+            }
+            else if (SqliteSql.IsListSlot(record.Slot))
+            {
+                Exec(connection, transaction, "INSERT INTO temp.g9_affected (tid, pk) SELECT tid, pk FROM g9_members WHERE slot = $s", ("$s", record.Slot));
+                Exec(connection, transaction, "DELETE FROM g9_members WHERE slot = $s", ("$s", record.Slot));
+                Exec(connection, transaction,
+                    "UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_affected) AND " + SqliteSql.InNoList,
+                    ("$n", ~SqliteSql.Bit(record.Slot)));
             }
             else
             {

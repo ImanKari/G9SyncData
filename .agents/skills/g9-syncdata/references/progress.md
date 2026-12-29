@@ -24,7 +24,9 @@ Phases in order: `Queued, Connecting, Pushing, Reconciling, Planning, Downloadin
 2. Entering a phase allocates it a span of the **remaining** bar proportional to its expected share of the remaining
    work. The bar already covered is frozen — monotonic by construction, even when expectations change mid-run (the pull
    plan reveals exact row counts after `Planning`).
-3. Inside a phase, real counts drive the fraction (rows pushed, bytes downloaded, rows applied). In `Reconciling`,
+3. A plan's row counts are upper bounds (they include rows a When filter leaves out). While downloading, each part that ends puts what it
+   carried in the place of its estimate (`G9CDownloadTotal`, ADR-0115), so `RowsTotal` moves and the last sample has `RowsDone = RowsTotal`.
+   Inside a phase, real counts drive the fraction (rows pushed, bytes downloaded, rows applied). In `Reconciling`,
    `ReportReconcile(step, done, total, fraction, table, subscription)`: `Digesting` tables digested / tables, `Listing` keys listed
    (no total), `Fetching` / `Applying` rows of `Table` / rows to fetch, `HandedOver` estimated differing / rows (the pull follows).
    `Applying` moves inside a group's one transaction (every 1,000 rows, 1.5.33). The fraction is (subscription index + its share) /

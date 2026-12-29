@@ -12,6 +12,7 @@ import type {
   G9PendingTable,
   G9ResumePoint,
   G9StagedPull,
+  G9SubscriptionPending,
   G9SyncRejection,
   G9ReconcileRecord,
   G9SyncRunReport,
@@ -22,6 +23,7 @@ import { readContinuation, readPullPlan } from '../protocol/wire.js';
 import { asLong, asNumber, asOptionalString, asString, statementsOf, type G9SqliteConnection } from './connection.js';
 import type { G9SqlValue } from './driver.js';
 import { findByServerName, getLocal, persistedJson, readSubscriptions, type LocalTable, type StoreInternals } from './internals.js';
+import { isListSlot } from './members.js';
 import { allColumnsMask, bit, keyExpression, literal, NOW_MS, quote } from './sql.js';
 import { deleteFiles, forgetPendingSegments, persistedPlan, stageFileSegment, takeStagedFiles } from './snapshotFiles.js';
 import { formatTicks, ticksOf, ticksToUnixMs } from './values.js';
@@ -219,12 +221,58 @@ function computedColumns(local: LocalTable, table: G9DtNegotiatedTable): string[
  */
 export const EPHEMERAL_MEMBER_SQL = 'r.pk IN (SELECT e.pk FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = $mt)';
 
-function memberCondition(
+/** The same for a persistent subscription kept as a list (ADR-0113): its own rows, never a scan of the table. */
+const LIST_MEMBER_SQL = 'r.pk IN (SELECT e.pk FROM g9_members e WHERE e.slot = $slot AND e.tid = $mt)';
+
+export function memberCondition(
   record: { ephemeral: boolean; slot: number },
   subscriptionKey: string,
   tid: number,
 ): { sql: string; params: { [name: string]: G9SqlValue | G9Long } } {
+  if (isListSlot(record.slot)) return { sql: LIST_MEMBER_SQL, params: { $slot: record.slot, $mt: tid } };
   return record.ephemeral ? { sql: EPHEMERAL_MEMBER_SQL, params: { $sub: subscriptionKey, $mt: tid } } : { sql: '(r.subs & $bit) <> 0', params: { $bit: bit(record.slot) } };
+}
+
+/** The member condition on alias `r` for rows met one by one, in any table: the bit, or a lookup in the list. */
+function heldCondition(record: { ephemeral: boolean; slot: number }, subscriptionKey: string): { sql: string; params: { [name: string]: G9SqlValue | G9Long } } {
+  if (record.ephemeral) return { sql: 'EXISTS (SELECT 1 FROM g9_ephemeral_rows e WHERE e.sub_key = $sub AND e.tid = r.tid AND e.pk = r.pk)', params: { $sub: subscriptionKey } };
+  if (isListSlot(record.slot)) return { sql: 'EXISTS (SELECT 1 FROM g9_members e WHERE e.slot = $slot AND e.tid = r.tid AND e.pk = r.pk)', params: { $slot: record.slot } };
+  return { sql: '(r.subs & $bit) <> 0', params: { $bit: bit(record.slot) } };
+}
+
+/** `GetSubscriptionPendingAsync`: read from the few rows with a pending change (`g9_rows_dirty`), never from the subscription's rows. */
+export async function getSubscriptionPending(store: StoreInternals, subscriptionKey: string): Promise<G9SubscriptionPending | null> {
+  store.ensureInitialized();
+  const connection = store.reader();
+  const record = (await readSubscriptions(connection, subscriptionKey))[0];
+  if (!record) return null;
+  const held = heldCondition(record, subscriptionKey);
+  const row = (await connection.query(
+    'SELECT coalesce(sum(r.rejected = 0 AND r.dirty <> 2), 0), coalesce(sum(r.rejected = 0 AND r.dirty = 2), 0), coalesce(sum(r.rejected <> 0), 0) ' +
+      `FROM g9_rows AS r INDEXED BY g9_rows_dirty WHERE r.dirty <> 0 AND ${held.sql}`,
+    held.params,
+  ))[0] as readonly G9SqlValue[];
+  return { edited: asNumber(row[0]), deleted: asNumber(row[1]), refused: asNumber(row[2]) };
+}
+
+/** `GetHeldKeysAsync`: the keys as given, in their order. */
+export async function getHeldKeys(store: StoreInternals, subscriptionKey: string, localTable: string, keys: readonly string[]): Promise<string[]> {
+  store.ensureInitialized();
+  const table = getLocal(store, localTable);
+  const connection = store.reader();
+  const record = (await readSubscriptions(connection, subscriptionKey))[0];
+  if (!record || keys.length === 0) return [];
+  const held = heldCondition(record, subscriptionKey);
+  const canonical = keys.map((k) => G9SyncKey.tryNormalize(table.model.keyType, k) ?? k);
+  const found = new Set<string>();
+  for (let i = 0; i < canonical.length; i += 5000) {
+    const rows = await connection.query(
+      `SELECT r.pk FROM g9_rows AS r WHERE r.tid = $t AND r.pk IN (SELECT value FROM json_each($keys)) AND r.deleted = 0 AND ${held.sql}`,
+      { $t: table.tid, $keys: JSON.stringify(canonical.slice(i, i + 5000)), ...held.params },
+    );
+    for (const r of rows) found.add(asString(r[0]));
+  }
+  return keys.filter((_, i) => found.has(canonical[i] as string));
 }
 
 /** Rows a fill writes per statement (the JSON of 2,000 keys and hashes is ~150 KB). */
@@ -462,16 +510,8 @@ export async function readLocalEntries(
 async function readMemberEntries(connection: G9SqliteConnection, local: LocalTable, subscriptionKey: string, computed: string[]): Promise<G9LocalRowEntry[]> {
   const record = (await readSubscriptions(connection, subscriptionKey))[0];
   if (!record) return [];
-  return record.ephemeral
-    ? readEntries(
-        connection,
-        local,
-        computed,
-        'r.deleted = 0 AND r.dirty <> 2 AND ' + EPHEMERAL_MEMBER_SQL,
-        true,
-        { $sub: subscriptionKey, $mt: local.tid },
-      )
-    : readEntries(connection, local, computed, 'r.deleted = 0 AND r.dirty <> 2 AND (r.subs & $bit) <> 0', true, { $bit: bit(record.slot) });
+  const member = memberCondition(record, subscriptionKey, local.tid);
+  return readEntries(connection, local, computed, 'r.deleted = 0 AND r.dirty <> 2 AND ' + member.sql, true, member.params);
 }
 
 async function readEntries(
@@ -832,6 +872,11 @@ export async function purgeDeletedFeed(store: StoreInternals, keep: number): Pro
       // The floor moves in the same transaction as the purge (ADR-0059).
       const purgedUpTo = await connection.scalar('SELECT max(local_seq) FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x', { $x: threshold });
       if (purgedUpTo === null) return 0;
+      // An accepted local delete leaves its row in the lists that held it, as it leaves its bits: both go with the metadata (ADR-0113).
+      for (const list of ['g9_members', 'g9_ephemeral_rows']) {
+        if ((await connection.scalar(`SELECT 1 FROM ${list} LIMIT 1`)) === null) continue;
+        await connection.exec(`DELETE FROM ${list} WHERE (tid, pk) IN (SELECT tid, pk FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x)`, { $x: threshold });
+      }
       const purged = await connection.exec('DELETE FROM g9_rows WHERE deleted = 1 AND dirty = 0 AND local_seq < $x', { $x: threshold });
       await connection.exec(
         "INSERT INTO g9_meta (key, value) VALUES ('feed_floor_seq', $f) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",

@@ -37,6 +37,14 @@ public sealed partial class G9CSqliteSyncStore
             {
                 var local = FindByServerName(table.Name);
                 if (local is null) continue;
+                if (SqliteSql.IsListSlot(record.Slot))
+                {
+                    marked += Exec(connection, transaction,
+                        "UPDATE g9_members SET unconfirmed = 1 WHERE slot = $s AND tid = $t AND EXISTS (SELECT 1 FROM g9_rows AS r WHERE r.tid = g9_members.tid AND r.pk = g9_members.pk AND r.deleted = 0)",
+                        ("$s", record.Slot), ("$t", local.Tid));
+                    continue;
+                }
+
                 marked += Exec(connection, transaction, "UPDATE g9_rows SET unconfirmed = unconfirmed | $b WHERE tid = $t AND (subs & $b) <> 0 AND deleted = 0",
                     ("$b", bit), ("$t", local.Tid));
             }
@@ -67,12 +75,14 @@ public sealed partial class G9CSqliteSyncStore
         if (!context.Subscriptions.TryGetValue(subscriptionKey, out var subscription) || subscription.Ephemeral) return;
         var started = Stopwatch.StartNew();
         var bit = SqliteSql.Bit(subscription.Slot);
+        var list = SqliteSql.IsListSlot(subscription.Slot);
         var policy = context.Policies.GetValueOrDefault(subscriptionKey, G9EMoveOutPolicy.Delete);
         var rows = new List<(long Tid, string Key)>();
-        using (var command = Command(context.Connection, context.Transaction,
-                   "SELECT tid, pk FROM g9_rows WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0 ORDER BY tid, pk"))
+        using (var command = Command(context.Connection, context.Transaction, list
+                   ? "SELECT tid, pk FROM g9_members WHERE slot = $b AND unconfirmed <> 0 ORDER BY tid, pk"
+                   : "SELECT tid, pk FROM g9_rows WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0 ORDER BY tid, pk"))
         {
-            command.Parameters.AddWithValue("$b", bit);
+            command.Parameters.AddWithValue("$b", list ? subscription.Slot : bit);
             using var reader = command.ExecuteReader();
             while (reader.Read()) rows.Add((reader.GetInt64(0), reader.GetString(1)));
         }
@@ -80,10 +90,23 @@ public sealed partial class G9CSqliteSyncStore
         if (rows.Count > 0)
         {
             context.ReportStep(G9EApplyStep.MovingOut, 0, rows.Count, null);
-            Exec(context.Connection, context.Transaction,
-                "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0", ("$b", bit));
-            Exec(context.Connection, context.Transaction,
-                "UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0", ("$n", ~bit), ("$b", bit));
+            if (list)
+            {
+                Exec(context.Connection, context.Transaction,
+                    "DROP TABLE IF EXISTS temp.g9_swept; CREATE TEMP TABLE g9_swept (tid INTEGER NOT NULL, pk TEXT NOT NULL, PRIMARY KEY (tid, pk)) WITHOUT ROWID; " +
+                    "INSERT INTO temp.g9_swept (tid, pk) SELECT tid, pk FROM g9_members WHERE slot = $s AND unconfirmed <> 0; " +
+                    "DELETE FROM g9_members WHERE slot = $s AND unconfirmed <> 0; " +
+                    "UPDATE g9_rows SET subs = subs & $n WHERE (tid, pk) IN (SELECT tid, pk FROM temp.g9_swept) AND " + SqliteSql.InNoList + "; " +
+                    "DROP TABLE temp.g9_swept", ("$s", subscription.Slot), ("$n", ~bit));
+            }
+            else
+            {
+                Exec(context.Connection, context.Transaction,
+                    "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) = 0", ("$b", bit));
+                Exec(context.Connection, context.Transaction,
+                    "UPDATE g9_rows SET subs = subs & $n WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0 AND (subs & $b) <> 0", ("$n", ~bit), ("$b", bit));
+            }
+
             context.Report.MoveOuts += rows.Count;
             var byTid = _byLocal.Values.ToDictionary(t => t.Tid);
             long done = 0;
@@ -104,8 +127,12 @@ public sealed partial class G9CSqliteSyncStore
             }
         }
 
-        Exec(context.Connection, context.Transaction, "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0",
-            ("$b", bit));
+        if (!list)
+        {
+            Exec(context.Connection, context.Transaction, "UPDATE g9_rows SET unconfirmed = unconfirmed & ~$b WHERE unconfirmed <> 0 AND (unconfirmed & $b) <> 0",
+                ("$b", bit));
+        }
+
         if (rows.Count > 0) LogSwept(_logger, subscriptionKey, rows.Count, (long)started.Elapsed.TotalMilliseconds);
     }
 

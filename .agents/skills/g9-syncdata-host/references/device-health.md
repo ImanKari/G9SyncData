@@ -46,6 +46,8 @@ An older build may have queued parents before the rows that scope them (all new 
 
 ## Rows nobody claims and values that changed meaning
 
+- Does a subscription still hold something unsent or refused, or this very row? `GetSubscriptionPendingAsync` / `getSubscriptionPending`,
+  `GetHeldKeysAsync` / `getHeldKeys` (1.9.0). ⛔ Never `g9_rows.subs >> slot`: past slot 62 the answer is wrong.
 - After adopting existing tables, rows no subscription claims keep `subs = 0` forever: `ReleaseUnclaimedRowsAsync` disposes
   them through the revocation policy (pending rows only when the app names the keys).
 - When the server starts serving a column differently (blanked personal data) no version changes: `RefetchRowsAsync`

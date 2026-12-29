@@ -120,6 +120,11 @@ public sealed class G9CSqliteSyncStoreOptions
     public int ApplySliceRows { get; set; }
 
     /// <summary>
+    ///     For tests: how many persistent subscriptions get a bit of <c>g9_rows.subs</c> before the next ones are kept as lists (ADR-0113).
+    /// </summary>
+    internal int MaskSlots { get; set; } = 63;
+
+    /// <summary>
     ///     The largest slice a sliced apply grows to: each slice is twice the one before, from <see cref="ApplySliceRows" /> up to
     ///     this. 0 keeps every slice at <see cref="ApplySliceRows" />. Default 32,000 (ADR-0058).
     /// </summary>

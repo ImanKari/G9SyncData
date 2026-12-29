@@ -95,6 +95,11 @@ export interface G9SqliteSyncStoreOptions {
    * row by row, with about a hundredth of the statements over the driver. 0 = always row by row. Default 32.
    */
   setBasedApplyRows?: number;
+  /**
+   * @internal For tests: how many persistent subscriptions get a bit of `g9_rows.subs` before the next ones are kept as lists (ADR-0113).
+   * 63 by default; a host has no reason to set it.
+   */
+  maskSlots?: number;
   synchronousNormalForDownloads?: boolean;
   /** journal_size_limit of the store's connections; negative = no limit. */
   walSizeLimitBytes?: number;
@@ -156,6 +161,7 @@ export function resolveStoreOptions(options: G9SqliteSyncStoreOptions): G9Resolv
     applySliceRowsMax: options.applySliceRowsMax ?? 32000,
     maintenanceAfterRows: options.maintenanceAfterRows ?? 10000,
     setBasedApplyRows: options.setBasedApplyRows ?? 32,
+    maskSlots: Math.min(63, Math.max(0, options.maskSlots ?? 63)),
     synchronousNormalForDownloads: options.synchronousNormalForDownloads ?? true,
     walSizeLimitBytes: options.walSizeLimitBytes ?? 64 * 1024 * 1024,
     statementsPerBatch: options.statementsPerBatch ?? 1500,

@@ -24,11 +24,14 @@ export interface G9LynxSyncTransportOptions extends Omit<G9SignalRSyncTransportO
 export function createLynxSyncTransport(options: G9LynxSyncTransportOptions): G9SignalRSyncTransport {
   // The transport wraps the reconnect policy (a refused token ends the retries): a policy of the host goes in before, not over it.
   const reconnectPolicy = options.lynx?.reconnectPolicy ?? options.client?.reconnectPolicy;
+  // One set of headers from the three places a host can name them; every socket the native module opens sends it, a reconnect's too.
+  const headers = { ...(options.headers ?? {}), ...(options.client?.headers ?? {}), ...(options.lynx?.headers ?? {}) };
+  const named = Object.keys(headers).length > 0;
   return new G9SignalRSyncTransport({
     ...options,
     client: { ...(options.client ?? {}), ...(reconnectPolicy === undefined ? {} : { reconnectPolicy }) },
     createClient: (clientOptions) =>
-      new G9Client(lynxClientOptions({ ...clientOptions, ...(options.client ?? {}), ...(options.lynx ?? {}), reconnectPolicy: clientOptions.reconnectPolicy })),
+      new G9Client(lynxClientOptions({ ...clientOptions, ...(options.client ?? {}), ...(options.lynx ?? {}), reconnectPolicy: clientOptions.reconnectPolicy, ...(named ? { headers } : {}) })),
   });
 }
 

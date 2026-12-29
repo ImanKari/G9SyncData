@@ -50,6 +50,11 @@ var report = await sqliteStore.RetireOutsideModelAsync(new() { Apply = true }); 
 - Events: server 22040 retired, 22041 kept, 22042 dry run; device 20125 retired, 20126 kept, 20127 subscription removed,
   20128 dry run.
 
+## Going back to an older app build
+
+A device that has taken a 64th persistent subscription (1.9.0) must not open its database with an older build: that reads every later
+subscription as one, and removing one would delete rows of the others. Remove them first, or start with a new database.
+
 ## Testing a library change before it is released
 
 Consumers keep a source-mode switch (an MSBuild property that swaps the package references for project references to a

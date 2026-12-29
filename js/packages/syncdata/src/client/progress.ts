@@ -359,6 +359,27 @@ export class G9SyncProgressTracker {
   }
 
   /**
+   * The phase's row total as it is known now (1.9.0): a plan's counts are estimates, and as each part ends what it carried takes its
+   * place. Said with the next report. The bar keeps the place it reached.
+   */
+  setRowsTotal(rowsTotal: number): void {
+    if (this._terminal || this._disposed) return;
+    this._rowsTotal = Math.max(0, rowsTotal);
+    this._phaseRowsTotal = this._rowsTotal;
+  }
+
+  /** The phase's rows are all here: its last sample says as many of as many. */
+  finishRows(rows: number, bytesDone: number): void {
+    if (this._terminal || this._disposed) return;
+    this.setRowsTotal(rows);
+    this._rowsDone = this._rowsTotal;
+    this._bytesDone = bytesDone;
+    this._realSignal = true;
+    this._advance(1);
+    this._emit(this._sample(true));
+  }
+
+  /**
    * Keeps `share` (0..0.5) of the Applying span for moving out after the rows: a run that handed a reconciliation over sweeps
    * after its last slice, and without the reserve the bar sat at 99 % through it (1.5.26). Call before entering Applying.
    */

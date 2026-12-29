@@ -1,5 +1,6 @@
 // Twin of G9SyncData.Client/G9CSyncEngine.cs, .Execution.cs and .Reconcile.cs: one engine per local database, with a
 // prioritised run queue (status queries never wait for a running sync) and background runs that yield to user runs.
+import { DownloadTotal } from './downloadTotal.js';
 import { FileMessageSize, FileSegmentParts } from './fileMessages.js';
 import { G9SyncDigest } from '../abstractions/digest.js';
 import { G9EMoveOutPolicy, G9ESyncDirection } from '../abstractions/enums.js';
@@ -1438,14 +1439,19 @@ export class G9SyncEngine {
     // After a break every segment is durable at once: a link that breaks often must not cost what came since the last checkpoint.
     let broke = false;
     let carry = true;
+    const expected = new DownloadTotal(plan.parts);
     for (;;) {
       const resume = await this._store.getResumePoint(runId, ct);
       let rows = resume.stagedRows;
       let bytes = resume.stagedBytes;
-      if (resume.complete) return { rows, bytes };
+      if (resume.complete) {
+        tracker.finishRows(rows, bytes);
+        return { rows, bytes };
+      }
       if (lastFailedAt !== null && (resume.stagedRows > lastFailedAt.stagedRows || resume.stagedBytes > lastFailedAt.stagedBytes || parts.bytes > lastFailedAt.heldBytes)) failures = 0;
-      tracker.report(rows, bytes);
       const from = resume.continuation ?? { partIndex: 0, afterKey: null, nextSequence: 0 };
+      tracker.setRowsTotal(expected.at(from.partIndex, rows));
+      tracker.report(rows, bytes);
       // The message that never came may be a file's first, right after the rows of a small part: what counts is that a file is still to come.
       const fileFrom = (part: number): boolean => plan.parts.some((p, i) => i >= part && p.kind === G9EPullPartKind.SnapshotFile);
       let fileToCome = fileFrom(from.partIndex);
@@ -1459,6 +1465,7 @@ export class G9SyncEngine {
         await this._ensureConnected(ct);
         const continuation = sizes !== null && (sizes.bytes > 0 || held !== null) ? { ...from, fileMessageBytes: sizes.bytes, ...(held === null ? {} : { fileHeld: held }) } : resume.continuation;
         let larger = false;
+        let part = from.partIndex;
         let asked = Date.now();
         for await (const chunk of this._watch(this._transport.pull(plan.token, continuation, ct))) {
           if (chunk.continuation) fileToCome = fileFrom(chunk.continuation.partIndex);
@@ -1480,10 +1487,13 @@ export class G9SyncEngine {
             sizes?.finished();
             await this._keepFileMessageSize(sizes);
             this._fileParts = null;
+            tracker.finishRows(rows, bytes);
             return { rows, bytes };
           }
           rows += chunk.rowCount;
           bytes += chunk.payload ? chunk.payload.length : 0;
+          if (chunk.continuation) part = chunk.continuation.partIndex;
+          tracker.setRowsTotal(expected.at(part, rows));
           tracker.report(rows, bytes, null, chunk.subscriptionKey ?? null);
           // The link carries more than was asked: the segment is on disk, so the rest of the file is asked for again in larger messages.
           const better = whole !== null && inParts && chunk.continuation?.afterKey ? (sizes?.better ?? null) : null;

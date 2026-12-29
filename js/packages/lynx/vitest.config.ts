@@ -6,7 +6,10 @@ const syncdata = (path: string) => fileURLToPath(new URL(`../syncdata/src/${path
 // Tests run against @g9tm/syncdata's SOURCES (no build step between the two packages).
 export default defineConfig({
   resolve: {
-    alias: [{ find: /^@g9tm\/syncdata$/, replacement: syncdata('index.ts') }],
+    alias: [
+      { find: /^@g9tm\/syncdata$/, replacement: syncdata('index.ts') },
+      { find: /^@g9tm\/syncdata\/signalr$/, replacement: syncdata('signalr/index.ts') },
+    ],
   },
   test: {
     include: ['test/**/*.test.ts'],

@@ -57,6 +57,11 @@ policy attributes call `AddSignalRSuperNetCoreCore()` as usual.
 
 Listener: `OnChangesAvailable(G9DtChangesAvailable)`.
 
+### What a gate sees of the connection (ADR-0114)
+
+`G9CSyncCaller.Items`: the headers and query values of the request that opened the connection, without credentials; what was not sent is
+absent. The client's own word: a hint, never proof. Never log the values.
+
 ### Authentication
 
 The hub trusts the endpoint. For bearer tokens over WebSockets, read `access_token` from the query for the hub path:

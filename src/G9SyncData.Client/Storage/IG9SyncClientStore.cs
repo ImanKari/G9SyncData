@@ -552,6 +552,12 @@ public sealed class G9CApplyReport
 /// <summary>A local row as seen by reconciliation.</summary>
 public sealed record G9CLocalRowEntry(string Key, int Bucket, long Version, long Hash, bool Member, bool Dirty);
 
+/// <summary>Rows of ONE subscription that wait on this device (1.9.0). A row is counted once.</summary>
+/// <param name="Edited">Inserted or edited here, not yet accepted by the server.</param>
+/// <param name="Deleted">Deleted here, not yet accepted by the server.</param>
+/// <param name="Refused">Refused by the server (the refusals <c>GetRejectionsAsync</c> lists), whatever the change was.</param>
+public sealed record G9CSubscriptionPending(int Edited, int Deleted, int Refused);
+
 public sealed record G9CPendingTable(string LocalTable, int Upserts, int Deletes, int Rejected);
 
 public sealed class G9CPendingSummary

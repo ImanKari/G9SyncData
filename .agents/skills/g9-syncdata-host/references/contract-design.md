@@ -52,8 +52,9 @@ real fleet parked uploads or silent drift once. The library side of each mechani
   scope query tells no device to look again: surface it as a server parameter (a permission stamp is enough).
   ⛔ An empty permission list from a cache miss IS a revocation: rebuild, retry, and answer `G9S-SRV-BUSY` (retryable)
   rather than an empty list.
-- Per-item, on-demand subscriptions (one per document opened) are **ephemeral** with a TTL: persistent subscriptions are
-  limited to 63 per device.
+- Per-item, on-demand subscriptions (one per document opened) are **ephemeral** with a TTL. A device may hold any number of persistent
+  ones (more than 63 since 1.9.0), but each costs: a change in a table makes the server look for keys once per subscription holding it,
+  whichever farm changed, and every one is compared alone. Sync what the user has open often, all of them rarely.
 - Uploads to a table need a HELD subscription that authorises it: keep the subscription that authorises a kind of upload
   held for as long as such uploads can be pending (an always-held list for app-wide records; a detail subscription held
   for days after its document was last opened).
