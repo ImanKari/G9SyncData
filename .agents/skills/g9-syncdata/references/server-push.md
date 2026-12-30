@@ -10,7 +10,8 @@
 One `READ COMMITTED` transaction per push:
 
 1. Upsert the client row and lock it `FOR UPDATE`; `BatchId <= last_push_batch` → roll back and replay the stored result.
-2. `set_config('g9sync.origin', clientId, true)` so capture records the origin.
+2. `set_config('g9sync.origin', clientId, true)` so capture records the origin; the same statement turns the JIT compiler off for this
+   transaction (ADR-0116).
 3. Staging, for EVERY table before anything is written: binary `COPY` into temp staging tables — one for the table's
    deletes, one for its upserts (`g9_seq, g9_op, g9_key, g9_base_ver, g9_dirty_mask, g9_hlc` + values) → write
    authorisation against the client's subscription scopes and `WriteRule`. Every row is judged by the state BEFORE the
@@ -20,6 +21,7 @@ One `READ COMMITTED` transaction per push:
    set: declared merges (ADR-0082, `server-merge.md`) → validators → transformers → conflict policy against tracking
    versions/column versions → delete handlers → apply.
    A table can therefore report two `Accepted` entries in one result; both clients iterate them.
+   With many subscriptions the likely ones are asked first and only accept; the refusal is always the one statement's (ADR-0116).
 4. Apply is set-based (delete → update of only dirty columns → insert), or row-by-row in device order for tables with extra
    unique indexes or `OrderedApply(true)`. When a statement fails, the staged set is **bisected under savepoints** until the
    failing rows are isolated; they become rejections with their real SQLSTATE, constraint and column, and the rest applies.

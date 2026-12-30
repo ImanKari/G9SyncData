@@ -99,7 +99,9 @@ public sealed partial class G9CPostgresSyncStore
     private async Task<G9DtPushResult> ApplyPushBodyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request,
         List<PushWork> work, G9DtPushResult result, CancellationToken cancellationToken)
     {
-        await ExecuteAsync(connection, transaction, "SELECT set_config('g9sync.origin', @g9_origin, true)", cancellationToken,
+        // JIT off for this transaction only (ADR-0116). Write authorisation is one statement with a subquery per subscription the device
+        // holds: at 220 of them PostgreSQL spent 13.6 s compiling what then ran in 0.02 s, two or three times per table, whatever the rows.
+        await ExecuteAsync(connection, transaction, "SELECT set_config('g9sync.origin', @g9_origin, true), set_config('jit', 'off', true)", cancellationToken,
             P("g9_origin", NpgsqlDbType.Text, request.ClientId.ToString())).ConfigureAwait(false);
 
         // WAL mode: the guarded triggers track this transaction; tell the consumer to skip it (ADR-0028).
@@ -117,6 +119,8 @@ public sealed partial class G9CPostgresSyncStore
         // The row-level failures each attempt isolated, by table and seq: a later attempt that finds such a row's parent gone (the
         // parent was forced out BECAUSE this row failed) reports the row's own failure, not the consequence (ADR-0081).
         var isolated = new Dictionary<int, Dictionary<long, RowFailure>>();
+        // The subscriptions this push's rows were found in (ADR-0116): asked first by every later check.
+        var likely = new List<string>();
         var baseline = (result.Accepted.Count, result.Rejections.Count, result.Conflicts.Count, result.CanonicalFrames.Count);
         for (var attempt = 0; ; attempt++)
         {
@@ -131,7 +135,7 @@ public sealed partial class G9CPostgresSyncStore
             {
                 foreach (var deletes in (bool[])[true, false])
                 {
-                    var table = await StageTableAsync(connection, transaction, request, tableWork, deletes, forced, cancellationToken).ConfigureAwait(false);
+                    var table = await StageTableAsync(connection, transaction, request, tableWork, deletes, forced, likely, cancellationToken).ConfigureAwait(false);
                     if (table is not null) staged.Add(table);
                 }
             }
@@ -149,13 +153,13 @@ public sealed partial class G9CPostgresSyncStore
             var checks = new List<WriteCheck>();
             foreach (var table in staged.Where(t => t.Deletes).Reverse().Concat(staged.Where(t => !t.Deletes)))
             {
-                await ApplyStagedAsync(connection, transaction, request, table, result, checks, isolated, cancellationToken).ConfigureAwait(false);
+                await ApplyStagedAsync(connection, transaction, request, table, result, checks, isolated, likely, cancellationToken).ConfigureAwait(false);
             }
 
             var violated = false;
             foreach (var check in checks)
             {
-                var violations = await FindWriteViolationsAsync(connection, transaction, check, cancellationToken).ConfigureAwait(false);
+                var violations = await FindWriteViolationsAsync(connection, transaction, check, likely, cancellationToken).ConfigureAwait(false);
                 if (violations.Count == 0) continue;
                 violated = true;
                 if (!forced.TryGetValue(check.Table.TableId, out var seqs)) forced[check.Table.TableId] = seqs = [];
@@ -286,7 +290,7 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>One table's deletes or upserts, staged and write-authorised, waiting for its turn to apply.</summary>
     private sealed record StagedTable(PushWork Work, PgBoundColumn[] Columns, string Stage, bool Deletes, string? AuthPredicate,
-        List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)> AuthBindings)
+        List<AuthScope> AuthBindings)
     {
         /// <summary>The temp table of the merge bases staged for this set (ADR-0082): only the rows that overlap; null when none did.</summary>
         public string? BaseStage { get; set; }
@@ -294,7 +298,7 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>Steps 1-2 for the deletes (or the upserts) of one table; null when the push carries none.</summary>
     private async Task<StagedTable?> StageTableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request,
-        PushWork work, bool deletes, Dictionary<int, HashSet<long>> forced, CancellationToken ct)
+        PushWork work, bool deletes, Dictionary<int, HashSet<long>> forced, List<string> likely, CancellationToken ct)
     {
         var table = work.Table;
         var columns = work.Shape.Columns.Select(table.Bound).ToArray();
@@ -323,7 +327,7 @@ public sealed partial class G9CPostgresSyncStore
             $"UPDATE {stage} AS s SET g9_exists = true FROM {table.BaseName} AS t WHERE t.{key} = s.g9_key", ct).ConfigureAwait(false);
 
         // 2. write authorisation for rows that already exist (update / delete must start inside a scope)
-        var authBindings = new List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)>();
+        var authBindings = new List<AuthScope>();
         var authPredicate = await BuildAuthPredicateAsync(table, request.Subscriptions, "t", authBindings, ct).ConfigureAwait(false);
         if (authPredicate is null)
         {
@@ -334,17 +338,16 @@ public sealed partial class G9CPostgresSyncStore
         }
         else
         {
+            var unanswered = await FindUnansweredAsync(connection, transaction, table, stage, "s.g9_action = 1 AND s.g9_exists", null, authBindings, likely, ct).ConfigureAwait(false);
             await using var command = Command(connection, transaction,
                 $"UPDATE {stage} AS s SET g9_action = 0, g9_code = @g9_code, g9_message = @g9_message WHERE s.g9_action = 1 AND s.g9_exists " +
+                (unanswered is null ? string.Empty : "AND s.g9_seq = ANY(@g9_pending) ") +
                 $"AND NOT EXISTS (SELECT 1 FROM {table.BaseName} AS t WHERE t.{key} = s.g9_key AND coalesce({authPredicate}, false))");
+            if (unanswered is not null) command.Parameters.Add(P("g9_pending", NpgsqlDbType.Array | NpgsqlDbType.Bigint, unanswered));
             command.Parameters.Add(P("g9_code", NpgsqlDbType.Text, G9SyncErrorCodes.RejectOutsideScope));
             command.Parameters.Add(P("g9_message", NpgsqlDbType.Text, "The row is outside every subscription the caller may write to."));
-            foreach (var (subscription, prefix, scope) in authBindings)
-            {
-                BindSubscription(command.Parameters, subscription, prefix);
-                BindScopeParameters(command.Parameters, scope, prefix);
-            }
-            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            foreach (var scope in authBindings) scope.Bind(command.Parameters);
+            if (unanswered is not { Length: 0 }) await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
         // rows an earlier attempt of this push found outside every writable subscription once all tables were applied
@@ -362,7 +365,7 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>Steps 3-7 for one staged set, in its turn.</summary>
     private async Task ApplyStagedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, G9CStorePushRequest request, StagedTable staged,
-        G9DtPushResult result, List<WriteCheck> checks, Dictionary<int, Dictionary<long, RowFailure>> isolated, CancellationToken ct)
+        G9DtPushResult result, List<WriteCheck> checks, Dictionary<int, Dictionary<long, RowFailure>> isolated, List<string> likely, CancellationToken ct)
     {
         var work = staged.Work;
         var table = work.Table;
@@ -503,7 +506,7 @@ public sealed partial class G9CPostgresSyncStore
         if (staged.AuthPredicate is not null && !staged.Deletes)
         {
             var check = new WriteCheck(table, stage, staged.AuthPredicate, staged.AuthBindings, null);
-            var outside = await FindWriteViolationsAsync(connection, transaction, check, ct).ConfigureAwait(false);
+            var outside = await FindWriteViolationsAsync(connection, transaction, check, likely, ct).ConfigureAwait(false);
             if (outside.Count > 0) checks.Add(check with { Candidates = outside.ToArray() });   // judged again at the end
         }
 
@@ -513,7 +516,7 @@ public sealed partial class G9CPostgresSyncStore
     }
 
     private async ValueTask<string?> BuildAuthPredicateAsync(PgTable table, IReadOnlyList<G9CResolvedSubscription> subscriptions, string alias,
-        List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)> bindings, CancellationToken ct)
+        List<AuthScope> bindings, CancellationToken ct)
     {
         var parts = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -524,8 +527,9 @@ public sealed partial class G9CPostgresSyncStore
             if (include is null || !include.AllowUpload || !seen.Add(subscription.Key)) continue;
             var prefix = "a" + i.ToString(CultureInfo.InvariantCulture) + "_";
             var scope = await ResolveScopeAsync(include, subscription, ct).ConfigureAwait(false);
-            parts.Add("(" + BindScope(scope, alias, subscription.Definition, prefix) + ")");
-            bindings.Add((subscription, prefix, scope));
+            var condition = BindScope(scope, alias, subscription.Definition, prefix);
+            parts.Add("(" + condition + ")");
+            bindings.Add(new AuthScope(subscription, prefix, scope, condition));
         }
 
         if (parts.Count == 0) return null;
@@ -1205,21 +1209,20 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>The post-write check of one applied table; <see cref="Candidates" /> limits it to the rows outside after their step.</summary>
     private sealed record WriteCheck(PgTable Table, string Stage, string AuthPredicate,
-        List<(G9CResolvedSubscription Subscription, string Prefix, PgScope Scope)> Bindings, long[]? Candidates);
+        List<AuthScope> Bindings, long[]? Candidates);
 
-    private async Task<List<long>> FindWriteViolationsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, WriteCheck check, CancellationToken ct)
+    private async Task<List<long>> FindWriteViolationsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, WriteCheck check, List<string> likely, CancellationToken ct)
     {
         var violations = new List<long>();
+        var candidates = await FindUnansweredAsync(connection, transaction, check.Table, check.Stage, "s.g9_action = 1 AND s.g9_op = 1", check.Candidates, check.Bindings,
+            likely, ct).ConfigureAwait(false) ?? check.Candidates;
+        if (candidates is { Length: 0 }) return violations;
         await using var command = Command(connection, transaction,
             $"SELECT s.g9_seq FROM {check.Stage} AS s JOIN {check.Table.BaseName} AS t ON t.{check.Table.Key.Quoted} = s.g9_key " +
             $"WHERE s.g9_action = 1 AND s.g9_op = 1 AND NOT coalesce({check.AuthPredicate}, false)" +
-            (check.Candidates is null ? "" : " AND s.g9_seq = ANY(@g9_candidates)"));
-        if (check.Candidates is not null) command.Parameters.Add(P("g9_candidates", NpgsqlDbType.Array | NpgsqlDbType.Bigint, check.Candidates));
-        foreach (var (subscription, prefix, scope) in check.Bindings)
-        {
-            BindSubscription(command.Parameters, subscription, prefix);
-            BindScopeParameters(command.Parameters, scope, prefix);
-        }
+            (candidates is null ? "" : " AND s.g9_seq = ANY(@g9_candidates)"));
+        if (candidates is not null) command.Parameters.Add(P("g9_candidates", NpgsqlDbType.Array | NpgsqlDbType.Bigint, candidates));
+        foreach (var scope in check.Bindings) scope.Bind(command.Parameters);
 
         await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false)) violations.Add(reader.GetInt64(0));

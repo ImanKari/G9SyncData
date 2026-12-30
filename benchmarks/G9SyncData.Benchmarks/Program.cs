@@ -58,6 +58,13 @@ if (args.Contains("--reconcile", StringComparer.Ordinal))
     return;
 }
 
+if (args.Contains("--push-scopes", StringComparer.Ordinal))
+{
+    var pushLabelIndex = Array.IndexOf(args, "--label");
+    await PushScopeBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"), pushLabelIndex >= 0 ? args[pushLabelIndex + 1] : "latest");
+    return;
+}
+
 if (args.Contains("--scopes", StringComparer.Ordinal))
 {
     await ScopeBenchmark.RunAsync(Path.Combine(FindBenchmarksDirectory(), "results"));

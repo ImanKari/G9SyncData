@@ -3,6 +3,12 @@ namespace G9SyncData.Server.PostgreSql;
 /// <summary>Options of the PostgreSQL provider.</summary>
 public sealed class G9CPostgresSyncOptions
 {
+    /// <summary>
+    ///     A push checked against more subscriptions than the first, with more rows than the second, asks the likely subscriptions before all of
+    ///     them (ADR-0116). Below, the one statement is as fast. Tests set them; a host has no reason to.
+    /// </summary>
+    internal (int Subscriptions, int Rows) AskAllUpTo { get; set; } = (8, 64);
+
     /// <summary>Schema holding every G9SyncData object (tracking tables, functions, metadata). Domain schemas stay untouched except for three statement triggers per synced table.</summary>
     public string Schema { get; set; } = "g9sync";
 

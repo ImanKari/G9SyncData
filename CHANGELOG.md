@@ -2,6 +2,13 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## 1.9.1
+
+- **The push of a device that holds many subscriptions is fast again** (ADR-0116; server only, clients unchanged). Checking the pushed rows
+  against every held subscription cost a fixed price per push - about 10 s at 215 of them, whatever the rows. Most of it was PostgreSQL's
+  JIT compiler, now off for the push's own transaction; and the subscriptions the rows are likely in are asked first. What is accepted
+  or refused, and with which code, does not change.
+
 ## 1.9.0
 
 - **Any number of persistent subscriptions on a device** (ADR-0113; both clients). The limit was 63. The first 63 stay as they are, bit for
