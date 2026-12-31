@@ -118,6 +118,11 @@ public sealed partial class G9CPostgresSyncStore
     /// <summary>
     ///     The complete, idempotent DDL script for production review: base objects, capture objects for every table and
     ///     the table registrations. Apply it, then run the server with <see cref="G9CPostgresSyncOptions.AutoInstall" /> off.
+    ///     <para>
+    ///         WAL capture takes two scripts (ADR-0117). The first installs triggers that record every writer; the server starts with them,
+    ///         creates the slot and makes the baseline. The script generated after that start has the guarded triggers, which leave other
+    ///         writers to the slot. Until it is applied capture is complete, at the triggers' cost.
+    ///     </para>
     /// </summary>
     public async Task<string> GenerateInstallScriptAsync(CancellationToken cancellationToken = default)
     {
@@ -130,8 +135,17 @@ public sealed partial class G9CPostgresSyncStore
         foreach (var table in tables)
         {
             var capture = PgCaptureSql.Capture(table, _schema, _options);
-            var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(capture)));
-            script.AppendLine("-- " + table.Model.LogicalName).AppendLine(capture).AppendLine(PgCaptureSql.Register(table, _schema, hash));
+            var hash = HashOf(capture);
+            string[] keep = [hash];
+            if (IsWalMode)
+            {
+                var transitional = PgCaptureSql.Capture(table, _schema, _options, transitional: true);
+                var transitionalHash = HashOf(transitional);
+                if (await IsSeededAsync(connection, table, [hash, transitionalHash], cancellationToken).ConfigureAwait(false)) keep = [hash, transitionalHash];
+                else (capture, hash, keep) = (transitional, transitionalHash, [transitionalHash]);
+            }
+
+            script.AppendLine("-- " + table.Model.LogicalName).AppendLine(PgCaptureSql.BeforeReplace(table, _schema, _options, keep)).AppendLine(capture).AppendLine(PgCaptureSql.Register(table, _schema, hash));
         }
 
         return script.AppendLine("COMMIT;").ToString();

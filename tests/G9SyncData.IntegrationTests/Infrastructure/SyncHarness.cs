@@ -185,15 +185,13 @@ internal sealed class SyncHarness : IAsyncDisposable
             })
             .UsePostgreSql(dataSource, options =>
             {
-                if (useWal)
-                {
-                    options.CaptureMode = G9EPostgresCaptureMode.WriteAheadLog;
-                    options.Wal.SlotName = database;          // slots are cluster-wide: one per test database
-                    options.Wal.PublicationName = database;
-                    options.Wal.ReplicationConnectionString =
-                        new NpgsqlConnectionStringBuilder(PgTestServer.AdminConnectionString) { Database = database, Pooling = false }.ConnectionString;
-                    options.Wal.RetryDelay = TimeSpan.FromMilliseconds(200);
-                }
+                // The WAL settings are there in both modes: a store that goes back to triggers reads the slot to its end with them (ADR-0117).
+                if (useWal) options.CaptureMode = G9EPostgresCaptureMode.WriteAheadLog;
+                options.Wal.SlotName = database;          // slots are cluster-wide: one per test database
+                options.Wal.PublicationName = database;
+                options.Wal.ReplicationConnectionString =
+                    new NpgsqlConnectionStringBuilder(PgTestServer.AdminConnectionString) { Database = database, Pooling = false }.ConnectionString;
+                options.Wal.RetryDelay = TimeSpan.FromMilliseconds(200);
 
                 postgres?.Invoke(options);
             });
@@ -297,26 +295,33 @@ internal sealed class SyncHarness : IAsyncDisposable
     ///     would share a slot.
     /// </summary>
     public async Task<HarnessServer> StartServerAsync(string? database = null, Action<G9CSyncModelBuilder>? model = null, Action<G9CSyncServerBuilder>? server = null,
-        Action<G9CSyncServerOptions>? configure = null)
+        Action<G9CSyncServerOptions>? configure = null, bool? walCapture = null, Action<G9CPostgresSyncOptions>? postgres = null, bool consume = true,
+        string? user = null, CancellationToken cancellationToken = default)
     {
+        var useWal = walCapture ?? UsesWal;
         database ??= _database;
-        var dataSource = database == _database
-            ? DataSource
-            : NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(PgTestServer.AdminConnectionString) { Database = database }.ConnectionString);
+        var settings = new NpgsqlConnectionStringBuilder(PgTestServer.AdminConnectionString) { Database = database };
+        if (user is not null) settings.Username = user;
+        var ownDataSource = database != _database || user is not null;
+        var dataSource = ownDataSource ? NpgsqlDataSource.Create(settings.ConnectionString) : DataSource;
         var services = new ServiceCollection();
         services.AddLogging(logging => logging.AddProvider(new XunitLoggerProvider(_output)).SetMinimumLevel(LogLevel.Information));
         var serverBuilder = AddServer(services, dataSource, database, options =>
         {
             _configure?.Invoke(options);
             configure?.Invoke(options);
-        }, notifications: false, model, UsesWal, _postgres);
+        }, notifications: false, model, useWal, o =>
+        {
+            _postgres?.Invoke(o);
+            postgres?.Invoke(o);
+        });
         server?.Invoke(serverBuilder);
         var provider = services.BuildServiceProvider();
-        var started = new HarnessServer(database, dataSource, database != _database, provider,
-            provider.GetServices<IHostedService>().Where(h => h.GetType().Name == "G9CWalCaptureService").ToList(), UsesWal);
+        var started = new HarnessServer(database, dataSource, ownDataSource, provider,
+            provider.GetServices<IHostedService>().Where(h => h.GetType().Name == "G9CWalCaptureService").ToList(), useWal);
         _servers.Add(started);
-        await started.StartCaptureAsync();
-        await started.Engine.EnsureInitializedAsync();
+        if (consume) await started.StartCaptureAsync();
+        await started.Engine.EnsureInitializedAsync(cancellationToken);
         await started.WaitForCaptureAsync();
         return started;
     }
@@ -455,32 +460,33 @@ internal sealed class SyncHarness : IAsyncDisposable
             // A logical slot belongs to its database and blocks DROP DATABASE; a leaked one would also retain WAL forever.
             foreach (var backup in _backups)
             {
-                if (UsesWal) await DropSlotAsync(backup);
+                await DropSlotsOfAsync(backup);
                 await DropDatabaseAsync(backup, null);
             }
 
-            if (UsesWal) await DropSlotAsync(_database);
+            await DropSlotsOfAsync(_database);
             await DropDatabaseAsync(_database, DataSource);
         }
     }
 
-    private static async Task DropSlotAsync(string slot)
+    /// <summary>Every slot of the database, whatever its name: a test may have changed it, or switched the mode.</summary>
+    private static async Task DropSlotsOfAsync(string database)
     {
         await using var admin = new NpgsqlConnection(PgTestServer.AdminConnectionString);
         await admin.OpenAsync();
         for (var attempt = 0; attempt < 50; attempt++)
         {
             await using (var terminate = new NpgsqlCommand(
-                             "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = $1 AND active", admin))
+                             "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE database = $1 AND active", admin))
             {
-                terminate.Parameters.Add(new NpgsqlParameter { Value = slot });
+                terminate.Parameters.Add(new NpgsqlParameter { Value = database });
                 await terminate.ExecuteNonQueryAsync();
             }
 
             try
             {
-                await using var drop = new NpgsqlCommand("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", admin);
-                drop.Parameters.Add(new NpgsqlParameter { Value = slot });
+                await using var drop = new NpgsqlCommand("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = $1", admin);
+                drop.Parameters.Add(new NpgsqlParameter { Value = database });
                 await drop.ExecuteNonQueryAsync();
                 return;
             }
@@ -537,7 +543,8 @@ internal sealed class HarnessServer(string database, NpgsqlDataSource dataSource
         _capturing = false;
     }
 
-    public Task WaitForCaptureAsync() => usesWal ? Store.WaitForCaptureAsync(TimeSpan.FromSeconds(30)) : Task.CompletedTask;
+    /// <summary>With the consumer stopped there is nobody to wait for.</summary>
+    public Task WaitForCaptureAsync() => usesWal && _capturing ? Store.WaitForCaptureAsync(TimeSpan.FromSeconds(30)) : Task.CompletedTask;
 
     public async Task<T?> ScalarAsync<T>(string sql, params object?[] args)
     {

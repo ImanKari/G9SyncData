@@ -128,8 +128,8 @@ consumer stopped, column merge against an unrecorded server edit, a push recorde
 predate WAL mode, and a capture gap repaired by a rescan. `Capture/LogicalReplicationChangeSourceTests` covers pgoutput
 decoding itself, including that an unconfirmed batch is redelivered (LES-0015).
 
-Two tests fail in WAL mode on every run and are not yours (1.5.46 too): `RefetchRowsTests.A_column_…` (a push conflict) and
-`EpochAndRestoreTests.A_copy_whose_xid_counter_…` (no capture within 30 s). `CursorBatchTests` and `LinkStateTests` (a stalled stream) may fail once beside others: rerun them alone.
+`Capture/WalTransitionTests` covers entering and leaving WAL mode (ADR-0117): kills, foreign and busy slots, new columns, roles, scripts, and
+writers that never stop through every change. No test is expected to fail in WAL mode. `CursorBatchTests` and `LinkStateTests` (a stalled stream) may fail once beside others: rerun them alone.
 On Windows `snapshotFiles.test.ts` (Lynx) may find `E.SQLITE.tmp` right after a delete, also on a released version: no code of ours makes it; rerun.
 
 **After every run, `select count(*) from pg_replication_slots` must be 0.** The harness drops each slot before its database;

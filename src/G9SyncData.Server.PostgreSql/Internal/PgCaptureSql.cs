@@ -161,6 +161,9 @@ internal static class PgCaptureSql
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_slot text NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_rescan_pending boolean NOT NULL DEFAULT false;
         ALTER TABLE {{schema}}.tables ADD COLUMN IF NOT EXISTS wal_seeded boolean NOT NULL DEFAULT false;
+        ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_rescan_seq bigint NOT NULL DEFAULT 0;
+        ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS wal_drop_slots text[] NOT NULL DEFAULT '{}';
+        ALTER TABLE {{schema}}.tables ADD COLUMN IF NOT EXISTS wal_old_columns text[] NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS database_oid bigint NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS epoch_changed_at timestamptz NULL;
         ALTER TABLE {{schema}}.install ADD COLUMN IF NOT EXISTS epoch_change_reason text NULL;
@@ -204,7 +207,11 @@ internal static class PgCaptureSql
         UPDATE {{schema}}.install SET library_version = '{{LibraryVersion}}' WHERE id = 1 AND library_version IS DISTINCT FROM '{{LibraryVersion}}';
         """;
 
-    public static string Capture(PgTable table, string schema, G9CPostgresSyncOptions options)
+    /// <summary>
+    ///     The capture objects of one table. <paramref name="transitional" /> is WAL mode's first stage (ADR-0117): triggers without the
+    ///     guard that also keep the column hashes, so every writer is recorded in its own transaction until the slot provably covers it.
+    /// </summary>
+    public static string Capture(PgTable table, string schema, G9CPostgresSyncOptions options, bool transitional = false)
     {
         var model = table.Model;
         var tracking = table.TrackingName;
@@ -224,7 +231,7 @@ internal static class PgCaptureSql
         // writer is recorded by the WAL consumer. The WHEN clause keeps the cost for those writers at ~1% (measured),
         // against ~100% for an unguarded tracking trigger.
         var walMode = options.CaptureMode == G9EPostgresCaptureMode.WriteAheadLog;
-        var guard = walMode
+        var guard = walMode && !transitional
             ? " WHEN (coalesce(current_setting('g9sync.origin', true), '') <> '')"
             : string.Empty;
 
@@ -354,6 +361,36 @@ internal static class PgCaptureSql
             $"SELECT DISTINCT s.g9_key::{table.Key.DbType} AS key_value FROM {stage} AS s WHERE s.g9_action = 1");
 
     /// <summary>
+    ///     Records the keys of <c>@g9_keys</c> that have no tracking row yet, and leaves alone a row another writer tracked meanwhile: an
+    ///     upsert here could put this statement's older image over that writer's newer one (ADR-0117).
+    /// </summary>
+    public static string WalRecordNewKeys(PgTable table, string schema) =>
+        WalRecordCurrentState(table, schema,
+            $"SELECT DISTINCT u.key_text::{table.Key.DbType} AS key_value FROM unnest(@g9_keys::text[]) AS u(key_text)", newKeys: true);
+
+    /// <summary>
+    ///     Locks the tracking rows of <c>@g9_keys</c> in key order and returns their keys. The state is recorded by the NEXT statement,
+    ///     whose snapshot is taken with the locks held: it sees every push that wrote these rows, and none can pass it.
+    /// </summary>
+    public static string WalLockKeys(PgTable table) =>
+        $"SELECT k.{table.Key.Quoted}::text FROM {table.TrackingName} AS k " +
+        $"WHERE k.{table.Key.Quoted} IN (SELECT u.key_text::{table.Key.DbType} FROM unnest(@g9_keys::text[]) AS u(key_text)) ORDER BY k.{table.Key.Quoted} FOR UPDATE";
+
+    /// <summary>The keys of <c>@g9_keys</c> whose tracked state differs from the table: what a rescan has to record. Takes no lock.</summary>
+    public static string WalDifferingKeys(PgTable table)
+    {
+        var key = table.Key.Quoted;
+        return $"""
+            SELECT c.key_value::text
+            FROM (SELECT DISTINCT u.key_text::{table.Key.DbType} AS key_value FROM unnest(@g9_keys::text[]) AS u(key_text)) AS c
+            LEFT JOIN {table.BaseName} AS t ON t.{key} = c.key_value
+            LEFT JOIN {table.TrackingName} AS e ON e.{key} = c.key_value
+            WHERE CASE WHEN t.{key} IS NULL THEN e.{key} IS NOT NULL AND NOT e.deleted
+                       ELSE e.{key} IS NULL OR e.deleted OR e.col_hashes IS DISTINCT FROM {HashArray(table, "t")} END
+            """;
+    }
+
+    /// <summary>
     ///     The one statement every WAL-mode writer uses (ADR-0028): for each key, record its CURRENT state - present with its
     ///     column hashes, or deleted - with the changed-column mask derived from the stored hashes, and skip keys whose synced
     ///     state did not change. Parameter: <c>@g9_changed_at</c>.
@@ -366,7 +403,7 @@ internal static class PgCaptureSql
     ///         recorded by the guarded triggers, with their origin.</item>
     ///     </list>
     /// </summary>
-    private static string WalRecordCurrentState(PgTable table, string schema, string keysSql)
+    private static string WalRecordCurrentState(PgTable table, string schema, string keysSql, bool newKeys = false)
     {
         var model = table.Model;
         var key = table.Key.Quoted;
@@ -375,6 +412,17 @@ internal static class PgCaptureSql
         var conflictMask = $"CASE WHEN EXCLUDED.deleted OR k.deleted THEN (-1)::bigint ELSE {schema}.hash_mask(k.col_hashes, EXCLUDED.col_hashes) END";
         var insertVersions = model.TracksColumnVersions ? $"array_fill(s.ver, ARRAY[{physical}])" : "NULL::bigint[]";
         var conflictVersions = model.TracksColumnVersions ? $"{schema}.merge_col_vers(k.col_vers, {conflictMask}, EXCLUDED.ver, {physical})" : "NULL";
+
+        var onConflict = newKeys
+            ? "DO NOTHING"
+            : $"""
+            DO UPDATE SET xid = EXCLUDED.xid, ver = EXCLUDED.ver, deleted = EXCLUDED.deleted,
+                origin_client = NULL, changed_at = EXCLUDED.changed_at, last_mask = {conflictMask},
+                col_vers = {conflictVersions}, col_hashes = EXCLUDED.col_hashes
+            WHERE k.deleted IS DISTINCT FROM EXCLUDED.deleted
+               OR (NOT EXCLUDED.deleted AND k.col_hashes IS DISTINCT FROM EXCLUDED.col_hashes)
+            """;
+        var known = newKeys ? string.Empty : $" OR EXISTS (SELECT 1 FROM {table.TrackingName} AS e WHERE e.{key} = c.key_value)";
 
         return $"""
             INSERT INTO {table.TrackingName} AS k ({key}, xid, ver, deleted, origin_client, changed_at, last_mask, col_vers, col_hashes)
@@ -385,19 +433,14 @@ internal static class PgCaptureSql
                          nextval({sequence}) AS ver
                   FROM ({keysSql}) AS c
                   LEFT JOIN {table.BaseName} AS t ON t.{key} = c.key_value
-                  WHERE t.{key} IS NOT NULL OR EXISTS (SELECT 1 FROM {table.TrackingName} AS e WHERE e.{key} = c.key_value)
+                  WHERE t.{key} IS NOT NULL{known}
                   ORDER BY c.key_value) AS s
-            ON CONFLICT ({key}) DO UPDATE SET xid = EXCLUDED.xid, ver = EXCLUDED.ver, deleted = EXCLUDED.deleted,
-                origin_client = NULL, changed_at = EXCLUDED.changed_at, last_mask = {conflictMask},
-                col_vers = {conflictVersions}, col_hashes = EXCLUDED.col_hashes
-            WHERE k.deleted IS DISTINCT FROM EXCLUDED.deleted
-               OR (NOT EXCLUDED.deleted AND k.col_hashes IS DISTINCT FROM EXCLUDED.col_hashes)
+            ON CONFLICT ({key}) {onConflict}
             """;
     }
 
     /// <summary>
-    ///     Seeding one key range (<c>@g9_after</c> exclusive, <c>@g9_upto</c> inclusive): column hashes for tracked rows that
-    ///     lack them, and a baseline for rows never tracked. The baseline is version 0 - what devices already hold for such a
+    ///     Seeding one key range (<c>@g9_after</c> exclusive, <c>@g9_upto</c> inclusive): a baseline for rows never tracked. It is version 0 - what devices already hold for such a
     ///     row - stamped with transaction id 3, which every snapshot sees as long committed, so it is never delivered as a
     ///     change. Nothing a device holds moves; the push pre-check simply gains the knowledge it needs to tell "unchanged"
     ///     from "changed but not yet consumed".
@@ -406,14 +449,10 @@ internal static class PgCaptureSql
     {
         var model = table.Model;
         var key = table.Key.Quoted;
-        var zeroVersions = model.TracksColumnVersions ? $"array_fill(0::bigint, ARRAY[{model.PhysicalColumns.Count}])" : "NULL::bigint[]";
         var hashes = HashArray(table, "t");
+        var zeroVersions = model.TracksColumnVersions ? $"array_fill(0::bigint, ARRAY[{model.PhysicalColumns.Count}])" : "NULL::bigint[]";
 
         return $"""
-            UPDATE {table.TrackingName} AS k SET col_hashes = {hashes}
-            FROM {table.BaseName} AS t
-            WHERE t.{key} = k.{key} AND NOT k.deleted AND k.col_hashes IS NULL
-              AND (@g9_after::text IS NULL OR k.{key} > @g9_after) AND k.{key} <= @g9_upto;
             INSERT INTO {table.TrackingName} AS k ({key}, xid, ver, deleted, origin_client, changed_at, last_mask, col_vers, col_hashes)
             SELECT t.{key}, '3'::xid8, 0, false, NULL, now(), -1, {zeroVersions}, {hashes}
             FROM {table.BaseName} AS t
@@ -423,6 +462,64 @@ internal static class PgCaptureSql
             ON CONFLICT ({key}) DO NOTHING;
             """;
     }
+
+    /// <summary>Locks the live tracking rows of one key range, in key order, before <see cref="WalRehashRange" /> reads the table.</summary>
+    public static string WalLockRange(PgTable table) =>
+        $"SELECT 1 FROM {table.TrackingName} AS k WHERE NOT k.deleted AND (@g9_after::text IS NULL OR k.{table.Key.Quoted} > @g9_after) " +
+        $"AND k.{table.Key.Quoted} <= @g9_upto ORDER BY k.{table.Key.Quoted} FOR UPDATE";
+
+    /// <summary>
+    ///     Writes the column hashes of one key range's tracked rows where they are missing or were made by another capture script. Versions
+    ///     do not move. With <paramref name="oldColumns" /> - the columns the stored hashes describe - only rows that agree on every column
+    ///     both lists have are rewritten: after a capture gap the others may have changed unseen, and stay as they are for the rescan.
+    /// </summary>
+    public static string WalRehashRange(PgTable table, IReadOnlyList<string>? oldColumns)
+    {
+        var key = table.Key.Quoted;
+        var agree = string.Empty;
+        if (oldColumns is not null)
+        {
+            var common = table.Model.PhysicalColumns.Select((c, i) => (New: i + 1, Old: IndexOf(oldColumns, c.Name) + 1)).Where(p => p.Old > 0).ToList();
+            agree = common.Count == 0
+                ? " AND false"
+                : $" AND coalesce(array_length(k.col_hashes, 1), 0) = {oldColumns.Count} AND " +
+                  string.Join(" AND ", common.Select(p => $"k.col_hashes[{p.Old}] = h.g9_hashes[{p.New}]"));
+        }
+
+        return $"""
+            UPDATE {table.TrackingName} AS k SET col_hashes = h.g9_hashes
+            FROM (SELECT t.{key} AS g9_key, {HashArray(table, "t")} AS g9_hashes FROM {table.BaseName} AS t
+                  WHERE (@g9_after::text IS NULL OR t.{key} > @g9_after) AND t.{key} <= @g9_upto) AS h
+            WHERE h.g9_key = k.{key} AND NOT k.deleted AND (@g9_after::text IS NULL OR k.{key} > @g9_after) AND k.{key} <= @g9_upto
+              AND k.col_hashes IS DISTINCT FROM h.g9_hashes{agree}
+            """;
+    }
+
+    private static int IndexOf(IReadOnlyList<string> list, string value)
+    {
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i], value, StringComparison.Ordinal)) return i;
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    ///     Runs BEFORE another capture script replaces the table's: its hashes have to be made again, and when its triggers were guarded -
+    ///     other writers were recorded only by the consumer - the columns those hashes describe are kept, which marks the table as one
+    ///     whose slot has to be read to the end first (ADR-0117). Nothing happens when one of <paramref name="keep" /> is installed.
+    ///     The table is locked before its tracking: a writer takes them in that order, and the other way round is a deadlock (LES-0120).
+    /// </summary>
+    public static string BeforeReplace(PgTable table, string schema, G9CPostgresSyncOptions options, params string[] keep) => $"""
+        LOCK TABLE {table.BaseName} IN ACCESS EXCLUSIVE MODE;
+        UPDATE {schema}.tables SET wal_seeded = false, wal_old_columns = CASE
+                WHEN EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = to_regclass({PgNames.Literal(table.BaseName)})
+                                AND g.tgname = {PgNames.Literal(options.Schema + "_ins")} AND g.tgqual IS NOT NULL)
+                THEN coalesce(wal_old_columns, columns) ELSE wal_old_columns END
+            WHERE schema_name = {PgNames.Literal(table.Model.Schema)} AND table_name = {PgNames.Literal(table.Model.Name)}
+              AND coalesce(capture_hash, '') NOT IN ({string.Join(", ", keep.Select(PgNames.Literal))});
+        """;
 
     /// <summary>
     ///     <c>ARRAY[hash(col0), hash(col1), ...]</c> over the physical columns in capture order, where hash is the first 8

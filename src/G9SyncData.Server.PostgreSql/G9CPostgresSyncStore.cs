@@ -34,6 +34,7 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
     private readonly Lock _epochLock = new();
     private Guid _epoch;
     private volatile bool _initialized;
+    private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>The install has <c>retired_tables</c> and <c>tables.seen_at</c> (1.5.30, ADR-0088); an older one nobody re-applied has not.</summary>
     private bool _retirementInstalled;
@@ -89,6 +90,10 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var tables = await IntrospectAllAsync(connection, cancellationToken).ConfigureAwait(false);
 
+        // One node at a time enters or leaves WAL capture, and what it cannot do is said before anything is changed (ADR-0117).
+        await using var transition = await LockTransitionAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (IsWalMode) await CheckWalPrerequisitesAsync(connection, cancellationToken).ConfigureAwait(false);
+
         await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
         {
             await ExecuteAsync(connection, transaction, "SELECT pg_advisory_xact_lock(hashtext(@g9_lock))", cancellationToken,
@@ -111,11 +116,19 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
                 "WHERE table_schema = @g9_schema AND table_name = 'tables' AND column_name = 'seen_at')", cancellationToken,
                 P("g9_retired", NpgsqlDbType.Text, _schema + ".retired_tables"), P("g9_schema", NpgsqlDbType.Text, _options.Schema)).ConfigureAwait(false);
 
-            foreach (var table in tables)
-            {
-                await RegisterTableAsync(connection, transaction, table, cancellationToken).ConfigureAwait(false);
-            }
+            await CheckWalInstalledAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
 
+        // Each table in a transaction of its own (LES-0120): replacing triggers locks the table, and holding all of them at once met every
+        // running writer - a deadlock with one of them failed the whole start. A start that stops half way goes on from there.
+        foreach (var table in tables)
+        {
+            await InstallAsync(connection, 20, transaction => RegisterTableAsync(connection, transaction, table, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        {
             // This node syncs these tables (ADR-0088): a retirement run elsewhere keeps them while the record is recent.
             await RecordModelTablesSeenAsync(connection, transaction, tables.Select(t => t.TableId).ToArray(), cancellationToken).ConfigureAwait(false);
 
@@ -130,7 +143,7 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         try
         {
             if (IsWalMode) await InitializeWalAsync(connection, cancellationToken).ConfigureAwait(false);
-            else if (_options.AutoInstall) await DisableWalArtifactsAsync(connection, cancellationToken).ConfigureAwait(false);
+            else await LeaveWalAsync(connection, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -146,6 +159,7 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         }
 
         CheckConnectionBudget();
+        _ready.TrySetResult();
     }
 
     /// <summary>
@@ -178,10 +192,35 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
                   "refused as busy: lower MaxConcurrentPulls/Pushes/Plans or raise Maximum Pool Size.")]
     private static partial void LogConnectionBudget(ILogger logger, int pulls, int pushes, int plans, int reserved, int pool);
 
+    /// <summary>
+    ///     Runs DDL on a table the application is using. Its lock never queues for long, because every reader would queue behind it: after three
+    ///     seconds, or when it met a writer that waits for this transaction, it lets go and tries again. The last attempt's failure is the caller's.
+    /// </summary>
+    private async Task InstallAsync(NpgsqlConnection connection, int attempts, Func<NpgsqlTransaction, Task> work, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                await ExecuteAsync(connection, transaction, "SELECT set_config('lock_timeout', '3s', true), pg_advisory_xact_lock(hashtext(@g9_lock))", cancellationToken,
+                    P("g9_lock", NpgsqlDbType.Text, "g9sync:install:" + _options.Schema)).ConfigureAwait(false);
+                await work(transaction).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected && attempt < attempts)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, 100 * attempt)), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
     private async Task RegisterTableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, PgTable table, CancellationToken cancellationToken)
     {
-        var capture = PgCaptureSql.Capture(table, _schema, _options);
-        var captureHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(capture)));
+        // WAL mode never installs the guarded triggers here: the transitional ones record every writer until the slot does (ADR-0117).
+        var capture = PgCaptureSql.Capture(table, _schema, _options, transitional: IsWalMode);
+        var captureHash = HashOf(capture);
         var columns = table.Model.PhysicalColumns.Select(c => c.Name).ToArray();
 
         // A table retired before comes back as a NEW table: a new id from the serial, and a removal horizon (ADR-0088).
@@ -206,12 +245,14 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
         }
 
         if (string.Equals(existingHash, captureHash, StringComparison.Ordinal)) return;
+        if (IsWalMode && string.Equals(existingHash, HashOf(PgCaptureSql.Capture(table, _schema, _options)), StringComparison.Ordinal)) return;
         if (!_options.AutoInstall)
         {
             throw new G9CSyncException(G9SyncErrorCodes.ModelInvalid,
                 $"Capture objects for {table.Model.LogicalName} are missing or out of date. Apply the script from GenerateInstallScriptAsync.");
         }
 
+        await ExecuteAsync(connection, transaction, PgCaptureSql.BeforeReplace(table, _schema, _options, captureHash), cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, transaction, capture, cancellationToken).ConfigureAwait(false);
         if (table.Model.TracksColumnVersions && !existingColumns.SequenceEqual(columns, StringComparer.Ordinal))
         {
@@ -225,6 +266,8 @@ public sealed partial class G9CPostgresSyncStore : IG9SyncServerStore
             P("g9_id", NpgsqlDbType.Integer, table.TableId)).ConfigureAwait(false);
         LogCaptureInstalled(_logger, table.Model.LogicalName, table.TableId, table.Ordered);
     }
+
+    private static string HashOf(string script) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
 
     private async Task<List<PgTable>> IntrospectAllAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {

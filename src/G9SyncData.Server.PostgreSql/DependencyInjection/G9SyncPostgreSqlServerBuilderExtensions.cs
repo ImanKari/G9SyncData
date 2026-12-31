@@ -36,15 +36,12 @@ public static class G9SyncPostgreSqlServerBuilderExtensions
             sp));
         builder.Services.AddSingleton<IG9SyncServerStore>(sp => sp.GetRequiredService<G9CPostgresSyncStore>());
 
-        // WAL capture (ADR-0028): the consumer records changes made outside G9SyncData and answers push sync points. Without
-        // it every push in WAL mode would time out waiting for a sync point - by design, rather than risk a blind overwrite.
-        if (options.CaptureMode == G9EPostgresCaptureMode.WriteAheadLog)
-        {
-            builder.Services.AddHostedService(sp => new G9CWalCaptureService(
-                sp.GetRequiredService<G9SyncData.Server.G9CSyncServerEngine>(),
-                sp.GetRequiredService<G9CPostgresSyncStore>(),
-                sp.GetRequiredService<ILoggerFactory>()));
-        }
+        // WAL capture (ADR-0028): the consumer records changes made outside G9SyncData and answers capture sync points. In trigger mode
+        // it drops the slot a former WAL mode left behind, when another process was still reading it at the start (ADR-0117).
+        builder.Services.AddHostedService(sp => new G9CWalCaptureService(
+            sp.GetRequiredService<G9SyncData.Server.G9CSyncServerEngine>(),
+            sp.GetRequiredService<G9CPostgresSyncStore>(),
+            sp.GetRequiredService<ILoggerFactory>()));
 
         return builder;
     }

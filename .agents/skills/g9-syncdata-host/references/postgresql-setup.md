@@ -48,6 +48,10 @@ logical replication is not available. Choosing it is a configuration change, not
 | `max_slot_wal_keep_size` | `2GB` | size against the disk and the tolerated consumer outage (see §6) | no (reload) | Caps WAL retained per slot. Past it, the SLOT is invalidated rather than the disk filling |
 | `track_commit_timestamp` | off | leave **off** | yes | Not needed: the pgoutput COMMIT message already carries the commit timestamp |
 
+⛔ **Not on 13.21, 14.18, 15.13, 16.9 or 17.5 (May 2025).** Their logical decoding multiplies invalidation messages between concurrent
+transactions (fixed one minor release later: "exponential increase … memory allocation failure"). 40 devices pushing at once kept the WAL sender
+busy for over ten seconds on 16.9; 16.16 had no delay. Event 7324 warns at the start. A minor update needs only new binaries and a restart.
+
 **Replica identity — deliberately left at the default (primary key).** `REPLICA IDENTITY FULL` would
 put the entire *old* row into the WAL for every update and delete, which is a permanent write
 amplification on the busiest tables. G9SyncData does not need it: membership is evaluated against the
@@ -68,7 +72,7 @@ on every change.
 
   | Connection | Needs | Why |
   |---|---|---|
-  | Replication connection (`G9CPostgresWalOptions.ReplicationConnectionString`) | `LOGIN REPLICATION`, `CONNECT`, `SELECT` on the published tables | creates and streams the slot |
+  | Replication connection (`G9CPostgresWalOptions.ReplicationConnectionString`) | `LOGIN REPLICATION`, `CONNECT` | creates, reads **and drops** the slot; pgoutput needs no right on the tables |
   | Application connection (the data source pushes use) | **nothing beyond what it has today** | an ordinary role can call `pg_logical_emit_message` (verified with a throwaway role that had no REPLICATION attribute and no grants) |
   | Whoever runs `CREATE/ALTER PUBLICATION` | **ownership of the published tables** (or superuser) | PostgreSQL rule for `FOR TABLE` publications |
 
@@ -82,8 +86,6 @@ on every change.
   ```sql
   CREATE ROLE g9sync_replicator WITH LOGIN REPLICATION PASSWORD '<from the secret store>';
   GRANT CONNECT ON DATABASE app TO g9sync_replicator;
-  GRANT USAGE ON SCHEMA "Operation" TO g9sync_replicator;
-  GRANT SELECT ON ALL TABLES IN SCHEMA "Operation" TO g9sync_replicator;   -- synced tables only
   ```
 - **`pg_hba.conf`:** a *logical* replication connection (`replication=database`) is matched by the
   **database name**, not by the special `replication` keyword — that keyword is for physical

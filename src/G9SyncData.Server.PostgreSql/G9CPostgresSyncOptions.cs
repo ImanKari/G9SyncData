@@ -134,15 +134,15 @@ public sealed class G9CPostgresWalOptions
     public string SlotName { get; set; } = "g9sync";
 
     /// <summary>
-    ///     Connection string for the replication connection. Null uses the data source's own connection string; the role
-    ///     needs the REPLICATION attribute.
+    ///     Connection string for the replication connection. Null uses the data source's own connection string. Its role needs LOGIN,
+    ///     CONNECT on this database and the REPLICATION attribute, nothing else; the slot is created, read and dropped through it, so
+    ///     the application's own role needs no REPLICATION.
     /// </summary>
     public string? ReplicationConnectionString { get; set; }
 
     /// <summary>
-    ///     How long a push waits for the consumer to confirm a sync point before failing with a retryable error. A push
-    ///     never proceeds without it: its conflict check would otherwise read tracking rows that are missing changes the
-    ///     consumer has not applied yet (ADR-0028).
+    ///     How long a start that has to read the slot to its end - capture goes back to triggers, or a table's columns changed - waits
+    ///     without progress before it compares the tables instead (ADR-0117). Pushes never wait for the consumer.
     /// </summary>
     public TimeSpan SyncPointTimeout { get; set; } = TimeSpan.FromSeconds(10);
 

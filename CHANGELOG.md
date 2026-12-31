@@ -2,6 +2,25 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
+## Unreleased
+
+The next version is 1.10.0. WAL capture, reviewed by the reference app before it goes there (ADR-0117; server only, wire and device store unchanged). Trigger mode keeps its
+behaviour; the first start adds three columns to `g9sync` tables. With `AutoInstall = false` in WAL mode apply the install script once more.
+
+- **No change is lost on the way into WAL mode, out of it, or when a start fails or is killed.** Triggers record every writer until the slot
+  provably does; a gap is written down before a new slot is created; going back to triggers first records what the slot still holds; an old
+  slot is remembered until it is dropped. Two nodes may start at the same time.
+- **A slot name that another database, program or installation uses refuses the start** and names the owner. `wal_level` is checked before any
+  object changes.
+- **The consumer never puts an older image over a newer push** (an old value's hash, or a live row over a delete).
+- **A deployment that adds a synced column or changes how one is read no longer makes every device edit a conflict** in WAL mode.
+- **`GetCaptureStatusAsync()`**: is capture complete, and if not, why - for a health check. A failed rescan is tried again without waiting for a
+  reconnect; `WaitForCaptureAsync` also waits for a pending rescan, and no longer times out beside a consumer that is merely behind.
+- PostgreSQL 13.21, 14.18, 15.13, 16.9 and 17.5 decode concurrent pushes very slowly (their own defect, fixed one minor release later): a warning at the start (7324).
+- The slot is dropped through the replication connection: only its role needs `REPLICATION`.
+- A rescan of a large table takes seconds instead of minutes, and locks only rows that differ. Installing capture beside running writers no longer
+  fails on a deadlock.
+
 ## 1.9.1
 
 - **The push of a device that holds many subscriptions is fast again** (ADR-0116; server only, clients unchanged). Checking the pushed rows

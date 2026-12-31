@@ -81,10 +81,18 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
         }
 
         await using (var command = new NpgsqlCommand(
-                         "SELECT wal_status FROM pg_replication_slots WHERE slot_name = @name", admin))
+                         "SELECT coalesce(wal_status, 'reserved'), plugin, database, current_database()::text FROM pg_replication_slots WHERE slot_name = @name", admin))
         {
             command.Parameters.AddWithValue("name", _options.SlotName);
-            var status = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+            string? status = null;
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    status = reader.GetString(0);
+                    G9CPostgresSlot.Check(_options.SlotName, reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3));
+                }
+            }
 
             if (status is null)
             {
@@ -241,7 +249,18 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
 
     public async ValueTask ConfirmAsync(G9CChangePosition position, CancellationToken cancellationToken)
     {
-        if (position.IsStart || _connection is null) return;
+        if (_connection is null) return;
+        if (position.IsStart)
+        {
+            // A sync point has no position of its own; it is the moment to report one that the rate limit held back. A reader that takes
+            // over - the next deployment - is then not given transactions that are long recorded.
+            if (!_statusUnsent) return;
+            await _connection.SendStatusUpdate(cancellationToken).ConfigureAwait(false);
+            _lastStatusSentTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            _statusUnsent = false;
+            return;
+        }
+
 
         var lsn = ParsePosition(position);
         if (lsn <= _lastConfirmed) return;

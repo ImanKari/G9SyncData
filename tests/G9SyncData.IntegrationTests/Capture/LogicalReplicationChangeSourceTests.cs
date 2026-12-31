@@ -309,3 +309,12 @@ public sealed class PostgresLogicalFactAttribute : FactAttribute
         }
     }
 }
+
+/// <summary>A theory that is skipped unless the test server actually has <c>wal_level=logical</c>.</summary>
+public sealed class PostgresLogicalTheoryAttribute : TheoryAttribute
+{
+    public PostgresLogicalTheoryAttribute()
+    {
+        if (new PostgresLogicalFactAttribute().Skip is { } reason) Skip = reason;
+    }
+}

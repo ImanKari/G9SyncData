@@ -7,7 +7,7 @@ namespace G9SyncData.Server.PostgreSql.Capture;
 
 /// <summary>
 ///     The WAL consumer (ADR-0028): records changes made outside G9SyncData in the tracking tables, answers capture sync
-///     points, and repairs a capture gap (a lost or missing slot) with a rescan.
+///     points, and repairs a capture gap (a lost or missing slot) with a rescan. In trigger mode it only drops what WAL mode left.
 ///     <para>
 ///         Ordering contract, and the reason it cannot be loosened: a batch's WAL position is confirmed only after its
 ///         tracking rows are committed (LES-0015), and sync points are answered in stream order, so answering one proves
@@ -30,9 +30,25 @@ internal sealed partial class G9CWalCaptureService(
     {
         var wal = store.Options.Wal;
         var delay = wal.RetryDelay;
+        if (!store.IsWalMode)
+        {
+            // Trigger mode has nothing to consume. What may be left of WAL mode is a slot another process was still reading at the start.
+            try
+            {
+                await store.WaitUntilReadyAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            await RunRepairsAsync(stoppingToken).ConfigureAwait(false);
+            return;
+        }
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var attached = Stopwatch.StartNew();
             try
             {
                 await engine.EnsureInitializedAsync(stoppingToken).ConfigureAwait(false);
@@ -45,6 +61,8 @@ internal sealed partial class G9CWalCaptureService(
             catch (Exception exception)
             {
                 G9CPostgresWalTelemetry.ConsumerRestarts.Add(1);
+                store.ConsumerError = exception.Message;
+                if (attached.Elapsed > wal.MaxRetryDelay) delay = wal.RetryDelay;   // it had worked: this is a new failure
                 LogConsumerFailed(_logger, exception, delay.TotalSeconds);
             }
 
@@ -57,7 +75,7 @@ internal sealed partial class G9CWalCaptureService(
                 return;
             }
 
-            delay = TimeSpan.FromTicks(Math.Min(wal.MaxRetryDelay.Ticks, delay.Ticks * 2));
+            delay = Next(delay, wal);
         }
     }
 
@@ -68,82 +86,75 @@ internal sealed partial class G9CWalCaptureService(
         // Before attaching: a missing or invalidated slot is re-created, and the gap it implies is scheduled for a rescan.
         await store.EnsureSlotForConsumerAsync(stoppingToken).ConfigureAwait(false);
 
-        await using var source = new G9CLogicalReplicationChangeSource(
-            store.Model,
-            new G9CLogicalReplicationOptions
-            {
-                ConnectionString = store.ReplicationConnectionString,
-                PublicationName = wal.PublicationName,
-                SlotName = wal.SlotName,
-                CreateSlotIfMissing = false   // only the store creates slots, because only it can tell a first start from a gap
-            },
-            loggerFactory.CreateLogger<G9CLogicalReplicationChangeSource>());
+        await using var source = store.OpenSource(wal.SlotName, loggerFactory.CreateLogger<G9CLogicalReplicationChangeSource>());
 
         LogConsumerStarted(_logger, wal.SlotName, wal.PublicationName);
 
         // A pending rescan runs beside the stream: both record current state with the same idempotent statement, so their
         // order does not matter, and the slot already covers every change made while the rescan runs.
-        using var rescanCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var rescan = RunRescanAsync(rescanCancellation.Token);
+        using var repairCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var repairs = RunRepairsAsync(repairCancellation.Token);
 
         var sincePurge = Stopwatch.StartNew();
         try
         {
-
-        await foreach (var batch in source.ReadAsync(G9CChangePosition.Start, stoppingToken).ConfigureAwait(false))
-        {
-            if (batch.IsSyncPoint)
+            await foreach (var batch in source.ReadAsync(G9CChangePosition.Start, stoppingToken).ConfigureAwait(false))
             {
-                await store.RecordSyncPointAsync(batch.SyncPoint!.Value, stoppingToken).ConfigureAwait(false);
-            }
-            else
-            {
-                if (batch.OriginClientId.HasValue)
+                store.ConsumerError = null;
+                await store.ConsumeAsync(source, batch, stoppingToken).ConfigureAwait(false);
+                if (sincePurge.Elapsed >= wal.SyncPointRetention)
                 {
-                    // Tracked synchronously by the push's own guarded triggers - recording it again would bump every
-                    // version and make the pushing device download its own rows back.
-                    G9CPostgresWalTelemetry.PushTransactionsSkipped.Add(1);
+                    await store.PurgeSyncPointsAsync(wal.SyncPointRetention, stoppingToken).ConfigureAwait(false);
+                    sincePurge.Restart();
                 }
-                else
-                {
-                    var rows = await store.ApplyWalBatchAsync(batch, stoppingToken).ConfigureAwait(false);
-                    G9CPostgresWalTelemetry.TransactionsApplied.Add(1);
-                    G9CPostgresWalTelemetry.RowsApplied.Add(rows);
-                }
-
-                // Only now, with the tracking rows committed, may the position advance (LES-0015).
-                await source.ConfirmAsync(batch.Position, stoppingToken).ConfigureAwait(false);
             }
-
-            if (sincePurge.Elapsed >= wal.SyncPointRetention)
-            {
-                await store.PurgeSyncPointsAsync(wal.SyncPointRetention, stoppingToken).ConfigureAwait(false);
-                sincePurge.Restart();
-            }
-        }
         }
         finally
         {
-            await rescanCancellation.CancelAsync().ConfigureAwait(false);
-            await rescan.ConfigureAwait(false);
+            await repairCancellation.CancelAsync().ConfigureAwait(false);
+            await repairs.ConfigureAwait(false);
         }
     }
 
-    private async Task RunRescanAsync(CancellationToken cancellationToken)
+    /// <summary>
+    ///     The pending rescan and the slots left to drop, tried again until both are done (ADR-0117). A failed rescan used to wait for the
+    ///     stream's next reconnect, which a healthy stream never needs.
+    /// </summary>
+    private async Task RunRepairsAsync(CancellationToken cancellationToken)
     {
-        try
+        var wal = store.Options.Wal;
+        var delay = wal.RetryDelay;
+        while (true)
         {
-            await store.RescanPendingAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // the consumer is stopping; the flag stays set and the next attach resumes the rescan
-        }
-        catch (Exception exception)
-        {
-            LogRescanFailed(_logger, exception);
+            try
+            {
+                if (store.IsWalMode) await store.RescanPendingAsync(cancellationToken).ConfigureAwait(false);
+                if (await store.DropOldSlotsAsync(cancellationToken).ConfigureAwait(false) == 0) return;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;   // the consumer is stopping; the flag stays set and the next attach resumes the rescan
+            }
+            catch (Exception exception)
+            {
+                store.ConsumerError = "rescan: " + exception.Message;
+                LogRescanFailed(_logger, exception, delay.TotalSeconds);
+            }
+
+            try
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            delay = Next(delay, wal);
         }
     }
+
+    private static TimeSpan Next(TimeSpan delay, G9CPostgresWalOptions wal) => TimeSpan.FromTicks(Math.Min(wal.MaxRetryDelay.Ticks, delay.Ticks * 2));
 
     [LoggerMessage(EventId = 7320, Level = LogLevel.Information, Message = "G9SyncData WAL consumer streaming from slot '{SlotName}', publication '{Publication}'")]
     private static partial void LogConsumerStarted(ILogger logger, string slotName, string publication);
@@ -151,6 +162,6 @@ internal sealed partial class G9CWalCaptureService(
     [LoggerMessage(EventId = 7321, Level = LogLevel.Warning, Message = "G9SyncData WAL consumer failed; reconnecting in {DelaySeconds} s")]
     private static partial void LogConsumerFailed(ILogger logger, Exception exception, double delaySeconds);
 
-    [LoggerMessage(EventId = 7322, Level = LogLevel.Error, Message = "G9SyncData rescan failed; it stays pending and resumes on the next attach")]
-    private static partial void LogRescanFailed(ILogger logger, Exception exception);
+    [LoggerMessage(EventId = 7322, Level = LogLevel.Error, Message = "G9SyncData rescan failed; it stays pending and is tried again in {DelaySeconds} s")]
+    private static partial void LogRescanFailed(ILogger logger, Exception exception, double delaySeconds);
 }

@@ -12,15 +12,24 @@
 Selected with `UsePostgreSql(dataSource, o => o.CaptureMode = G9EPostgresCaptureMode.WriteAheadLog)`. Trigger mode stays the
 library default because it needs nothing from the server. Design and evidence: ADR-0028 and its amendment.
 
-**At startup, in this order — the order is load-bearing:**
+**At startup, in this order (ADR-0117) — whatever records a change, something always does:**
 
-1. Verify `wal_level=logical`; refuse to start otherwise (a misconfigured server fails the deployment, never a push).
-2. Create the publication, or `ALTER PUBLICATION … SET TABLE` to match the model. Explicit table list only.
-3. Ensure the slot exists and is healthy. The installation remembers the slot it owned (`g9sync.install.wal_slot`), so a slot
-   that is **missing or invalidated** is recognised as a **capture gap** and a rescan is scheduled.
-4. **Seed** each table once: rows never tracked get a baseline at version 0 (never delivered to devices), tracked rows get
-   column hashes. This must happen AFTER the slot exists. It is a one-time full read of each synced table — budget for it on
-   the first start of a large table (thousands of rows per second; it is batched in 5,000-key transactions).
+1. Before anything is changed: `wal_level=logical`, and the slot name is free or this installation's own. ⛔ Slot names are unique in the
+   whole CLUSTER: give every database its own `Wal.SlotName`. A slot of another database, another plugin or another G9SyncData schema
+   refuses the start and names its owner.
+2. A table new to WAL mode, or whose columns changed, first gets **transitional** triggers: they record every writer.
+3. The publication is made to match the model, then the slot. What this start cannot vouch for (slot missing, lost, renamed; a table that
+   was not published) is written down as a **gap** before the slot is created, so a process killed anywhere hides nothing.
+4. **Seed**: a baseline at version 0 for rows never tracked (never sent to devices), column hashes for the others. One full read per table
+   while its writers go on: 43,000 rows/s measured on small rows. The sync service answers only afterwards — plan the first start.
+5. The triggers are **guarded**: other writers are left to the slot. Each table is locked for a moment; when a long transaction holds it,
+   it stays transitional (event 7317: complete, only dearer) and the next start finishes.
+
+Two nodes may start together: one does the work, the other waits. ⛔ Run all nodes with the same capture settings, and never leave a node of the
+OLD build running beside the new one when a deployment adds or changes synced columns or tables: the old node may hold the slot.
+
+**With `AutoInstall = false`** entering WAL mode takes two scripts: apply `GenerateInstallScriptAsync`, start, then generate and apply again
+(event 7317 asks for it). In between capture is complete. An install made before 1.10.0 needs the script applied once more.
 
 **While running:**
 
@@ -40,9 +49,14 @@ library default because it needs nothing from the server. Design and evidence: A
 - **Key-table statistics:** the service role must own the `g9sync` key tables (it creates them) or hold `MAINTAIN`, because a large
   key-set build runs `ANALYZE` on its table (ADR-0035). Without it, event 7336 is logged and large first downloads are slower.
 - **`G9CPostgresSyncStore.WaitForCaptureAsync(timeout)`** waits until every committed transaction has been recorded — for a
-  server-side write that must be visible on the next pull. Pushes never need it.
-- **Switching back to trigger mode** drops the installation's slot at startup (an unconsumed slot retains WAL forever) and
-  resets seeding.
+  server-side write that must be visible on the next pull — and until no rescan is pending. Pushes never need it.
+- **Readiness: `G9CPostgresSyncStore.GetCaptureStatusAsync()`** for the host's health check. `IsReady` = started, slot present and read by some
+  node, its WAL complete, every table seeded, no rescan pending; the other members say why not (`RetainedWalBytes`, `SafeWalBytes`,
+  `SlotsToDrop`, `LastConsumerError`). Same answer on every node. Not ready means late deliveries, never an unsafe push: report it as
+  degraded, do not take the node out of rotation. A failed rescan is tried again with back-off (event 7322).
+- **Switching back to trigger mode**: the full triggers are installed, the slot is read to its end (or, when it is lost, busy or unreachable,
+  every table is compared), then it is dropped. ⚠️ Keep the `Wal` settings for that start: without them only the comparison is possible. A slot
+  another process still reads is kept in `g9sync.install.wal_drop_slots` and dropped when it is free (event 7316 until then).
 
 **Metrics** (meter `G9SyncData.Server`): `g9sync.wal.transactions`, `g9sync.wal.rows`, `g9sync.wal.push_transactions_skipped`,
 `g9sync.wal.consumer_restarts` (alert on a sustained rate), `g9sync.wal.rescans` (alert on any), `g9sync.wal.capture_wait`
@@ -101,8 +115,6 @@ Application metrics: `g9sync.keyset.rebuilds` should stay near zero (a steady ra
 real downloads); `g9sync.keyset.build_duration` shows the cost of the scopes themselves; log event 7331 names a scope whose set
 exceeded `KeySets.WarnRows`.
 
----
-
 ## 6. Operational risks, honestly stated
 
 1. **A stalled consumer retains WAL, and unbounded retention can fill the disk and take the database
@@ -135,8 +147,6 @@ exceeded `KeySets.WarnRows`.
    Each is one `pg_class` entry created and dropped at commit, the same pattern the push staging tables already use; heavy
    reconciliation traffic adds catalog churn that autovacuum on `pg_class`/`pg_attribute` absorbs.
 
----
-
 ## 8. What the production/Ops team must prepare (send this section as-is)
 
 **Before the first deployment of G9SyncData with WAL capture:**
@@ -148,8 +158,7 @@ exceeded `KeySets.WarnRows`.
 3. **Set `max_slot_wal_keep_size`** to a value the WAL volume can absorb (we suggest starting at a size
    equal to ~2 hours of peak WAL generation, measured on the instance). This one is a reload, not a
    restart. **Do not leave it unlimited.**
-4. **Create the role** `g9sync_replicator` (LOGIN + REPLICATION), grant CONNECT/USAGE/SELECT on the
-   synced tables only, and put the password in the existing secret store. The application's existing role
+4. **Create the role** `g9sync_replicator` (LOGIN + REPLICATION, CONNECT on the database, nothing else), and put the password in the existing secret store. The application's existing role
    needs **no** new privilege (measured, §4).
 4b. **Decide who owns the publication.** Either the sync service's role owns the synced tables, or Ops runs
    `CREATE PUBLICATION g9sync FOR TABLE <the synced tables>;` once and we deploy with `AutoInstall = false`.
@@ -174,8 +183,6 @@ other writer they cost **+1.2%** on a 200,000-row bulk insert (measured; an ungu
 tables; all tracking lives in the `g9sync` schema. The first start in WAL mode reads every synced table once
 (seeding) — schedule that start, like the restart in (1).
 
----
-
 ## 9. Runbook
 
 **A slot is holding too much WAL (`retained_wal` rising, `wal_status = extended`)**
@@ -191,13 +198,18 @@ No manual step is required: the service drops and re-creates it and rescans (`g9
 7311/7313). Watch `g9sync.install.wal_rescan_pending` return to `false`. Record the incident — repeated occurrences mean
 `max_slot_wal_keep_size` is too small for the real outage profile.
 
+**A copy of the database beside its original (production restored onto a development cluster)**
+Give the copy its own `Wal.SlotName`; with the original's name the start is refused. The copy then makes its own slot and rescans. It never
+touches the original's slot, although it remembers its name. Devices of the copy reconcile once (new epoch).
+
 **After a failover, restore, or major-version upgrade**
 Assume the slot is gone. Start the service: with `AutoInstall` it re-creates the publication and the slot and
 rescans the gap; without it, re-create the publication first. Verify decoding with the probe in §10. A **restored**
 database also carries `g9sync.install.wal_slot` from its source, which is exactly what makes the rescan happen.
 
 **Rolling back the whole thing**
-Set `wal_level=replica`, restart, drop the publication. The trigger change source can then be selected
-in configuration. No application data is affected in either direction.
+FIRST start the service with `CaptureMode.Triggers` and the old `Wal` settings, so that it reads and drops the slot; check
+`GetCaptureStatusAsync().SlotsToDrop` is empty. Then drop the publication, set `wal_level=replica`, restart (PostgreSQL does not start with a
+logical slot left over). No application data is affected in either direction.
 
 ---
