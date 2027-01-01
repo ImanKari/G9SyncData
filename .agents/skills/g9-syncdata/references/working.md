@@ -25,7 +25,7 @@ shortcut disagree, the rule wins.
    effects are green — the full matrix only for releases and cross-cutting changes.
 3. `dotnet build G9SyncData.slnx` clean (warnings are errors, AOT and trim analyzers included).
 4. The knowledge: the reference that owns the topic, a decision row for a decision (`decisions-4.md`), a lesson for a
-   surprise (`lessons-3.md`), `node scripts/skills.mjs` green.
+   surprise (`lessons-4.md`), `node scripts/skills.mjs` green.
 5. Committed on `main` with a message another agent can follow; released when shipped code changed (`release.md`).
 
 ## Naming (G9 family convention)

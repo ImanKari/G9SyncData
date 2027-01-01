@@ -2,6 +2,7 @@ using System.Diagnostics;
 using G9SyncData.Server.Capture;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 
 namespace G9SyncData.Server.PostgreSql.Capture;
 
@@ -42,7 +43,7 @@ internal sealed partial class G9CWalCaptureService(
                 return;
             }
 
-            await RunRepairsAsync(stoppingToken).ConfigureAwait(false);
+            await RunRepairsAsync(null, stoppingToken).ConfigureAwait(false);
             return;
         }
 
@@ -90,17 +91,16 @@ internal sealed partial class G9CWalCaptureService(
 
         LogConsumerStarted(_logger, wal.SlotName, wal.PublicationName);
 
-        // A pending rescan runs beside the stream: both record current state with the same idempotent statement, so their
+        // Repairs run beside the stream: a rescan and the consumer record current state with the same idempotent statement, so their
         // order does not matter, and the slot already covers every change made while the rescan runs.
         using var repairCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var repairs = RunRepairsAsync(repairCancellation.Token);
+        var repairs = RunRepairsAsync(source, repairCancellation.Token);
 
         var sincePurge = Stopwatch.StartNew();
         try
         {
             await foreach (var batch in source.ReadAsync(G9CChangePosition.Start, stoppingToken).ConfigureAwait(false))
             {
-                store.ConsumerError = null;
                 await store.ConsumeAsync(source, batch, stoppingToken).ConfigureAwait(false);
                 if (sincePurge.Elapsed >= wal.SyncPointRetention)
                 {
@@ -108,6 +108,12 @@ internal sealed partial class G9CWalCaptureService(
                     sincePurge.Restart();
                 }
             }
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UndefinedObject)
+        {
+            // The slot is older than the publication: PostgreSQL before 18 can never decode what lies between them.
+            await store.GiveUpUndecodableSlotAsync(stoppingToken).ConfigureAwait(false);
+            throw;
         }
         finally
         {
@@ -117,10 +123,11 @@ internal sealed partial class G9CWalCaptureService(
     }
 
     /// <summary>
-    ///     The pending rescan and the slots left to drop, tried again until both are done (ADR-0117). A failed rescan used to wait for the
-    ///     stream's next reconnect, which a healthy stream never needs.
+    ///     What a start or a gap left to do, tried again until nothing is left (ADR-0117): the pending rescan, the tables still recorded by
+    ///     transitional triggers, the slots to drop. The first two belong to the process that reads the slot (ADR-0118): a node standing by
+    ///     must not declare a gap repaired, or leave a table to the slot, while another build - which may not know the table - reads it.
     /// </summary>
-    private async Task RunRepairsAsync(CancellationToken cancellationToken)
+    private async Task RunRepairsAsync(G9CLogicalReplicationChangeSource? source, CancellationToken cancellationToken)
     {
         var wal = store.Options.Wal;
         var delay = wal.RetryDelay;
@@ -128,8 +135,20 @@ internal sealed partial class G9CWalCaptureService(
         {
             try
             {
-                if (store.IsWalMode) await store.RescanPendingAsync(cancellationToken).ConfigureAwait(false);
-                if (await store.DropOldSlotsAsync(cancellationToken).ConfigureAwait(false) == 0) return;
+                while (source is not null && !await store.IsReadByAsync(source, cancellationToken).ConfigureAwait(false))
+                {
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                }
+
+                var done = true;
+                if (source is not null)
+                {
+                    await store.RescanPendingAsync(cancellationToken).ConfigureAwait(false);
+                    store.ConsumerError = null;
+                    done = await store.GuardTransitionalAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (await store.DropOldSlotsAsync(cancellationToken).ConfigureAwait(false) == 0 && done) return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

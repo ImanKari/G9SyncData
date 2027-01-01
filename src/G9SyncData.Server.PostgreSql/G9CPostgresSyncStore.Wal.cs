@@ -110,6 +110,9 @@ public sealed partial class G9CPostgresSyncStore
 
     private bool _walInstalled;
 
+    /// <summary>Every transaction from this one on is decoded with the publication of this model; older ones may leave its new tables out.</summary>
+    private string? _publishedFrom;
+
     private async Task InitializeWalAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         var states = await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -131,7 +134,7 @@ public sealed partial class G9CPostgresSyncStore
         if (states.Values.All(s => s.Guarded)) return;
 
         // Decoding a transaction that was running when the publication changed may still leave the new tables out.
-        var horizon = await ScalarAsync<string>(connection, null, "SELECT pg_current_xact_id()::text", cancellationToken).ConfigureAwait(false);
+        _publishedFrom = await CurrentTransactionAsync(connection, cancellationToken).ConfigureAwait(false);
 
         var gap = false;
         if (tables.Any(t => states[t.TableId].OldColumns is not null))
@@ -160,13 +163,61 @@ public sealed partial class G9CPostgresSyncStore
             return;
         }
 
-        if (!await WaitForOlderTransactionsAsync(connection, horizon, cancellationToken).ConfigureAwait(false))
+        // Who reads the slot now may be the build before this one (ADR-0118). It drops what it does not know - a new table, a new column - and
+        // confirms it, so these tables are left to the slot only by the process that reads it: GuardTransitionalAsync.
+        var reason = await ReadSlotAsync(connection, _options.Wal.SlotName, cancellationToken).ConfigureAwait(false) is { Active: true }
+            ? "another process reads the slot; this is finished when a node of this build reads it"
+            : await WaitForOlderTransactionsAsync(connection, _publishedFrom, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false)
+                ? null
+                : "a transaction older than this start is still open; this is finished when it ends";
+        foreach (var table in transitional)
         {
-            foreach (var table in transitional) LogStillTransitional(_logger, table.Model.LogicalName, "a transaction older than this start is still open; the next start tries again");
-            return;
+            if (reason is null) await GuardTableAsync(connection, table, attempts: 3, cancellationToken).ConfigureAwait(false);
+            else LogStillTransitional(_logger, table.Model.LogicalName, reason);
+        }
+    }
+
+    private Task<string> CurrentTransactionAsync(NpgsqlConnection connection, CancellationToken cancellationToken) =>
+        ScalarAsync<string>(connection, null, "SELECT pg_current_xact_id()::text", cancellationToken);
+
+    /// <summary>This process reads the slot: nobody else can, and what it does not know is not skipped by anybody.</summary>
+    internal async Task<bool> IsReadByAsync(G9CLogicalReplicationChangeSource source, CancellationToken cancellationToken)
+    {
+        if (source.IsStreaming) return true;
+        if (source.ProcessId is not { } process) return false;
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await ScalarAsync<bool>(connection, null, "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = @g9_slot AND active_pid = @g9_pid)", cancellationToken,
+            P("g9_slot", NpgsqlDbType.Text, _options.Wal.SlotName), P("g9_pid", NpgsqlDbType.Integer, process)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Leaves the tables a start could not finish to the slot; true when none is left. Only for the process that reads the slot, which is
+    ///     what makes it safe (ADR-0118). One short attempt a call: the caller comes back.
+    /// </summary>
+    internal async Task<bool> GuardTransitionalAsync(CancellationToken cancellationToken)
+    {
+        if (!_options.AutoInstall) return true;   // the second script does it
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if ((await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false)).Values.All(s => s.Guarded)) return true;
+
+        await using var transition = await LockTransitionAsync(connection, cancellationToken).ConfigureAwait(false);
+        var states = await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        // A node of another build that started meanwhile made the publication its own.
+        var dependent = _tables.Values.Where(t => states[t.TableId].Guarded || states[t.TableId].OldColumns is not null).ToList();
+        if (await EnsurePublicationAsync(connection, dependent, cancellationToken).ConfigureAwait(false) || _publishedFrom is null)
+        {
+            _publishedFrom = await CurrentTransactionAsync(connection, cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (var table in transitional) await GuardTableAsync(connection, table, cancellationToken).ConfigureAwait(false);
+        if (!await WaitForOlderTransactionsAsync(connection, _publishedFrom, TimeSpan.Zero, cancellationToken).ConfigureAwait(false)) return false;
+        var done = true;
+        foreach (var table in _tables.Values.Where(t => states[t.TableId] is { Guarded: false, Seeded: true, OldColumns: null }).OrderBy(t => t.Model.Order))
+        {
+            done &= await GuardTableAsync(connection, table, attempts: 1, cancellationToken).ConfigureAwait(false);
+        }
+
+        return done && !await IsRescanPendingAsync(connection, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Sets the flag and counts the request, so a rescan already running does not clear one that came after it.</summary>
@@ -203,14 +254,14 @@ public sealed partial class G9CPostgresSyncStore
 
     /// <summary>
     ///     Leaves the table's other writers to the slot. The lock this takes on the table waits for writers in flight, so each of them is
-    ///     recorded by the old triggers or decoded after them.
+    ///     recorded by the old triggers or decoded after them. False when somebody holds the table: it stays transitional, which is complete.
     /// </summary>
-    private async Task GuardTableAsync(NpgsqlConnection connection, PgTable table, CancellationToken cancellationToken)
+    private async Task<bool> GuardTableAsync(NpgsqlConnection connection, PgTable table, int attempts, CancellationToken cancellationToken)
     {
         var capture = PgCaptureSql.Capture(table, _schema, _options);
         try
         {
-            await InstallAsync(connection, 10, async transaction =>
+            await InstallAsync(connection, attempts, async transaction =>
             {
                 await ExecuteAsync(connection, transaction, $"LOCK TABLE {table.BaseName} IN ACCESS EXCLUSIVE MODE", cancellationToken).ConfigureAwait(false);
                 await ExecuteAsync(connection, transaction, capture, cancellationToken).ConfigureAwait(false);
@@ -218,15 +269,17 @@ public sealed partial class G9CPostgresSyncStore
                     P("g9_hash", NpgsqlDbType.Text, HashOf(capture)), P("g9_id", NpgsqlDbType.Integer, table.TableId)).ConfigureAwait(false);
             }, cancellationToken).ConfigureAwait(false);
             LogTableLive(_logger, table.Model.LogicalName);
+            return true;
         }
         catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected)
         {
-            LogStillTransitional(_logger, table.Model.LogicalName, "a long transaction holds the table; the next start tries again");
+            LogStillTransitional(_logger, table.Model.LogicalName, "a long transaction holds the table; it is tried again");
+            return false;
         }
     }
 
-    /// <summary>Waits until every transaction of this database that began writing before <paramref name="xid" /> has ended; false after a minute.</summary>
-    private async Task<bool> WaitForOlderTransactionsAsync(NpgsqlConnection connection, string xid, CancellationToken cancellationToken)
+    /// <summary>Waits until every transaction of this database that began writing before <paramref name="xid" /> has ended; false when <paramref name="patience" /> is over.</summary>
+    private async Task<bool> WaitForOlderTransactionsAsync(NpgsqlConnection connection, string xid, TimeSpan patience, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
         while (true)
@@ -239,7 +292,7 @@ public sealed partial class G9CPostgresSyncStore
                                                AND d.database = (SELECT oid FROM pg_database WHERE datname = current_database())))
                 """, cancellationToken, P("g9_xid", NpgsqlDbType.Text, xid)).ConfigureAwait(false);
             if (!older) return true;
-            if (stopwatch.Elapsed > TimeSpan.FromMinutes(1)) return false;
+            if (stopwatch.Elapsed >= patience) return false;
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -402,7 +455,8 @@ public sealed partial class G9CPostgresSyncStore
 
     // ================================================================ publication and slot
 
-    private async Task EnsurePublicationAsync(NpgsqlConnection connection, IReadOnlyList<PgTable> dependent, CancellationToken cancellationToken)
+    /// <summary>Makes the publication name this model's tables; true when it had to be changed.</summary>
+    private async Task<bool> EnsurePublicationAsync(NpgsqlConnection connection, IReadOnlyList<PgTable> dependent, CancellationToken cancellationToken)
     {
         var publication = _options.Wal.PublicationName;
         var names = _tables.Values.OrderBy(t => t.TableId).Select(t => t.BaseName).ToArray();
@@ -415,15 +469,17 @@ public sealed partial class G9CPostgresSyncStore
                 $"Publication '{publication}' does not exist and AutoInstall is off. Create it with: CREATE PUBLICATION {PgNames.Quote(publication)} FOR TABLE {tableList};");
         }
 
-        // Compared first: an unchanged list needs no DDL. pg_publication_tables covers what the DBA made with ALL TABLES or a schema.
+        // Compared first: an unchanged list needs no DDL. pg_publication_tables covers what the DBA made with ALL TABLES or a schema; its
+        // names are looked up in the catalog, because to_regclass refuses a schema this role may not use.
         var missing = await ReadTextsAsync(connection, null, """
             SELECT n FROM unnest(@g9_tables::text[]) AS n WHERE to_regclass(n)::oid NOT IN (
                 SELECT r.prrelid FROM pg_publication_rel AS r JOIN pg_publication AS p ON p.oid = r.prpubid WHERE p.pubname = @g9_name
-                UNION SELECT to_regclass(format('%I.%I', t.schemaname, t.tablename))::oid FROM pg_publication_tables AS t WHERE t.pubname = @g9_name)
+                UNION SELECT c.oid FROM pg_publication_tables AS t JOIN pg_namespace AS s ON s.nspname = t.schemaname
+                      JOIN pg_class AS c ON c.relnamespace = s.oid AND c.relname = t.tablename WHERE t.pubname = @g9_name)
             """, cancellationToken, P("g9_tables", NpgsqlDbType.Array | NpgsqlDbType.Text, names), P("g9_name", NpgsqlDbType.Text, publication)).ConfigureAwait(false);
         if (!_options.AutoInstall)
         {
-            if (missing.Count == 0) return;
+            if (missing.Count == 0) return false;
             throw new G9CSyncException(G9SyncErrorCodes.ModelInvalid,
                 $"Publication '{publication}' lacks {string.Join(", ", missing)}: their changes would never arrive. AutoInstall is off; run: " +
                 $"ALTER PUBLICATION {PgNames.Quote(publication)} ADD TABLE {string.Join(", ", missing)};");
@@ -433,7 +489,7 @@ public sealed partial class G9CPostgresSyncStore
             "SELECT EXISTS (SELECT 1 FROM pg_publication_rel AS r JOIN pg_publication AS p ON p.oid = r.prpubid WHERE p.pubname = @g9_name " +
             "AND r.prrelid NOT IN (SELECT to_regclass(n)::oid FROM unnest(@g9_tables::text[]) AS n))", cancellationToken,
             P("g9_tables", NpgsqlDbType.Array | NpgsqlDbType.Text, names), P("g9_name", NpgsqlDbType.Text, publication)).ConfigureAwait(false);
-        if (exists && missing.Count == 0 && !surplus) return;
+        if (exists && missing.Count == 0 && !surplus) return false;
 
         // Explicit table list, never FOR ALL TABLES (.agents/skills/g9-syncdata-host/references/postgresql-setup.md "Settings reference"). SET TABLE keeps it in step with the model.
         var ddl = exists
@@ -452,6 +508,7 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         LogPublicationReady(_logger, publication, _tables.Count);
+        return true;
     }
 
     /// <summary>The slot as this database sees it, or null when there is none of that name. Throws when the name belongs to somebody else.</summary>
@@ -484,7 +541,10 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         var state = await ReadSlotAsync(connection, slot, cancellationToken).ConfigureAwait(false);
-        if (same && state is { Healthy: true }) return;
+
+        // A slot somebody reads is for that reader to judge (ADR-0118): one that fell behind ('unreserved') may still catch up, and PostgreSQL
+        // ends the reader of a slot it invalidates, which then comes back here.
+        if (same && state is { Healthy: true } or { Active: true }) return;
 
         await ExecuteAsync(connection, null,
             $"UPDATE {_schema}.install SET wal_rescan_pending = wal_rescan_pending OR @g9_gap, wal_rescan_seq = wal_rescan_seq + CASE WHEN @g9_gap THEN 1 ELSE 0 END, " +
@@ -559,6 +619,25 @@ public sealed partial class G9CPostgresSyncStore
             if (stopwatch.Elapsed >= patience) return reason;
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    ///     The slot holds changes older than the publication: somebody dropped the publication and it was made again. PostgreSQL before 18
+    ///     fails on them for ever, so the slot is given up as a gap (ADR-0118); the next attach makes a new one and rescans.
+    /// </summary>
+    internal async Task GiveUpUndecodableSlotAsync(CancellationToken cancellationToken)
+    {
+        var slot = _options.Wal.SlotName;
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transition = await LockTransitionAsync(connection, cancellationToken).ConfigureAwait(false);
+        var ours = await ScalarAsync<bool>(connection, null,
+            $"SELECT EXISTS (SELECT 1 FROM {_schema}.install WHERE id = 1 AND wal_slot = @g9_slot) AND EXISTS (SELECT 1 FROM pg_publication WHERE pubname = @g9_name)", cancellationToken,
+            P("g9_slot", NpgsqlDbType.Text, slot), P("g9_name", NpgsqlDbType.Text, _options.Wal.PublicationName)).ConfigureAwait(false);
+        if (!ours || await ReadSlotAsync(connection, slot, cancellationToken).ConfigureAwait(false) is null) return;
+
+        await ExecuteAsync(connection, null, RequestRescanSql, cancellationToken).ConfigureAwait(false);
+        LogSlotUndecodable(_logger, slot, _options.Wal.PublicationName);
+        if (await DropSlotAsync(connection, slot, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false) is { } reason) LogSlotNotDropped(_logger, slot, reason);
     }
 
     /// <summary>Drops the slots this installation stopped using; returns how many are left, because a process still reads them.</summary>
@@ -1096,6 +1175,10 @@ public sealed partial class G9CPostgresSyncStore
 
     [LoggerMessage(EventId = 7319, Level = LogLevel.Warning, Message = "G9SyncData could not read slot '{SlotName}' to its end; the tables are compared instead")]
     private static partial void LogDrainFailed(ILogger logger, Exception? exception, string slotName);
+
+    [LoggerMessage(EventId = 7325, Level = LogLevel.Warning,
+        Message = "G9SyncData gives up replication slot '{SlotName}': publication '{Publication}' was dropped and made again, and the changes before it cannot be decoded. A new slot and a rescan repair it")]
+    private static partial void LogSlotUndecodable(ILogger logger, string slotName, string publication);
 
     [LoggerMessage(EventId = 7324, Level = LogLevel.Warning,
         Message = "PostgreSQL {Version} has a defect that makes logical decoding very slow, or run out of memory, when many devices push at once. Update to the next minor release before using WAL capture in production")]

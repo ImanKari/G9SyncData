@@ -43,6 +43,12 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
     private long _lastStatusSentTimestamp;
     private bool _statusUnsent;
 
+    /// <summary>The server process that serves the stream: the slot's <c>active_pid</c> once the stream has started.</summary>
+    internal int? ProcessId => _connection?.ProcessID;
+
+    /// <summary>The stream has delivered something, so it has certainly started.</summary>
+    internal bool IsStreaming { get; private set; }
+
     public G9CLogicalReplicationChangeSource(G9CSyncServerModel model, G9CLogicalReplicationOptions options,
         ILogger<G9CLogicalReplicationChangeSource> logger)
     {
@@ -148,6 +154,7 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
                            .ConfigureAwait(false))
         {
             G9CChangeBatch? batch = null;
+            IsStreaming = true;
 
             switch (message)
             {
@@ -260,7 +267,6 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
             _statusUnsent = false;
             return;
         }
-
 
         var lsn = ParsePosition(position);
         if (lsn <= _lastConfirmed) return;

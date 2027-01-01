@@ -22,11 +22,13 @@ library default because it needs nothing from the server. Design and evidence: A
    was not published) is written down as a **gap** before the slot is created, so a process killed anywhere hides nothing.
 4. **Seed**: a baseline at version 0 for rows never tracked (never sent to devices), column hashes for the others. One full read per table
    while its writers go on: 43,000 rows/s measured on small rows. The sync service answers only afterwards — plan the first start.
-5. The triggers are **guarded**: other writers are left to the slot. Each table is locked for a moment; when a long transaction holds it,
-   it stays transitional (event 7317: complete, only dearer) and the next start finishes.
+5. The triggers are **guarded**: other writers are left to the slot. Each table is locked for a moment. While a long transaction holds it, or
+   another process (the old build of a rolling deployment) reads the slot, it stays transitional (event 7317: complete, only dearer); the
+   node that reads the slot next finishes it by itself (event 7323).
 
-Two nodes may start together: one does the work, the other waits. ⛔ Run all nodes with the same capture settings, and never leave a node of the
-OLD build running beside the new one when a deployment adds or changes synced columns or tables: the old node may hold the slot.
+Two nodes may start together: one does the work, the other waits. A rolling deployment that adds tables or columns is safe: the new build leaves
+them to the slot only once it reads the slot itself (ADR-0118). ⛔ Run all nodes with the same capture settings, and do not start the OLD build
+again beside the new one after that: it drops changes of tables it does not know. After a full rollback the next new start rescans them.
 
 **With `AutoInstall = false`** entering WAL mode takes two scripts: apply `GenerateInstallScriptAsync`, start, then generate and apply again
 (event 7317 asks for it). In between capture is complete. An install made before 1.10.0 needs the script applied once more.
@@ -201,6 +203,8 @@ No manual step is required: the service drops and re-creates it and rescans (`g9
 **A copy of the database beside its original (production restored onto a development cluster)**
 Give the copy its own `Wal.SlotName`; with the original's name the start is refused. The copy then makes its own slot and rescans. It never
 touches the original's slot, although it remembers its name. Devices of the copy reconcile once (new epoch).
+
+**The publication was dropped** — make it again (with `AutoInstall` a restart does). The service gives up the slot (event 7325) and rescans.
 
 **After a failover, restore, or major-version upgrade**
 Assume the slot is gone. Start the service: with `AutoInstall` it re-creates the publication and the slot and

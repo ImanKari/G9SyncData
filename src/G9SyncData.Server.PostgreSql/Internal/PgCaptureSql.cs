@@ -507,15 +507,24 @@ internal static class PgCaptureSql
 
     /// <summary>
     ///     Runs BEFORE another capture script replaces the table's: its hashes have to be made again, and when its triggers were guarded -
-    ///     other writers were recorded only by the consumer - the columns those hashes describe are kept, which marks the table as one
-    ///     whose slot has to be read to the end first (ADR-0117). Nothing happens when one of <paramref name="keep" /> is installed.
-    ///     The table is locked before its tracking: a writer takes them in that order, and the other way round is a deadlock (LES-0120).
+    ///     other writers were recorded only by the consumer - or a gap still waits for its rescan, the columns those hashes describe are
+    ///     kept. That marks the table as one whose slot has to be read to the end, or whose rows have to be compared, first (ADR-0117,
+    ///     ADR-0118). Nothing happens when one of <paramref name="keep" /> is installed.
+    ///     The table is locked before its tracking: a writer takes them in that order, and the other way round is a deadlock (LES-0120). A
+    ///     first install creates triggers and drops none, so it locks out writers only and never waits for a report or a backup.
     /// </summary>
     public static string BeforeReplace(PgTable table, string schema, G9CPostgresSyncOptions options, params string[] keep) => $"""
-        LOCK TABLE {table.BaseName} IN ACCESS EXCLUSIVE MODE;
+        DO $g9$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = to_regclass({PgNames.Literal(table.BaseName)}) AND g.tgname = {PgNames.Literal(options.Schema + "_ins")}) THEN
+                LOCK TABLE {table.BaseName} IN ACCESS EXCLUSIVE MODE;
+            ELSE
+                LOCK TABLE {table.BaseName} IN SHARE ROW EXCLUSIVE MODE;
+            END IF;
+        END $g9$;
         UPDATE {schema}.tables SET wal_seeded = false, wal_old_columns = CASE
                 WHEN EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = to_regclass({PgNames.Literal(table.BaseName)})
                                 AND g.tgname = {PgNames.Literal(options.Schema + "_ins")} AND g.tgqual IS NOT NULL)
+                    OR (wal_seeded AND EXISTS (SELECT 1 FROM {schema}.install AS i WHERE i.id = 1 AND i.wal_rescan_pending))
                 THEN coalesce(wal_old_columns, columns) ELSE wal_old_columns END
             WHERE schema_name = {PgNames.Literal(table.Model.Schema)} AND table_name = {PgNames.Literal(table.Model.Name)}
               AND coalesce(capture_hash, '') NOT IN ({string.Join(", ", keep.Select(PgNames.Literal))});

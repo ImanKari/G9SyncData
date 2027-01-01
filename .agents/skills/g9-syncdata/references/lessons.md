@@ -1,7 +1,7 @@
 # Lessons LES-0013 … LES-0045 and the early ones
 
 What cost time once, as a rule with its reason, so the next agent does not pay twice. Code and tests cite these ids. The
-rest: `lessons-2.md` (LES-0046 … 0070), `lessons-3.md` (LES-0071 …). A new surprise gets the next free id in the newest
+rest: `lessons-2.md` (LES-0046 … 0070), `lessons-3.md` (LES-0071 … 0116), `lessons-4.md` (LES-0117 …). A new surprise gets the next free id in the newest
 file: the rule, the cause in one or two sentences, the test that now holds it. Full stories stay in Git history.
 
 ## Early (2026-09-15/16, no id)

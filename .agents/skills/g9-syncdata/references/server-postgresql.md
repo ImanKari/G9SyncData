@@ -107,7 +107,8 @@ write the same tracking rows. The whole integration suite runs in both modes to 
 hashes) or guarded (= the text of 1.9.1). `RegisterTableAsync` installs only the transitional one; `GuardTableAsync` the other, after slot, seeding and
 the end of older transactions. `tables.wal_old_columns` not NULL = it was guarded and its hashes describe those columns: read the slot to its end
 (`DrainSlotAsync`), then rehash silently. `install.wal_rescan_pending` + `wal_rescan_seq` = a gap, committed before the new slot; `wal_drop_slots` =
-slots to drop when free. ⛔ Every writer of tracking rows locks them first and reads the base table in the NEXT statement.
+slots to drop when free. ⛔ Every writer of tracking rows locks them first and reads the base table in the NEXT statement. ⛔ Only the process that
+reads the slot rescans and guards (`IsReadByAsync`, `GuardTransitionalAsync`, ADR-0118): who stands by may stand beside an older build.
 
 Code: `G9CPostgresSyncStore.Wal.cs` (startup, seeding, rescans, the push pre-check, `WaitForCaptureAsync`),
 `Capture/G9CWalCaptureService.cs` (the consumer), `Capture/G9CLogicalReplicationChangeSource.cs` (pgoutput decoding) and

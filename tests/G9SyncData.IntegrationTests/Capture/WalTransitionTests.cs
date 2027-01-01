@@ -510,7 +510,7 @@ public sealed class WalTransitionTests(ITestOutputHelper output)
 
     // ================================================================ helpers
 
-    private static async Task<(Guid Site, SyncClient Client, IReadOnlyList<Guid> Pots)> DeviceAsync(SyncHarness harness, int pots)
+    internal static async Task<(Guid Site, SyncClient Client, IReadOnlyList<Guid> Pots)> DeviceAsync(SyncHarness harness, int pots)
     {
         var site = Guid.NewGuid();
         await harness.InsertSiteAsync(site, "North");
@@ -574,7 +574,7 @@ public sealed class WalTransitionTests(ITestOutputHelper output)
         }
     }
 
-    private static async Task<IAsyncDisposable> HoldSlotAsync(SyncHarness harness)
+    internal static async Task<IAsyncDisposable> HoldSlotAsync(SyncHarness harness)
     {
         var settings = new NpgsqlConnectionStringBuilder(PgTestServer.AdminConnectionString) { Database = harness.SlotName, Pooling = false };
         var connection = new Npgsql.Replication.LogicalReplicationConnection(settings.ConnectionString);
@@ -609,24 +609,24 @@ public sealed class WalTransitionTests(ITestOutputHelper output)
         }
     }
 
-    private static Task<bool> SlotExistsAsync(SyncHarness harness, string slot) =>
+    internal static Task<bool> SlotExistsAsync(SyncHarness harness, string slot) =>
         harness.ScalarServerAsync<bool>("SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)", slot);
 
     /// <summary>A server write that does not wait for capture.</summary>
-    private static async Task RawAsync(SyncHarness harness, string sql, params object[] args)
+    internal static async Task RawAsync(SyncHarness harness, string sql, params object[] args)
     {
         await using var connection = await harness.DataSource.OpenConnectionAsync();
         await OnAsync(connection, null, sql, args);
     }
 
-    private static async Task<object?> OnAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, string sql, params object[] args)
+    internal static async Task<object?> OnAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, string sql, params object[] args)
     {
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         foreach (var arg in args) command.Parameters.Add(new NpgsqlParameter { Value = arg });
         return await command.ExecuteScalarAsync();
     }
 
-    private static async Task UntilAsync(Func<Task<bool>> condition)
+    internal static async Task UntilAsync(Func<Task<bool>> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
