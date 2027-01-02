@@ -104,11 +104,12 @@ write the same tracking rows. The whole integration suite runs in both modes to 
 | After an outage | nothing to recover | a capture gap is repaired by a rescan (only changed rows move) |
 
 **Entering, leaving and changing (ADR-0117).** `tables.capture_hash` says which of two scripts a table has: transitional (every writer, with
-hashes) or guarded (= the text of 1.9.1). `RegisterTableAsync` installs only the transitional one; `GuardTableAsync` the other, after slot, seeding and
-the end of older transactions. `tables.wal_old_columns` not NULL = it was guarded and its hashes describe those columns: read the slot to its end
+hashes) or guarded (= the text of 1.9.1). `RegisterTableAsync` installs only the transitional one; the slot's reader the other (`GuardTransitionalAsync`), after
+slot, seeding and the end of older transactions. `tables.wal_old_columns` not NULL = it was guarded and its hashes describe those columns: read the slot to its end
 (`DrainSlotAsync`), then rehash silently. `install.wal_rescan_pending` + `wal_rescan_seq` = a gap, committed before the new slot; `wal_drop_slots` =
-slots to drop when free. ⛔ Every writer of tracking rows locks them first and reads the base table in the NEXT statement. ⛔ Only the process that
-reads the slot rescans and guards (`IsReadByAsync`, `GuardTransitionalAsync`, ADR-0118): who stands by may stand beside an older build.
+slots to drop when free. ⛔ Every writer of tracking rows locks them first and reads the base table in the NEXT statement. ⛔ Two builds may run at once (ADR-0118):
+only the slot's reader rescans and guards, and only tables with its OWN script; before its first transaction it marks the tables others guarded
+(`MarkUnknownAsync`: `wal_seeded = false` on a guarded table = "read past, compare it"), and `TakeOverAsync` of the next reader that knows them asks for the rescan.
 
 Code: `G9CPostgresSyncStore.Wal.cs` (startup, seeding, rescans, the push pre-check, `WaitForCaptureAsync`),
 `Capture/G9CWalCaptureService.cs` (the consumer), `Capture/G9CLogicalReplicationChangeSource.cs` (pgoutput decoding) and

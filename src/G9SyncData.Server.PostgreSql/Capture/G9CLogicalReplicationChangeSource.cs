@@ -46,6 +46,9 @@ public sealed partial class G9CLogicalReplicationChangeSource : IG9ChangeSource
     /// <summary>The server process that serves the stream: the slot's <c>active_pid</c> once the stream has started.</summary>
     internal int? ProcessId => _connection?.ProcessID;
 
+    /// <summary>This reader has taken a transaction from the slot: whatever it does not know before it is gone for the others.</summary>
+    internal bool HasConfirmed => _lastConfirmed != default;
+
     /// <summary>The stream has delivered something, so it has certainly started.</summary>
     internal bool IsStreaming { get; private set; }
 

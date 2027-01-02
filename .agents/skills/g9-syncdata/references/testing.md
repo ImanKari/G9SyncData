@@ -129,8 +129,9 @@ predate WAL mode, and a capture gap repaired by a rescan. `Capture/LogicalReplic
 decoding itself, including that an unconfirmed batch is redelivered (LES-0015).
 
 `Capture/WalTransitionTests` covers entering and leaving WAL mode (ADR-0117): kills, foreign and busy slots, new columns, roles, scripts, and
-writers that never stop through every change. `Capture/WalGapTests` (ADR-0118): an old build that still reads the slot, a gap pending when the mode
-changes, a dropped publication, a first install beside a reader. A slot that is `unreserved` but read needs a server of its own
+writers that never stop through every change. `Capture/WalGapTests` (ADR-0118): two builds beside each other (`Two_builds_that_take_the_slot_…` in random order:
+`G9SYNC_WAL_SEED` replays, `G9SYNC_WAL_ROUNDS` lengthens; run 50 seeds after any change here), a gap pending when the mode changes, a dropped
+publication, a first install beside a reader. A slot that is `unreserved` but read needs a server of its own
 (`-c max_slot_wal_keep_size=48MB`), so no test covers it: hold the slot, write 100 MB, start a second server. No test is expected to fail in WAL mode. `CursorBatchTests` and `LinkStateTests` (a stalled stream) may fail once beside others: rerun them alone.
 On Windows `snapshotFiles.test.ts` (Lynx) may find `E.SQLITE.tmp` right after a delete, also on a released version: no code of ours makes it; rerun.
 

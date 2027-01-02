@@ -143,6 +143,7 @@ internal sealed partial class G9CWalCaptureService(
                 var done = true;
                 if (source is not null)
                 {
+                    await store.TakeOverAsync(cancellationToken).ConfigureAwait(false);
                     await store.RescanPendingAsync(cancellationToken).ConfigureAwait(false);
                     store.ConsumerError = null;
                     done = await store.GuardTransitionalAsync(cancellationToken).ConfigureAwait(false);

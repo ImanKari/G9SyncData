@@ -162,6 +162,13 @@ internal sealed class SyncHarness : IAsyncDisposable
             // In WAL mode nothing may be written before the slot exists and the consumer is streaming: a change committed
             // before the slot is created is never decoded. A confirmed sync point proves both.
             await harness.WaitForCaptureAsync();
+
+            // The consumer leaves the tables to the slot a moment after it attached (ADR-0118). Tests that stop it mean what only the slot has.
+            while (useWal && !await harness.ScalarServerAsync<bool>("SELECT bool_and(tgqual IS NOT NULL) FROM pg_trigger WHERE tgname LIKE '%\\_ins' AND NOT tgisinternal"))
+            {
+                await Task.Delay(20);
+            }
+
             return harness;
         }
         catch

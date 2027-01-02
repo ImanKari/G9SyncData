@@ -2,17 +2,17 @@
 
 Every release of the G9SyncData family (NuGet and npm, one version). Newest first. Earlier history is in Git.
 
-## Unreleased
+## 1.10.0
 
-The next version is 1.10.0. WAL capture, reviewed twice before the reference app uses it (ADR-0117, ADR-0118; server only, wire and device store unchanged). Trigger mode keeps its
+WAL capture, reviewed twice before the reference app uses it (ADR-0117, ADR-0118; server only, wire and device store unchanged). Trigger mode keeps its
 behaviour; the first start adds three columns to `g9sync` tables. With `AutoInstall = false` in WAL mode apply the install script once more.
 
 - **No change is lost on the way into WAL mode, out of it, or when a start fails or is killed.** Triggers record every writer until the slot
   provably does; a gap is written down before a new slot is created; going back to triggers first records what the slot still holds; an old
   slot is remembered until it is dropped. Two nodes may start at the same time.
-- **A rolling deployment that adds a synced table or column loses nothing**: while the old build still reads the slot, the new one keeps recording
-  those tables through triggers, and leaves them to the slot once it reads it itself. A table a long transaction held at the start is finished
-  by the running service, not by the next restart.
+- **A rolling deployment that adds a synced table or column loses nothing** in WAL mode, as long as both builds are 1.10.0 or later: triggers record
+  those tables until the new build reads the slot itself, and what the old build reads past is compared afterwards. Device edits through either node
+  are no conflicts. A table a long transaction held is finished by the running service, not by the next restart.
 - **A publication that was dropped and made again no longer stops capture** (PostgreSQL 13 to 17): the slot is replaced and a rescan repairs the gap.
   A publication `FOR ALL TABLES` works for a role that may not use every schema. A second node starts beside one that is catching up.
 - **A slot name that another database, program or installation uses refuses the start** and names the owner. `wal_level` is checked before any
@@ -21,7 +21,8 @@ behaviour; the first start adds three columns to `g9sync` tables. With `AutoInst
 - **A deployment that adds a synced column or changes how one is read no longer makes every device edit a conflict** in WAL mode.
 - **`GetCaptureStatusAsync()`**: is capture complete, and if not, why - for a health check. A failed rescan is tried again without waiting for a
   reconnect; `WaitForCaptureAsync` also waits for a pending rescan, and no longer times out beside a consumer that is merely behind.
-- PostgreSQL 13.21, 14.18, 15.13, 16.9 and 17.5 decode concurrent pushes very slowly (their own defect, fixed one minor release later): a warning at the start (7324).
+- PostgreSQL 13.21, 14.18, 15.13, 16.9 and 17.5 decode concurrent pushes very slowly, or end the reader with `invalid memory alloc request size` (their
+  own defect, fixed one minor release later): a warning at the start (7324).
 - The slot is dropped through the replication connection: only its role needs `REPLICATION`.
 - A rescan of a large table takes seconds instead of minutes, and locks only rows that differ. Installing capture beside running writers no longer
   fails on a deadlock.

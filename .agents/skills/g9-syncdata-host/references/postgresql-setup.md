@@ -50,7 +50,7 @@ logical replication is not available. Choosing it is a configuration change, not
 
 ⛔ **Not on 13.21, 14.18, 15.13, 16.9 or 17.5 (May 2025).** Their logical decoding multiplies invalidation messages between concurrent
 transactions (fixed one minor release later: "exponential increase … memory allocation failure"). 40 devices pushing at once kept the WAL sender
-busy for over ten seconds on 16.9; 16.16 had no delay. Event 7324 warns at the start. A minor update needs only new binaries and a restart.
+busy for over ten seconds on 16.9, and a consumer's run ended the reader with `invalid memory alloc request size`; 16.16 had no delay. Event 7324 warns at the start. A minor update needs only new binaries and a restart.
 
 **Replica identity — deliberately left at the default (primary key).** `REPLICA IDENTITY FULL` would
 put the entire *old* row into the WAL for every update and delete, which is a permanent write

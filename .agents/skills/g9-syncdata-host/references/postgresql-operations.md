@@ -22,13 +22,13 @@ library default because it needs nothing from the server. Design and evidence: A
    was not published) is written down as a **gap** before the slot is created, so a process killed anywhere hides nothing.
 4. **Seed**: a baseline at version 0 for rows never tracked (never sent to devices), column hashes for the others. One full read per table
    while its writers go on: 43,000 rows/s measured on small rows. The sync service answers only afterwards — plan the first start.
-5. The triggers are **guarded**: other writers are left to the slot. Each table is locked for a moment. While a long transaction holds it, or
-   another process (the old build of a rolling deployment) reads the slot, it stays transitional (event 7317: complete, only dearer); the
-   node that reads the slot next finishes it by itself (event 7323).
+5. Once a node reads the slot it **guards** the triggers: other writers are left to the slot (event 7323). Each table is locked for a moment.
+   Until then - a long transaction holds it, or the old build of a rolling deployment reads the slot - it stays transitional (event 7317:
+   complete, only dearer).
 
-Two nodes may start together: one does the work, the other waits. A rolling deployment that adds tables or columns is safe: the new build leaves
-them to the slot only once it reads the slot itself (ADR-0118). ⛔ Run all nodes with the same capture settings, and do not start the OLD build
-again beside the new one after that: it drops changes of tables it does not know. After a full rollback the next new start rescans them.
+Two nodes may start together: one does the work, the other waits. **Rolling deployments** that add tables or columns lose nothing when both builds
+are 1.10.0 or later, whoever reads the slot (ADR-0118). ⛔ Stop a build before 1.10.0 first. ⛔ Same capture settings on all nodes. A START of the old
+build beside the new one puts its own triggers on tables whose columns differ, in both modes: changes of the new columns wait for the next new start.
 
 **With `AutoInstall = false`** entering WAL mode takes two scripts: apply `GenerateInstallScriptAsync`, start, then generate and apply again
 (event 7317 asks for it). In between capture is complete. An install made before 1.10.0 needs the script applied once more.

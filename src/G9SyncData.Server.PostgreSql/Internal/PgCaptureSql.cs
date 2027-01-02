@@ -210,6 +210,10 @@ internal static class PgCaptureSql
     /// <summary>
     ///     The capture objects of one table. <paramref name="transitional" /> is WAL mode's first stage (ADR-0117): triggers without the
     ///     guard that also keep the column hashes, so every writer is recorded in its own transaction until the slot provably covers it.
+    ///     <para>
+    ///         Hashes of another length were made by another build during a rolling deployment (ADR-0118). They say nothing about a change, and
+    ///         taking them for one made every device edit through that build a conflict. The writer that made them recorded the row.
+    ///     </para>
     /// </summary>
     public static string Capture(PgTable table, string schema, G9CPostgresSyncOptions options, bool transitional = false)
     {
@@ -358,7 +362,7 @@ internal static class PgCaptureSql
     /// <summary>The push pre-check (ADR-0028): record the current state of the keys the push will act on.</summary>
     public static string WalRecordStaged(PgTable table, string schema, string stage) =>
         WalRecordCurrentState(table, schema,
-            $"SELECT DISTINCT s.g9_key::{table.Key.DbType} AS key_value FROM {stage} AS s WHERE s.g9_action = 1");
+            $"SELECT DISTINCT s.g9_key::{table.Key.DbType} AS key_value FROM {stage} AS s WHERE s.g9_action = 1", push: true);
 
     /// <summary>
     ///     Records the keys of <c>@g9_keys</c> that have no tracking row yet, and leaves alone a row another writer tracked meanwhile: an
@@ -403,7 +407,7 @@ internal static class PgCaptureSql
     ///         recorded by the guarded triggers, with their origin.</item>
     ///     </list>
     /// </summary>
-    private static string WalRecordCurrentState(PgTable table, string schema, string keysSql, bool newKeys = false)
+    private static string WalRecordCurrentState(PgTable table, string schema, string keysSql, bool newKeys = false, bool push = false)
     {
         var model = table.Model;
         var key = table.Key.Quoted;
@@ -420,7 +424,7 @@ internal static class PgCaptureSql
                 origin_client = NULL, changed_at = EXCLUDED.changed_at, last_mask = {conflictMask},
                 col_vers = {conflictVersions}, col_hashes = EXCLUDED.col_hashes
             WHERE k.deleted IS DISTINCT FROM EXCLUDED.deleted
-               OR (NOT EXCLUDED.deleted AND k.col_hashes IS DISTINCT FROM EXCLUDED.col_hashes)
+               OR (NOT EXCLUDED.deleted AND k.col_hashes IS DISTINCT FROM EXCLUDED.col_hashes{(push ? $" AND coalesce(array_length(k.col_hashes, 1), {physical}) = {physical}" : string.Empty)})
             """;
         var known = newKeys ? string.Empty : $" OR EXISTS (SELECT 1 FROM {table.TrackingName} AS e WHERE e.{key} = c.key_value)";
 
@@ -509,7 +513,8 @@ internal static class PgCaptureSql
     ///     Runs BEFORE another capture script replaces the table's: its hashes have to be made again, and when its triggers were guarded -
     ///     other writers were recorded only by the consumer - or a gap still waits for its rescan, the columns those hashes describe are
     ///     kept. That marks the table as one whose slot has to be read to the end, or whose rows have to be compared, first (ADR-0117,
-    ///     ADR-0118). Nothing happens when one of <paramref name="keep" /> is installed.
+    ///     ADR-0118). A guarded table without a baseline was read past by another build: that is such a gap. Nothing happens when one of
+    ///     <paramref name="keep" /> is installed.
     ///     The table is locked before its tracking: a writer takes them in that order, and the other way round is a deadlock (LES-0120). A
     ///     first install creates triggers and drops none, so it locks out writers only and never waits for a report or a backup.
     /// </summary>
@@ -521,6 +526,11 @@ internal static class PgCaptureSql
                 LOCK TABLE {table.BaseName} IN SHARE ROW EXCLUSIVE MODE;
             END IF;
         END $g9$;
+        UPDATE {schema}.install SET wal_rescan_pending = true, wal_rescan_seq = wal_rescan_seq + 1
+            WHERE id = 1 AND EXISTS (SELECT 1 FROM {schema}.tables AS t JOIN pg_trigger AS g ON g.tgrelid = to_regclass({PgNames.Literal(table.BaseName)})
+                WHERE t.schema_name = {PgNames.Literal(table.Model.Schema)} AND t.table_name = {PgNames.Literal(table.Model.Name)} AND NOT t.wal_seeded
+                  AND g.tgname = {PgNames.Literal(options.Schema + "_ins")} AND g.tgqual IS NOT NULL
+                  AND coalesce(t.capture_hash, '') NOT IN ({string.Join(", ", keep.Select(PgNames.Literal))}));
         UPDATE {schema}.tables SET wal_seeded = false, wal_old_columns = CASE
                 WHEN EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = to_regclass({PgNames.Literal(table.BaseName)})
                                 AND g.tgname = {PgNames.Literal(options.Schema + "_ins")} AND g.tgqual IS NOT NULL)

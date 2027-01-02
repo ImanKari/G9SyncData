@@ -46,7 +46,8 @@ public sealed partial class G9CPostgresSyncStore
      * goes on from. A capture GAP - no healthy slot while a guarded table exists - is written down BEFORE the new slot is created.
      */
 
-    private sealed record WalTableState(bool Seeded, string[]? OldColumns, bool Guarded);
+    /// <summary>Guarded, Transitional: THIS build's script of that stage is installed. Neither: another build has replaced it since.</summary>
+    private sealed record WalTableState(bool Seeded, string[]? OldColumns, bool Guarded, bool Transitional);
 
     /// <summary>Everything that would make WAL capture impossible, checked before a single object is changed.</summary>
     private async Task CheckWalPrerequisitesAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
@@ -113,19 +114,13 @@ public sealed partial class G9CPostgresSyncStore
     /// <summary>Every transaction from this one on is decoded with the publication of this model; older ones may leave its new tables out.</summary>
     private string? _publishedFrom;
 
+    /// <summary>Another process read the slot since this one started. It may be another build, whose hashes describe other columns.</summary>
+    private bool _readByOthers;
+
     private async Task InitializeWalAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         var states = await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false);
         var tables = _tables.Values.OrderBy(t => t.Model.Order).ToList();
-
-        // Guarded but never finished: a build before ADR-0117 died between the two. What was written since is in no baseline.
-        var unfinished = tables.Where(t => states[t.TableId] is { Guarded: true, Seeded: false }).Select(t => t.TableId).ToArray();
-        if (unfinished.Length > 0)
-        {
-            await ExecuteAsync(connection, null,
-                $"WITH u AS (UPDATE {_schema}.tables SET wal_seeded = true WHERE table_id = ANY (@g9_ids)) {RequestRescanSql}", cancellationToken,
-                P("g9_ids", NpgsqlDbType.Array | NpgsqlDbType.Integer, unfinished)).ConfigureAwait(false);
-        }
 
         // A table whose other writers only the slot records: a missing slot, or a table missing from the publication, is a gap for it.
         var dependent = tables.Where(t => states[t.TableId].Guarded || states[t.TableId].OldColumns is not null).ToList();
@@ -156,25 +151,40 @@ public sealed partial class G9CPostgresSyncStore
                 P("g9_id", NpgsqlDbType.Integer, table.TableId)).ConfigureAwait(false);
         }
 
-        var transitional = tables.Where(t => !states[t.TableId].Guarded).ToList();
-        if (!_options.AutoInstall)
-        {
-            foreach (var table in transitional) LogStillTransitional(_logger, table.Model.LogicalName, "apply the script GenerateInstallScriptAsync gives now to leave them to the slot");
-            return;
-        }
+        // The guard is not this start's to put on: who reads the slot now, or comes back to it in a moment, may be the build before this one
+        // (ADR-0118). The process that reads the slot does it: GuardTransitionalAsync.
+        var next = _options.AutoInstall
+            ? "until a node of this build reads the slot"
+            : "apply the script GenerateInstallScriptAsync gives now to leave it to the slot";
+        foreach (var table in tables.Where(t => !states[t.TableId].Guarded)) LogStillTransitional(_logger, table.Model.LogicalName, next);
+    }
 
-        // Who reads the slot now may be the build before this one (ADR-0118). It drops what it does not know - a new table, a new column - and
-        // confirms it, so these tables are left to the slot only by the process that reads it: GuardTransitionalAsync.
-        var reason = await ReadSlotAsync(connection, _options.Wal.SlotName, cancellationToken).ConfigureAwait(false) is { Active: true }
-            ? "another process reads the slot; this is finished when a node of this build reads it"
-            : await WaitForOlderTransactionsAsync(connection, _publishedFrom, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false)
-                ? null
-                : "a transaction older than this start is still open; this is finished when it ends";
-        foreach (var table in transitional)
-        {
-            if (reason is null) await GuardTableAsync(connection, table, attempts: 3, cancellationToken).ConfigureAwait(false);
-            else LogStillTransitional(_logger, table.Model.LogicalName, reason);
-        }
+    private string[] OwnHashes(bool transitional) => _tables.Values.Select(t => HashOf(PgCaptureSql.Capture(t, _schema, _options, transitional))).ToArray();
+
+    /// <summary>
+    ///     Called before this process takes its first transaction from the slot: a table another build left to the slot - one this build does
+    ///     not know, or knows with other columns - is read past here. It is marked as having no baseline, and the next reader that knows it
+    ///     compares it (<see cref="TakeOverAsync" />, ADR-0118). Nodes of one build have the same scripts and mark nothing; a node that only
+    ///     stands by must not mark either, because the reader knows the table.
+    /// </summary>
+    private Task MarkUnknownAsync(NpgsqlConnection connection, CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, null, $"""
+            UPDATE {_schema}.tables AS t SET wal_seeded = false WHERE t.wal_seeded AND t.capture_hash <> ALL (@g9_hashes)
+              AND EXISTS (SELECT 1 FROM pg_trigger AS g WHERE g.tgrelid = to_regclass(format('%I.%I', t.schema_name, t.table_name)) AND g.tgname = @g9_trigger AND g.tgqual IS NOT NULL)
+            """, cancellationToken,
+            P("g9_hashes", NpgsqlDbType.Array | NpgsqlDbType.Text, (string[])[.. OwnHashes(transitional: false), .. OwnHashes(transitional: true)]),
+            P("g9_trigger", NpgsqlDbType.Text, _options.Schema + "_ins"));
+
+    /// <summary>
+    ///     This process reads the slot now. Its own tables that were left to the slot without a complete record - another build read past
+    ///     them, or a build before ADR-0117 died between guard and baseline - get a rescan.
+    /// </summary>
+    internal async Task TakeOverAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, null,
+            $"WITH u AS (UPDATE {_schema}.tables SET wal_seeded = true WHERE NOT wal_seeded AND capture_hash = ANY (@g9_hashes) RETURNING 1) {RequestRescanSql} AND EXISTS (SELECT 1 FROM u)",
+            cancellationToken, P("g9_hashes", NpgsqlDbType.Array | NpgsqlDbType.Text, OwnHashes(transitional: false))).ConfigureAwait(false);
     }
 
     private Task<string> CurrentTransactionAsync(NpgsqlConnection connection, CancellationToken cancellationToken) =>
@@ -191,14 +201,15 @@ public sealed partial class G9CPostgresSyncStore
     }
 
     /// <summary>
-    ///     Leaves the tables a start could not finish to the slot; true when none is left. Only for the process that reads the slot, which is
-    ///     what makes it safe (ADR-0118). One short attempt a call: the caller comes back.
+    ///     Leaves the transitional tables to the slot; true when none is left. Only for the process that reads the slot, and only tables that
+    ///     still have its own script: a newer build's stay transitional until that build reads (ADR-0118). One short attempt a call: the
+    ///     caller comes back.
     /// </summary>
     internal async Task<bool> GuardTransitionalAsync(CancellationToken cancellationToken)
     {
         if (!_options.AutoInstall) return true;   // the second script does it
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if ((await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false)).Values.All(s => s.Guarded)) return true;
+        if (!(await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false)).Values.Any(s => s.Transitional)) return true;
 
         await using var transition = await LockTransitionAsync(connection, cancellationToken).ConfigureAwait(false);
         var states = await ReadTableStatesAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -210,11 +221,12 @@ public sealed partial class G9CPostgresSyncStore
             _publishedFrom = await CurrentTransactionAsync(connection, cancellationToken).ConfigureAwait(false);
         }
 
-        if (!await WaitForOlderTransactionsAsync(connection, _publishedFrom, TimeSpan.Zero, cancellationToken).ConfigureAwait(false)) return false;
+        if (await IsOlderTransactionOpenAsync(connection, _publishedFrom, cancellationToken).ConfigureAwait(false)) return false;
         var done = true;
-        foreach (var table in _tables.Values.Where(t => states[t.TableId] is { Guarded: false, Seeded: true, OldColumns: null }).OrderBy(t => t.Model.Order))
+        foreach (var table in _tables.Values.Where(t => states[t.TableId] is { Transitional: true, Seeded: true, OldColumns: null }).OrderBy(t => t.Model.Order))
         {
-            done &= await GuardTableAsync(connection, table, attempts: 1, cancellationToken).ConfigureAwait(false);
+            if (_readByOthers) await SeedTableAsync(connection, table, oldColumns: null, baseline: false, cancellationToken).ConfigureAwait(false);
+            done &= await GuardTableAsync(connection, table, cancellationToken).ConfigureAwait(false);
         }
 
         return done && !await IsRescanPendingAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -229,6 +241,7 @@ public sealed partial class G9CPostgresSyncStore
     private async Task<Dictionary<int, WalTableState>> ReadTableStatesAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         var guarded = _tables.Values.ToDictionary(t => t.TableId, t => HashOf(PgCaptureSql.Capture(t, _schema, _options)));
+        var transitional = _tables.Values.ToDictionary(t => t.TableId, t => HashOf(PgCaptureSql.Capture(t, _schema, _options, transitional: true)));
         var states = new Dictionary<int, WalTableState>();
         await using var command = Command(connection, null, $"SELECT table_id, wal_seeded, wal_old_columns, capture_hash FROM {_schema}.tables");
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -236,8 +249,9 @@ public sealed partial class G9CPostgresSyncStore
         {
             var id = reader.GetInt32(0);
             if (!guarded.TryGetValue(id, out var hash)) continue;
+            var installed = reader.IsDBNull(3) || !IsWalMode ? null : reader.GetString(3);
             states[id] = new WalTableState(reader.GetBoolean(1), reader.IsDBNull(2) ? null : reader.GetFieldValue<string[]>(2),
-                IsWalMode && !reader.IsDBNull(3) && string.Equals(reader.GetString(3), hash, StringComparison.Ordinal));
+                string.Equals(installed, hash, StringComparison.Ordinal), string.Equals(installed, transitional[id], StringComparison.Ordinal));
         }
 
         return states;
@@ -256,12 +270,12 @@ public sealed partial class G9CPostgresSyncStore
     ///     Leaves the table's other writers to the slot. The lock this takes on the table waits for writers in flight, so each of them is
     ///     recorded by the old triggers or decoded after them. False when somebody holds the table: it stays transitional, which is complete.
     /// </summary>
-    private async Task<bool> GuardTableAsync(NpgsqlConnection connection, PgTable table, int attempts, CancellationToken cancellationToken)
+    private async Task<bool> GuardTableAsync(NpgsqlConnection connection, PgTable table, CancellationToken cancellationToken)
     {
         var capture = PgCaptureSql.Capture(table, _schema, _options);
         try
         {
-            await InstallAsync(connection, attempts, async transaction =>
+            await InstallAsync(connection, 1, async transaction =>
             {
                 await ExecuteAsync(connection, transaction, $"LOCK TABLE {table.BaseName} IN ACCESS EXCLUSIVE MODE", cancellationToken).ConfigureAwait(false);
                 await ExecuteAsync(connection, transaction, capture, cancellationToken).ConfigureAwait(false);
@@ -278,24 +292,15 @@ public sealed partial class G9CPostgresSyncStore
         }
     }
 
-    /// <summary>Waits until every transaction of this database that began writing before <paramref name="xid" /> has ended; false when <paramref name="patience" /> is over.</summary>
-    private async Task<bool> WaitForOlderTransactionsAsync(NpgsqlConnection connection, string xid, TimeSpan patience, CancellationToken cancellationToken)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        while (true)
-        {
-            // pg_locks shows every session's transaction to every role; a transaction that wrote here also holds a lock in this database.
-            var older = await ScalarAsync<bool>(connection, null, """
-                SELECT EXISTS (SELECT 1 FROM pg_locks AS x WHERE x.locktype = 'transactionid' AND x.granted AND x.mode = 'ExclusiveLock'
-                                 AND age(x.transactionid) > age((@g9_xid::text)::xid8::xid)
-                                 AND EXISTS (SELECT 1 FROM pg_locks AS d WHERE d.virtualtransaction = x.virtualtransaction
-                                               AND d.database = (SELECT oid FROM pg_database WHERE datname = current_database())))
-                """, cancellationToken, P("g9_xid", NpgsqlDbType.Text, xid)).ConfigureAwait(false);
-            if (!older) return true;
-            if (stopwatch.Elapsed >= patience) return false;
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-        }
-    }
+    /// <summary>A transaction of this database that began writing before <paramref name="xid" /> is still open.</summary>
+    private Task<bool> IsOlderTransactionOpenAsync(NpgsqlConnection connection, string xid, CancellationToken cancellationToken) =>
+        // pg_locks shows every session's transaction to every role; a transaction that wrote here also holds a lock in this database.
+        ScalarAsync<bool>(connection, null, """
+            SELECT EXISTS (SELECT 1 FROM pg_locks AS x WHERE x.locktype = 'transactionid' AND x.granted AND x.mode = 'ExclusiveLock'
+                             AND age(x.transactionid) > age((@g9_xid::text)::xid8::xid)
+                             AND EXISTS (SELECT 1 FROM pg_locks AS d WHERE d.virtualtransaction = x.virtualtransaction
+                                           AND d.database = (SELECT oid FROM pg_database WHERE datname = current_database())))
+            """, cancellationToken, P("g9_xid", NpgsqlDbType.Text, xid));
 
     // ================================================================ back to triggers
 
@@ -437,6 +442,12 @@ public sealed partial class G9CPostgresSyncStore
             return;
         }
 
+        if (!source.HasConfirmed)
+        {
+            await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await MarkUnknownAsync(connection, cancellationToken).ConfigureAwait(false);
+        }
+
         if (batch.OriginClientId.HasValue)
         {
             // Tracked synchronously by the push's own guarded triggers - recording it again would bump every
@@ -485,15 +496,17 @@ public sealed partial class G9CPostgresSyncStore
                 $"ALTER PUBLICATION {PgNames.Quote(publication)} ADD TABLE {string.Join(", ", missing)};");
         }
 
-        var surplus = exists && await ScalarAsync<bool>(connection, null,
-            "SELECT EXISTS (SELECT 1 FROM pg_publication_rel AS r JOIN pg_publication AS p ON p.oid = r.prpubid WHERE p.pubname = @g9_name " +
-            "AND r.prrelid NOT IN (SELECT to_regclass(n)::oid FROM unnest(@g9_tables::text[]) AS n))", cancellationToken,
-            P("g9_tables", NpgsqlDbType.Array | NpgsqlDbType.Text, names), P("g9_name", NpgsqlDbType.Text, publication)).ConfigureAwait(false);
-        if (exists && missing.Count == 0 && !surplus) return false;
+        // A table another build registered stays until it is retired (ADR-0118): that build may be reading the slot beside this start.
+        var surplus = await ReadTextsAsync(connection, null,
+            "SELECT format('%I.%I', s.nspname, c.relname) FROM pg_publication_rel AS r JOIN pg_publication AS p ON p.oid = r.prpubid JOIN pg_class AS c ON c.oid = r.prrelid " +
+            $"JOIN pg_namespace AS s ON s.oid = c.relnamespace WHERE p.pubname = @g9_name AND NOT EXISTS (SELECT 1 FROM {_schema}.tables AS t WHERE t.schema_name = s.nspname AND t.table_name = c.relname)",
+            cancellationToken, P("g9_name", NpgsqlDbType.Text, publication)).ConfigureAwait(false);
+        if (exists && missing.Count == 0 && surplus.Count == 0) return false;
 
-        // Explicit table list, never FOR ALL TABLES (.agents/skills/g9-syncdata-host/references/postgresql-setup.md "Settings reference"). SET TABLE keeps it in step with the model.
+        // Explicit table list, never FOR ALL TABLES (.agents/skills/g9-syncdata-host/references/postgresql-setup.md "Settings reference").
         var ddl = exists
-            ? $"ALTER PUBLICATION {PgNames.Quote(publication)} SET TABLE {tableList}"
+            ? (missing.Count == 0 ? string.Empty : $"ALTER PUBLICATION {PgNames.Quote(publication)} ADD TABLE {string.Join(", ", missing)};") +
+              (surplus.Count == 0 ? string.Empty : $"ALTER PUBLICATION {PgNames.Quote(publication)} DROP TABLE {string.Join(", ", surplus)};")
             : $"CREATE PUBLICATION {PgNames.Quote(publication)} FOR TABLE {tableList}";
         await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -541,6 +554,7 @@ public sealed partial class G9CPostgresSyncStore
         }
 
         var state = await ReadSlotAsync(connection, slot, cancellationToken).ConfigureAwait(false);
+        _readByOthers |= state is { Active: true };
 
         // A slot somebody reads is for that reader to judge (ADR-0118): one that fell behind ('unreserved') may still catch up, and PostgreSQL
         // ends the reader of a slot it invalidates, which then comes back here.
@@ -1082,6 +1096,7 @@ public sealed partial class G9CPostgresSyncStore
         var stopwatch = Stopwatch.StartNew();
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var nonces = new List<Guid>();
+        var guarded = OwnHashes(transitional: false);
         while (stopwatch.Elapsed < timeout)
         {
             // Re-emit per attempt, so a consumer that attaches late still answers one of them. ANY answer counts: all were written after this
@@ -1098,7 +1113,9 @@ public sealed partial class G9CPostgresSyncStore
             {
                 if (await ScalarAsync<bool>(connection, null, $"SELECT EXISTS (SELECT 1 FROM {_schema}.wal_sync_points WHERE nonce = ANY (@g9_nonces))",
                         cancellationToken, P("g9_nonces", NpgsqlDbType.Array | NpgsqlDbType.Uuid, nonces.ToArray())).ConfigureAwait(false)
-                    && !await IsRescanPendingAsync(connection, cancellationToken).ConfigureAwait(false))
+                    && !await ScalarAsync<bool>(connection, null,
+                        $"SELECT wal_rescan_pending OR EXISTS (SELECT 1 FROM {_schema}.tables WHERE NOT wal_seeded AND capture_hash = ANY (@g9_hashes)) FROM {_schema}.install WHERE id = 1",
+                        cancellationToken, P("g9_hashes", NpgsqlDbType.Array | NpgsqlDbType.Text, guarded)).ConfigureAwait(false))
                 {
                     G9CPostgresWalTelemetry.CaptureWait.Record(stopwatch.Elapsed.TotalMilliseconds);
                     return;
